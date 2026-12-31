@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Shared type and enum definitions for the dashboard reducer: `Focus`,
-//! `ResolvedArgs`, connection/tab/chat/replay state, `Modal`, `UpdateStatus`,
-//! `PaneFocus`, `ScrollTarget`, and the slash/plan/approval payload types. No
-//! `AppState` access — split out of `app/mod.rs` to keep the core reducer
-//! focused.
+//! Shared type and enum definitions for the dashboard reducer, with no `AppState`
+//! access.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -89,6 +86,11 @@ pub struct ResolvedArgs {
     /// Adapted by the bin (`apps/rocm`, which has `rocm-core`) so this crate
     /// needs no `rocm-core` dep. Empty when none are available.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`.
+    /// Decided by the bin from the same platform gate `rocm serve` enforces, so
+    /// the wizard cannot offer an engine the launch would then refuse. Empty
+    /// when every engine is available.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager (Phase 3 Wave 2).
     /// Adapted by the bin (`apps/rocm`, which has `rocm-core`) so this crate
     /// needs no `rocm-core` dep. Empty when none are available.
@@ -120,7 +122,7 @@ pub struct ResolvedArgs {
     /// Bin-injected live registry-read seam (issue #145): whether anything is
     /// currently serving, and which ids a `rocm services stop <id> --yes` can
     /// actually reach. Read live, at the moment `AppState::has_live_instance`
-    /// / `has_stoppable_managed_instance_with` / `ui::quit_confirm_body_with`
+    /// / `has_stoppable_managed_instance_with` / `ui::quit_confirm::quit_confirm_body_with`
     /// actually need an answer — never a one-shot snapshot frozen at launch
     /// the way `services_past_attempts` is. A host whose dashboard-embedded
     /// daemon client never connects at all (Windows) gets a correct "is
@@ -143,6 +145,10 @@ pub struct ResolvedArgs {
     /// serves still warns (see dash-29). See
     /// `registry_probe::ManagedRegistryProbe`.
     pub managed_registry_probe: Option<crate::registry_probe::SharedManagedRegistryProbe>,
+    /// Launch-time managed Lemonade installation verdict from the bin's built-in
+    /// Detect method. None means unavailable/unknown, never not installed.
+    /// Separate from live external-serving telemetry and GPU system metadata.
+    pub lemonade_managed_installed: Option<bool>,
 }
 
 impl ResolvedArgs {
@@ -170,6 +176,25 @@ pub enum ConnState {
     Disconnected {
         reason: String,
     },
+}
+
+impl ConnState {
+    const IN_PROCESS_PREFIX: &'static str = "in-process/";
+
+    /// The `daemon_version` the Windows in-process collector reports; the one
+    /// producer of the tag [`Self::is_in_process`] looks for.
+    pub fn in_process_version(version: &str) -> String {
+        format!("{}{version}", Self::IN_PROCESS_PREFIX)
+    }
+
+    /// True for the Windows in-process collector (see
+    /// `client::connect_and_run`'s `#[cfg(windows)]` arm), which tags its
+    /// `daemon_version` this way since there's no real `rocmdashd` behind
+    /// it — its instances come only from the managed-service registry
+    /// (`AppState::set_managed_instances`), never from discovery.
+    pub fn is_in_process(&self) -> bool {
+        matches!(self, Self::Connected { version, .. } if version.starts_with(Self::IN_PROCESS_PREFIX))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -284,6 +309,73 @@ pub enum ChatConsent {
     Declined,
 }
 
+/// Whether the endpoint backing the chat can answer a request.
+///
+/// Decided from two sources. The managed-instance registry distinguishes all
+/// four states, but only sees a loopback endpoint served by an instance this
+/// dashboard registered. [`ChatProbe`] covers the rest — an endpoint restored
+/// from config, a local engine nobody registered — at the cost of telling only
+/// "answering" from "silent".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatEndpointHealth {
+    /// Answering, or not an endpoint whose health we can observe.
+    Serving,
+    /// Registered but still coming up — a request is worth waiting on.
+    Starting,
+    /// Stopped, or gone from the registry entirely.
+    Stopped,
+    /// Registered and reporting a failure.
+    Failed,
+}
+
+/// What asking the chat endpoint for its served models last established.
+///
+/// The registry cannot see an endpoint it never registered, so without this a
+/// `chat_url` restored from config, or an engine started outside the CLI, reads
+/// as serving until a message is sent into it and comes back a transport error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatProbe {
+    /// Not asked yet, or the endpoint changed since the last answer. Carries no
+    /// opinion, so the registry alone decides.
+    #[default]
+    Unknown,
+    /// Answered when last asked.
+    ///
+    /// Intentionally inert today: every read of `chat_probe` asks only whether
+    /// it is [`ChatProbe::Down`], so `Alive` and `Unknown` both fall through to
+    /// the registry's account of the endpoint. The two are kept distinct
+    /// because they differ in what they know — `Unknown` has no evidence,
+    /// `Alive` has a fresh answer — so a consumer that needs the distinction
+    /// (rechecking a never-answered endpoint sooner, say) finds it recorded
+    /// rather than having to reintroduce it.
+    Alive,
+    /// Did not answer when last asked.
+    Down,
+}
+
+impl ChatEndpointHealth {
+    /// The sentence shown while a request waits on this endpoint, or `None`
+    /// when it is serving and the plain spinner applies.
+    pub const fn wait_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Serving => None,
+            Self::Starting => Some("the model is still starting up — hang tight"),
+            Self::Stopped => Some("the endpoint has stopped — restart the service to chat"),
+            Self::Failed => Some("the endpoint reported an error — check the service logs"),
+        }
+    }
+
+    /// Whether a message must be refused rather than sent.
+    ///
+    /// `Starting` still sends: it is the one state the endpoint is expected to
+    /// leave on its own, and refusing there would turn a wait into an error.
+    /// The other two are known not to answer, so sending only buys a transport
+    /// error the user cannot act on.
+    pub const fn blocks_send(self) -> bool {
+        matches!(self, Self::Stopped | Self::Failed)
+    }
+}
+
 /// Inputs `handle_key` needs to interpret keys on the Chat tab without holding
 /// `&AppState` (keeps the function pure and unit-testable).
 #[derive(Debug, Clone, Copy)]
@@ -359,6 +451,36 @@ pub(crate) enum ChatProvider {
     Anthropic,
 }
 
+/// What accepting a detected endpoint optimistically replaced, carried on the
+/// `chat_endpoint_rebuild` edge so a failed rebuild can put all of it back.
+///
+/// One payload rather than a provider on the edge and the rest in fields of
+/// their own: the three are captured together and restored together, and the
+/// endpoint half was the piece that went missing while only the provider was
+/// carried — the live agent stayed on the old backend while `chat_llm`, which
+/// every liveness question is asked about, kept pointing at the candidate that
+/// failed to build.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChatEndpointRebuild {
+    /// The provider active before the optimistic switch to `Local`.
+    pub(crate) provider: ChatProvider,
+    /// The endpoint `chat_llm` held before the offer replaced it — the one the
+    /// live `agent` is built from, and so the one a revert has to restore.
+    pub(crate) llm: Option<crate::llm::LlmConfig>,
+    /// Whether the registry had been seen holding that endpoint's port. The
+    /// accept clears the latch so the new endpoint starts with its own
+    /// history; a revert hands the old endpoint its history back.
+    pub(crate) endpoint_managed: bool,
+    /// What the registry last said about that endpoint's port. Travels with
+    /// `endpoint_managed` because the two are read together: the latch says
+    /// whether the port was ever watched, and this says what was last seen
+    /// there, which `refresh_chat_endpoint_health` compares the live
+    /// observation against to decide the registry has changed its mind.
+    /// Restoring one without the other would leave the old endpoint's latch
+    /// beside a stale opinion about the candidate that failed to build.
+    pub(crate) endpoint_registered: Option<ChatEndpointHealth>,
+}
+
 impl ChatProvider {
     /// Parse the `/provider <name>` argument (case-insensitive). `None` for an
     /// unrecognized name so the handler can hint instead of switching silently.
@@ -411,7 +533,7 @@ pub(crate) struct SlashToolRequest {
 
 /// The structured next action from a natural-language plan (Phase 7).
 ///
-/// Plain data mirrored from the bin's `freeform_plan_next_action_with_context`
+/// Plain data mirrored from the bin's `plan_freeform_request_with_context`
 /// so the reducer can decide whether to hand a complete mutating action to the
 /// approval modal. A placeholder action (`has_placeholders`) stays plan-only.
 /// `pub` (not `pub(crate)`) because it is a payload of the `pub`
@@ -433,7 +555,7 @@ pub struct PlannedAction {
 
 /// A surfaced mutating-tool approval awaiting the operator's decision (Phase 4).
 /// Reusable for any [`crate::tool_exec::ApprovalIntent`] (the same modal serves
-/// later phases: update/uninstall, permissions, plan). The modal owns keyboard
+/// later phases: update/uninstall, plan). The modal owns keyboard
 /// focus while `Some`; on Approve the `(name, arguments)` are replayed through
 /// `execute_approved`; on Deny/Cancel nothing runs.
 #[derive(Debug, Clone)]
@@ -462,7 +584,9 @@ pub enum Modal {
     Options,
     /// Global 2-column keyboard reference (distinct from the contextual `?`).
     GlobalHelp,
-    /// Warning messages captured when the header badge was clicked.
+    /// The daemon's warnings in full, as they were when the popup was opened from
+    /// the header `⚠ N` badge or `!`. Captured, so a snapshot arriving while the
+    /// popup is read does not change or clear the text under the reader.
     Warnings(Vec<String>),
 }
 
@@ -557,9 +681,68 @@ impl ScrollTarget {
     ];
 }
 
+/// One selectable row of the Esc main menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuItem {
+    Options,
+    Help,
+    Quit,
+}
+
+impl MenuItem {
+    /// The text the menu draws for this row.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Options => "Options",
+            Self::Help => "Help",
+            Self::Quit => "Quit",
+        }
+    }
+}
+
+/// Esc-menu rows, top to bottom.
+///
+/// The one list the menu is built from: the wrap bound of
+/// `KeyAction::MenuMove` and the row an activation runs (`app/actions.rs`),
+/// and the rows, labels and reserved height `draw_menu` paints
+/// (`ui/menu.rs`), all read it. A new row is added here and gets an
+/// arm in the `KeyAction::MenuActivate` match, which the compiler requires
+/// for every `MenuItem`. A `MenuItem` left out of this list is not caught by
+/// the compiler (stable Rust cannot check that without a derive macro this
+/// crate doesn't depend on), the same limit as `ScrollTarget::ALL` above.
+pub const MENU_ITEMS: &[MenuItem] = &[MenuItem::Options, MenuItem::Help, MenuItem::Quit];
+
+/// Command-palette destinations (label, tab).
+pub const PALETTE_DESTS: &[(&str, ActiveTab)] = &[
+    ("Home", ActiveTab::Home),
+    ("ROCm", ActiveTab::Rocm),
+    ("Serving", ActiveTab::Serving),
+    ("Observe", ActiveTab::Observe),
+    ("Chat", ActiveTab::Chat),
+];
+
+/// Options panel tabs.
+pub const OPTIONS_TABS: &[&str] = &["General", "CPU", "GPU", "Engines"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::args_with_anthropic_key;
+
+    #[test]
+    fn in_process_version_is_recognised_by_is_in_process() {
+        let in_process = ConnState::Connected {
+            host: "localhost".into(),
+            version: ConnState::in_process_version("1.2.3"),
+        };
+        assert!(in_process.is_in_process());
+        let daemon = ConnState::Connected {
+            host: "localhost".into(),
+            version: "1.2.3".into(),
+        };
+        assert!(!daemon.is_in_process());
+    }
 
     #[test]
     fn from_digit_maps_five_to_chat() {
@@ -578,5 +761,16 @@ mod tests {
         assert_eq!(format_mmss(599), "9:59");
         assert_eq!(format_mmss(3600), "1:00:00");
         assert_eq!(format_mmss(3661), "1:01:01");
+    }
+
+    // --- Slash-command dispatch (Phase 3 nav/session + read-only) ---
+
+    // --- Focused host (Phase 2): default-off focus flag hosts one overlay ---
+
+    #[test]
+    fn resolved_args_focus_defaults_none() {
+        // The focus flag is additive and off by default in every constructor, so
+        // existing dash/chat behavior is byte-identical.
+        assert!(args_with_anthropic_key(None).focus.is_none());
     }
 }

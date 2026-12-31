@@ -5,9 +5,9 @@
 //! Driving a remote GPU host from this machine.
 //!
 //! The split this module is built around: **SSH is the control channel, not the
-//! data path.** Everything that inspects or changes the remote — probing it,
-//! starting a managed `rocm serve`, reading the service registry, tearing a
-//! session down — goes over SSH via [`transport`]. The inference traffic does
+//! data path.** Inspecting or changing the remote — probing it, starting a
+//! managed `rocm serve`, reading the service registry, tearing a session down —
+//! goes over SSH via [`transport`]. The inference traffic does
 //! not: the remote publishes its own loopback-bound service onto the tailnet
 //! (see [`publish`]), so there is no local tunnel process and no local port to
 //! keep alive. An endpoint therefore outlives the command that created it and
@@ -119,6 +119,10 @@ rocm remote doctor gpu-box --symptom \"hip error 101\"")]
         ssh_port: Option<u16>,
     },
     /// Show the remote sessions started from this machine.
+    ///
+    /// Without a session, a record that cannot be used safely is skipped with a
+    /// warning and counted rather than listed. With one, only a usable session
+    /// matching it is reported.
     Status {
         /// Session id, or part of a machine name. Omit for all sessions.
         session: Option<String>,
@@ -223,10 +227,11 @@ fn remote_doctor(
     let transport = SshTransport::new(target, ssh_port)?;
     // Deliberately not `ensure_ready`: that provisions a missing CLI, and a
     // health check has no business installing software on a machine it was only
-    // asked to look at. The daemon's read-only allowlist
-    // (`ensure_rocm_command_is_read_only` in `apps/rocmd/src/lib.rs`) admits
-    // `remote doctor` without the approval flow, which is only true while this
-    // stays a pure read.
+    // asked to look at. It is not on the assistant's read-only lists
+    // (`chat_rocm_command_action_from_args` in `apps/rocm/src/tool_policy.rs`
+    // and `ensure_rocm_command_is_read_only` in `apps/rocmd/src/mcp_argv.rs`):
+    // it opens an ssh session to a machine named by whoever asked, so a model's
+    // request for it goes through approval.
     let remote_cli = bootstrap::locate_cli(&transport, target)?;
     let (_, report) = doctor::examine_remote(&transport, &remote_cli, symptom)?;
     print!("{}", doctor::render_report(target, &report, top));
@@ -266,6 +271,30 @@ fn serve_with_transport(
     peer_host: &str,
     request: &ServeRequest,
 ) -> Result<()> {
+    serve_with_transport_writing(
+        transport,
+        paths,
+        peer_host,
+        request,
+        RemoteSessionRecord::write,
+    )
+}
+
+/// [`serve_with_transport`] with the step that records the session injected, so
+/// a test can make that write fail the way the shared writer does on Windows (a
+/// kept replacement) and watch `serve` roll back. A real write reaches that
+/// only when something else created this session's record after the collision
+/// guard above and before the write, since the writer keeps a staging file only
+/// when it replaces a record that exists (`publish_rename_first` in
+/// `rocm_core::atomic_write`); the rollback below is defensive against that.
+/// Production passes [`RemoteSessionRecord::write`].
+fn serve_with_transport_writing(
+    transport: &dyn Transport,
+    paths: &AppPaths,
+    peer_host: &str,
+    request: &ServeRequest,
+    write_record: impl FnOnce(&RemoteSessionRecord, &AppPaths) -> Result<()>,
+) -> Result<()> {
     let session_id = RemoteSessionRecord::id_for(peer_host, request.remote_port);
     // Refuse a name something already sits under, exactly as `publish` refuses a
     // port that already forwards somewhere else.
@@ -297,7 +326,26 @@ fn serve_with_transport(
         // can know the remote service id, so any failure between the two — a
         // registry it cannot parse, a publish that will not confirm — leaves the
         // key behind with no record beside it.
-        if RemoteSessionRecord::path_in(paths, &session_id).exists() {
+        let record_path = RemoteSessionRecord::path_in(paths, &session_id);
+        if record_path.exists() {
+            // A record `load_all` refuses is invisible to `stop`, so pointing at
+            // `stop` for it would be the same provably failing advice as for a
+            // lone key. The refusal names the file and why it was refused, and
+            // for a foreign owner, a `remote_cli` this tool never writes or a
+            // misnamed file also how to clear it (under root, to run as the
+            // record's owner rather than to remove it), so no remedy is added
+            // here that could contradict it. A record that cannot be read or
+            // parsed, or whose id breaks the id rules, carries none.
+            if let Err(refusal) = session::read_recorded(paths, &session_id) {
+                bail!(
+                    "a session record for {} on port {} is on this machine, but it cannot be \
+                     used: {refusal:#}\n\
+                     `rocm remote stop` cannot reach a record it refuses. To serve on this \
+                     machine without clearing it, use another port with `--remote-port`.",
+                    request.target,
+                    request.remote_port,
+                );
+            }
             bail!(
                 "a session is already recorded for {} on port {}.\n\
                  Serving again here would take over its credential and could leave it \
@@ -314,15 +362,21 @@ fn serve_with_transport(
              this machine, with no session recorded beside it.\n\
              An earlier attempt got far enough to mint a key and not far enough to record \
              what it started, so a model may be running there untracked.\n\
-             Check the machine: ssh {} -- rocm services list\n\
+             Check the machine: ssh {} -- {}\n\
              Once you are sure nothing is using it, delete: {}\n\
              Or serve on another port with `--remote-port`.",
             request.target,
             request.remote_port,
             request.target,
+            crate::service_hints::remote_services_list_hint("rocm"),
             session::key_path(paths, &session_id).display()
         );
     }
+
+    // The sessions directory is where this run's credential and record will go.
+    // A directory this user may not use is refused here, before the machine is
+    // prepared, rather than after a CLI or ROCm has been installed on it.
+    session::ensure_sessions_dir(paths)?;
 
     println!("Preparing {} ...", request.target);
     let remote_cli = bootstrap::ensure_ready_with(
@@ -418,8 +472,10 @@ fn serve_with_transport(
             return Err(error.context(format!(
                 "lost contact with {} while starting the model, so it may or may not be \
                  running.\n\
-                 Check with: ssh {} -- {remote_cli} services list",
-                request.target, request.target
+                 Check with: ssh {} -- {}",
+                request.target,
+                request.target,
+                crate::service_hints::remote_services_list_hint(&remote_cli)
             )));
         }
     };
@@ -451,11 +507,12 @@ fn serve_with_transport(
             // credential rather than implying it was all cleaned up.
             return Err(error.context(format!(
                 "a model may now be running on {} port {} with nothing tracking it.\n\
-                     Check with: ssh {} -- {remote_cli} services list\n\
+                     Check with: ssh {} -- {}\n\
                      Its API key was kept at {} - it is the only copy.",
                 request.target,
                 request.remote_port,
                 request.target,
+                crate::service_hints::remote_services_list_hint(&remote_cli),
                 session::key_path(paths, &session_id).display()
             )));
         }
@@ -490,7 +547,7 @@ fn serve_with_transport(
         base_url,
         created_at_unix_ms: RemoteSessionRecord::now(),
     };
-    if let Err(error) = record.write(paths) {
+    if let Err(error) = write_record(&record, paths) {
         // The endpoint is live and published at this point. Without a record
         // nothing on this machine knows it exists, so leaving it up would be
         // exactly the untracked exposure the whole design tries to avoid.
@@ -502,6 +559,20 @@ fn serve_with_transport(
             Some(&remote_service_id),
             Some((request.tailnet_port, request.remote_port)),
         );
+        // A write fails with a kept record only when another process created
+        // this session's record after the collision guard above (see
+        // `serve_with_transport_writing`). The kept record is then the only copy
+        // of this session's record, and it is only unwanted once the rollback
+        // has left nothing running. When
+        // `unwind_partial_serve` returns leftovers, the model or its endpoint may
+        // still be up and its API key is kept for that reason, so the record is
+        // kept too, with the writer's advice to rename it into place: `rocm
+        // remote stop` can then reach the session.
+        let error = if leftovers.is_empty() {
+            RemoteSessionRecord::discard_failed_write(error)
+        } else {
+            error
+        };
         return Err(describe_leftovers(
             error.context("could not record the session on this machine"),
             &request.target,
@@ -545,8 +616,7 @@ fn unwind_partial_serve(
 
     if let Some(service_id) = service_id {
         match transport.exec(&crate::service_hints::remote_service_stop_hint(
-            remote_cli,
-            &shell_quote(service_id),
+            remote_cli, service_id,
         )) {
             Ok(outcome) if outcome.success => {}
             Ok(outcome) => leftovers.push(format!(
@@ -597,8 +667,9 @@ fn describe_leftovers(error: anyhow::Error, target: &str, leftovers: &[String]) 
     }
     error.context(format!(
         "{target} was left with things this command could not undo:\n{}\n\
-         Check it with: ssh {target} -- rocm services list",
-        bullets(leftovers)
+         Check it with: ssh {target} -- {}",
+        bullets(leftovers),
+        crate::service_hints::remote_services_list_hint("rocm")
     ))
 }
 
@@ -651,15 +722,19 @@ fn remote_serve_command(remote_cli: &str, request: &ServeRequest) -> String {
     let mut command = format!(
         "IFS= read -r ROCM_SERVE_API_KEY && export ROCM_SERVE_API_KEY && \
          {remote_cli} serve {} --managed --require-api-key --host {} --port {}",
-        shell_quote(&request.model),
+        rocm_core::posix_shell_quote(&request.model),
         publish::LOOPBACK,
         request.remote_port
     );
     if let Some(engine) = &request.engine {
-        let _ = write!(command, " --engine {}", shell_quote(engine));
+        let _ = write!(
+            command,
+            " --engine {}",
+            rocm_core::posix_shell_quote(engine)
+        );
     }
     if let Some(gpu) = &request.gpu {
-        let _ = write!(command, " --gpu {}", shell_quote(gpu));
+        let _ = write!(command, " --gpu {}", rocm_core::posix_shell_quote(gpu));
     }
     command
 }
@@ -905,22 +980,20 @@ fn observe(transport: &dyn Transport, record: &RemoteSessionRecord) -> SessionOb
 
 fn status(session: Option<&str>) -> Result<()> {
     let paths = AppPaths::discover()?;
-    let sessions = match session {
-        Some(needle) => vec![session::resolve(&paths, needle)?],
-        None => session::load_all(&paths)?,
+    let loaded = if let Some(needle) = session {
+        // `resolve` already names any refused record when nothing matches; a
+        // match is reported on its own.
+        session::LoadedSessions {
+            records: vec![session::resolve(&paths, needle)?],
+            refused: Vec::new(),
+        }
+    } else {
+        session::load_all(&paths)?
     };
-
-    if sessions.is_empty() {
-        println!("No remote sessions have been started from this machine.");
-        println!();
-        println!("Start one with `rocm remote serve <machine> <model>`.");
-        return Ok(());
-    }
-
-    let observations = sessions
-        .iter()
-        .map(|record| {
-            let observed = SshTransport::new(&record.target, record.ssh_port).map_or_else(
+    print!(
+        "{}",
+        status_report(&paths, &loaded, |record| {
+            SshTransport::new(&record.target, record.ssh_port).map_or_else(
                 // A record naming a machine ssh cannot address is not a reason
                 // to hide every other session from the listing.
                 //
@@ -935,12 +1008,50 @@ fn status(session: Option<&str>) -> Result<()> {
                     publish: publish::PublishObservation::Unreachable(format!("{error:#}")),
                 },
                 |transport| observe(&transport, record),
-            );
-            (record.clone(), observed)
+            )
         })
-        .collect::<Vec<_>>();
-    print!("{}", render_status(&paths, &observations));
+    );
     Ok(())
+}
+
+/// Everything `status` prints, from what `load_all` returned and a way to
+/// observe each usable session.
+///
+/// The observer is passed in so a test can drive the whole report — including
+/// whether refused records are counted — without a machine to probe.
+fn status_report(
+    paths: &AppPaths,
+    loaded: &session::LoadedSessions,
+    observe_one: impl Fn(&RemoteSessionRecord) -> SessionObservation,
+) -> String {
+    let refused = loaded.refused_summary();
+    if loaded.records.is_empty() {
+        return render_no_sessions(refused.as_deref());
+    }
+    let observations = loaded
+        .records
+        .iter()
+        .map(|record| (record.clone(), observe_one(record)))
+        .collect::<Vec<_>>();
+    let mut output = render_status(paths, &observations);
+    if let Some(refused) = refused {
+        let _ = write!(output, "\n{refused}\n");
+    }
+    output
+}
+
+/// What `status` prints when it has no usable session to report.
+///
+/// "No remote sessions have been started" is only true when nothing was
+/// refused: a refused record is a session this machine started and may still be
+/// serving, so that case says so instead of claiming there is nothing.
+fn render_no_sessions(refused: Option<&str>) -> String {
+    match refused {
+        Some(refused) => format!("No usable remote sessions are recorded.\n\n{refused}\n"),
+        None => "No remote sessions have been started from this machine.\n\n\
+                 Start one with `rocm remote serve <machine> <model>`.\n"
+            .to_owned(),
+    }
 }
 
 /// Render sessions with their two lifecycles kept apart.
@@ -1105,7 +1216,7 @@ fn stop_with_transport(
     let withdrawn = publish::withdraw(transport, record.tailnet_port, record.remote_port);
     let stopped = transport.exec(&crate::service_hints::remote_service_stop_hint(
         &record.remote_cli,
-        &shell_quote(&record.remote_service_id),
+        &record.remote_service_id,
     ));
     let stop_failure = describe_stop_failure(&stopped);
     let model_stopped = stop_failure.is_none();
@@ -1141,12 +1252,12 @@ fn stop_with_transport(
             bail!(
                 "the endpoint for {} was withdrawn, but its model could not be stopped: {why}\n\
                  The session is still listed so you can retry with `rocm remote stop {}`.\n\
-                 To check the machine: ssh {} -- {} services list\n\
+                 To check the machine: ssh {} -- {}\n\
                  To forget it locally anyway: rocm remote stop {} --force",
                 record.session_id,
                 record.session_id,
                 record.target,
-                record.remote_cli,
+                crate::service_hints::remote_services_list_hint(&record.remote_cli),
                 record.session_id
             );
         }
@@ -1234,28 +1345,13 @@ fn render_stopped(
             let _ = writeln!(
                 output,
                 "  model may still hold the GPU - check with:\n    \
-                 ssh {} -- {} services list",
-                record.target, record.remote_cli
+                 ssh {} -- {}",
+                record.target,
+                crate::service_hints::remote_services_list_hint(&record.remote_cli)
             );
         }
     }
     output
-}
-
-/// Quote a value for a POSIX remote shell.
-///
-/// Model names and engine flags are user-supplied values being placed into a
-/// command line that a shell on another machine will interpret. Anything not
-/// obviously inert gets single-quoted, with embedded single quotes closed and
-/// re-opened, so no input can end the quoting and start a new command.
-fn shell_quote(value: &str) -> String {
-    let inert = |character: char| {
-        character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/' | ':' | '=')
-    };
-    if !value.is_empty() && value.chars().all(inert) {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
@@ -1328,6 +1424,61 @@ mod tests {
             base_url: "http://gpu-box.example-tailnet.ts.net:8000/v1".to_owned(),
             created_at_unix_ms: 1,
         }
+    }
+
+    /// A session record is plain JSON in the user's data dir, and its
+    /// `remote_cli` is the one field placed into the remote command line
+    /// unquoted — it has to be, so the remote shell expands the `$HOME` in
+    /// `$HOME/.local/bin/rocm`. Any other value would be parsed by the remote
+    /// shell as part of the command line the next time `rocm remote status`
+    /// polled, so a record naming one is refused before it is used.
+    ///
+    /// Driven through `load_all`, the path every consumer actually uses, rather
+    /// than through the validator directly: that is what proves the check is
+    /// wired in rather than merely present.
+    #[test]
+    fn a_tampered_remote_cli_never_reaches_the_remote_shell() {
+        let (root, paths) = temp_paths("remote-cli");
+        std::fs::create_dir_all(paths.remote_sessions_dir()).unwrap();
+        std::fs::write(
+            paths
+                .remote_sessions_dir()
+                .join("remote-gpu-box-11434.json"),
+            r#"{"session_id":"remote-gpu-box-11434","target":"gpu-box",
+                "peer_host":"gpu-box.example-tailnet.ts.net","ssh_port":null,
+                "model":"qwen","remote_service_id":"svc-1",
+                "remote_cli":"rocm; touch /tmp/unexpected #","remote_port":11434,
+                "tailnet_port":8000,"base_url":"http://x/v1","created_at_unix_ms":1}"#,
+        )
+        .unwrap();
+
+        let records = session::load_all(&paths)
+            .expect("one bad record must not fail the read")
+            .records;
+        assert!(
+            records.is_empty(),
+            "a record naming an unexpected remote CLI must be refused, not acted on: {records:?}"
+        );
+
+        // And the legitimate forms still load, so the guard is a filter on
+        // tampering rather than on remote sessions in general.
+        for cli in ["rocm", bootstrap::REMOTE_CLI_PATH] {
+            let mut record = sample_record();
+            record.remote_cli = cli.to_owned();
+            record.write(&paths).unwrap();
+            assert_eq!(
+                session::load_all(&paths)
+                    .unwrap()
+                    .records
+                    .iter()
+                    .filter(|loaded| loaded.remote_cli == cli)
+                    .count(),
+                1,
+                "`{cli}` is a form this tool writes and must keep loading"
+            );
+            std::fs::remove_file(record.path(&paths)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1439,36 +1590,6 @@ mod tests {
         assert!(command.contains("--gpu 1"), "{command}");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn hostile_values_survive_a_real_shell_as_one_literal_argument() {
-        // The property that matters is not the shape of the quoting but what a
-        // shell does with it. Ask one: each value must come back byte-identical,
-        // proving it was neither expanded nor split nor able to start a second
-        // command.
-        for value in [
-            "x'; rm -rf ~; echo '",
-            "$(id)",
-            "`id`",
-            "a b",
-            "it's",
-            "*",
-            "--not-a-flag",
-            "qwen2.5-7b-instruct",
-        ] {
-            let output = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("printf %s {}", shell_quote(value)))
-                .output()
-                .expect("sh should run");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                value,
-                "shell mangled {value:?}"
-            );
-        }
-    }
-
     #[test]
     fn a_hostile_model_name_is_quoted_into_the_remote_command() {
         let command = remote_serve_command(
@@ -1483,16 +1604,6 @@ mod tests {
         assert!(command.contains(r"'\''"), "{command}");
         // And the flags we control still follow it as real flags.
         assert!(command.contains("--require-api-key"), "{command}");
-    }
-
-    #[test]
-    fn shell_quoting_leaves_ordinary_values_alone_and_wraps_the_rest() {
-        for inert in ["qwen2.5-7b-instruct", "vllm", "/models/a.gguf", "auto"] {
-            assert_eq!(shell_quote(inert), inert);
-        }
-        assert_eq!(shell_quote("a b"), "'a b'");
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
     }
 
     #[test]
@@ -2050,7 +2161,7 @@ mod tests {
             "the surviving credential must be the winner's, not an emptied file"
         );
         assert_eq!(
-            session::load_all(&paths).expect("load").len(),
+            session::load_all(&paths).expect("load").records.len(),
             1,
             "one session, not one per racer"
         );
@@ -2078,6 +2189,55 @@ mod tests {
              the hint prints, --yes included: {:?}",
             transport.calls()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The service ids the two remote stop paths send, split the way the remote
+    /// shell will split them. `remote_service_stop_hint` quotes the id itself,
+    /// so a caller that quoted it again would send the quotes as part of the id.
+    fn sent_stop_argvs(transport: &ScriptedTransport) -> Vec<Vec<String>> {
+        transport
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                TransportCall::Exec { command, .. } if command.contains("services stop") => {
+                    shlex::split(&command)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stop_argv(service_id: &str) -> Vec<String> {
+        ["rocm", "services", "stop", service_id, "--yes"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // Mutation: quoting the id at either call site as well as in the hint
+    // builder, or at neither, fails this.
+    #[test]
+    fn both_remote_stop_paths_send_the_service_id_as_one_word() {
+        let awkward = "svc 'a b'";
+
+        let (root, paths) = temp_paths("unwind-awkward-id");
+        let transport = ScriptedTransport::new(vec![ScriptedStep::ok("services stop", "")]);
+        let leftovers =
+            unwind_partial_serve(&transport, &paths, "sess", "rocm", Some(awkward), None);
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(sent_stop_argvs(&transport), vec![stop_argv(awkward)]);
+        let _ = std::fs::remove_dir_all(root);
+
+        let (root, paths) = temp_paths("stop-awkward-id");
+        let mut record = seeded_session(&paths);
+        record.remote_service_id = awkward.to_owned();
+        let transport = ScriptedTransport::new(vec![
+            ScriptedStep::ok("tailscale serve status", "{}"),
+            ScriptedStep::ok("services stop", ""),
+        ]);
+        stop_with_transport(&transport, &paths, &record, false).expect("a confirmed stop succeeds");
+        assert_eq!(sent_stop_argvs(&transport), vec![stop_argv(awkward)]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2208,6 +2368,164 @@ mod tests {
             sent_key.ends_with('\n'),
             "the key must arrive as a complete line or `read` fails and nothing \
              serves; got {sent_key:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record write that fails the way the shared writer does on Windows when a
+    /// partial replace took the old record away and the retry failed too: the new
+    /// record stays in a staging file and the error says to rename it into place.
+    /// Real `serve` reaches that only through a second writer that created the
+    /// record after its collision guard, so the failure is injected here rather
+    /// than staged. The staging file and the record's own path are left in `kept`.
+    fn write_that_keeps_its_record(
+        kept: &std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>,
+    ) -> impl FnOnce(&RemoteSessionRecord, &AppPaths) -> Result<()> + '_ {
+        move |record, paths| {
+            let bytes = serde_json::to_vec_pretty(record)?;
+            let failed = rocm_core::atomic_write::write_file_atomically_with_publish(
+                &record.path(paths),
+                &bytes,
+                |attempt| std::ffi::OsString::from(format!("serve-{attempt}")),
+                || {},
+                |_, _| {
+                    Err(rocm_core::atomic_write::destination_removed_error(
+                        std::io::Error::other("replace failed"),
+                        std::io::Error::other("retry failed"),
+                    ))
+                },
+            );
+            *kept.borrow_mut() = failed
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<rocm_core::atomic_write::KeptReplacement>())
+                .map(|kept| (kept.kept().to_path_buf(), kept.destination().to_path_buf()));
+            failed
+        }
+    }
+
+    /// The order the remote saw `needle` commands in, for rollback ordering.
+    fn position_of_exec(transport: &ScriptedTransport, needle: &str) -> Option<usize> {
+        transport.calls().iter().position(
+            |call| matches!(call, TransportCall::Exec { command, .. } if command.contains(needle)),
+        )
+    }
+
+    /// `serve` writes the session record last, after the model is up and its
+    /// endpoint published, so a write that fails rolls all of it back. When that
+    /// rollback completes (the endpoint is confirmed withdrawn and the model
+    /// stopped) a record kept by the writer would bring back a session that no
+    /// longer exists, so it is removed and the error does not advise renaming it.
+    /// The remote answers the status check differently once the withdrawal has
+    /// run, which is what makes this a clean rollback and not a partial one.
+    #[test]
+    fn a_session_record_that_cannot_be_written_rolls_serve_back_and_drops_the_kept_record() {
+        let (root, paths) = temp_paths("serve-record-write-fails-clean");
+        let mut steps = full_serve_steps();
+        steps.push(ScriptedStep::ok("tailscale serve --tcp=8000 off", ""));
+        steps.push(
+            ScriptedStep::ok("tailscale serve status --json", "{}").once_ran("--tcp=8000 off"),
+        );
+        steps.push(ScriptedStep::ok("services stop svc-1", ""));
+        let transport = ScriptedTransport::new(steps);
+        let kept = std::cell::RefCell::new(None);
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request().remote_port);
+
+        let error = serve_with_transport_writing(
+            &transport,
+            &paths,
+            peer_host,
+            &request(),
+            write_that_keeps_its_record(&kept),
+        )
+        .expect_err("a record that cannot be written fails serve");
+        let rendered = format!("{error:#}");
+
+        let (kept, _) = kept
+            .take()
+            .expect("the injected failure must keep the new record");
+        assert!(
+            !kept.exists(),
+            "the rollback left the kept record where someone could rename it back"
+        );
+        assert!(
+            !rendered.contains("rename that file"),
+            "the error still advises restoring a session that was rolled back: {rendered}"
+        );
+        assert!(
+            rendered.contains("could not record the session on this machine")
+                && rendered.contains("retry failed"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("could not undo"),
+            "the rollback was meant to complete: {rendered}"
+        );
+        let withdrawn = position_of_exec(&transport, "--tcp=8000 off");
+        let stopped = position_of_exec(&transport, "services stop svc-1 --yes");
+        assert!(
+            withdrawn.is_some() && stopped.is_some() && withdrawn < stopped,
+            "the endpoint is withdrawn before the model is stopped: {:?}",
+            transport.calls()
+        );
+        assert!(
+            !session::key_path(&paths, &session_id).exists(),
+            "a completed rollback clears the API key"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The other half: when the remote still reports the endpoint published after
+    /// the withdrawal, the rollback is incomplete, the model may still be running
+    /// and `unwind_partial_serve` keeps the API key. The kept record is then the
+    /// only copy of the session's record, so it is kept too, with the writer's
+    /// advice, and renaming it as advised gives a record `stop` can reach.
+    #[test]
+    fn an_incomplete_rollback_keeps_the_record_the_writer_kept_and_its_advice() {
+        let (root, paths) = temp_paths("serve-record-write-fails-partial");
+        let mut steps = full_serve_steps();
+        steps.push(ScriptedStep::ok("tailscale serve --tcp=8000 off", ""));
+        steps.push(ScriptedStep::ok("services stop svc-1", ""));
+        let transport = ScriptedTransport::new(steps);
+        let kept = std::cell::RefCell::new(None);
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request().remote_port);
+
+        let error = serve_with_transport_writing(
+            &transport,
+            &paths,
+            peer_host,
+            &request(),
+            write_that_keeps_its_record(&kept),
+        )
+        .expect_err("a record that cannot be written fails serve");
+        let rendered = format!("{error:#}");
+
+        let (kept, record_path) = kept
+            .take()
+            .expect("the injected failure must keep the new record");
+        assert!(
+            kept.is_file(),
+            "an incomplete rollback must keep the only copy of the record: {rendered}"
+        );
+        assert!(
+            rendered.contains("rename that file")
+                && rendered.contains("may still be published")
+                && rendered.contains("it is the only copy"),
+            "{rendered}"
+        );
+        assert!(
+            session::key_path(&paths, &session_id).exists(),
+            "an incomplete rollback keeps the API key"
+        );
+
+        std::fs::rename(&kept, &record_path).expect("the advised rename");
+        assert_eq!(
+            session::read_recorded(&paths, &session_id)
+                .expect("the restored record is one `stop` can reach")
+                .session_id,
+            session_id
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2478,5 +2796,312 @@ mod tests {
             .is_none(),
             "a successful stop is not a failure"
         );
+    }
+
+    /// Plant a record for `session_id` whose `remote_cli` is one this tool never
+    /// writes, so `load_all` refuses it. Returns its path.
+    fn plant_refused_record(paths: &AppPaths, session_id: &str) -> std::path::PathBuf {
+        let mut record = sample_record();
+        record.session_id = session_id.to_owned();
+        record.write(paths).unwrap();
+        let path = record.path(paths);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["remote_cli"] = serde_json::Value::String("rocm; true #".to_owned());
+        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        path
+    }
+
+    /// Only `remote_cli` is pinned when a record is read, because it is the one
+    /// field placed unquoted into the remote command. The machine name is not
+    /// vetted there: it is checked where it becomes an ssh argument, and a
+    /// record naming an ssh option instead of a machine is refused at that
+    /// point, before ssh runs.
+    #[test]
+    fn a_record_naming_an_ssh_option_as_its_machine_never_reaches_ssh() {
+        let (root, paths) = temp_paths("target-option");
+        let mut record = sample_record();
+        record.target = "-oProxyCommand=touch /tmp/unexpected".to_owned();
+        record.write(&paths).unwrap();
+        let mut aliased = sample_record();
+        aliased.session_id = "remote-other-box-11434".to_owned();
+        aliased.target = "user@-oProxyCommand=true".to_owned();
+        aliased.write(&paths).unwrap();
+
+        let loaded = session::load_all(&paths).unwrap();
+        assert_eq!(loaded.records.len(), 2);
+        for record in &loaded.records {
+            let refusal = SshTransport::new(&record.target, record.ssh_port)
+                .err()
+                .unwrap_or_else(|| panic!("{:?} reached ssh as a destination", record.target))
+                .to_string();
+            assert!(
+                refusal.contains("would be read as an option by ssh"),
+                "{refusal}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A refused record is a session this machine started and may still be
+    /// serving, so `status` must not say there are none. What it prints is
+    /// computed from what `load_all` returned, and asserted against it.
+    #[test]
+    fn status_with_only_refused_records_does_not_claim_there_are_none() {
+        let (root, paths) = temp_paths("status-refused");
+        let path = plant_refused_record(&paths, "remote-gpu-box-11434");
+
+        let loaded = session::load_all(&paths).unwrap();
+        assert!(loaded.records.is_empty());
+        let printed = status_report(&paths, &loaded, |_| unreachable!("nothing to observe"));
+        assert!(
+            !printed.contains("No remote sessions have been started"),
+            "a refused record is not the absence of a session"
+        );
+        assert!(
+            printed.contains("1 remote session record(s) were refused")
+                && printed.contains(&path.display().to_string())
+                && printed.contains("may still be serving"),
+            "the listing must count and name the refused record"
+        );
+        assert!(
+            !printed.contains("rocm remote stop"),
+            "`stop` cannot reach a refused record, so it must not be offered"
+        );
+
+        // With nothing refused, the empty listing is still the plain one.
+        std::fs::remove_file(&path).unwrap();
+        let loaded = session::load_all(&paths).unwrap();
+        let printed = status_report(&paths, &loaded, |_| unreachable!("nothing to observe"));
+        assert!(
+            printed.contains("No remote sessions have been started"),
+            "with nothing refused the empty listing is the plain one"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `status <id>` and `stop <id>` (with or without `--force`) all go through
+    /// `resolve`, so naming a refused record must say it was refused, not that
+    /// nothing is recorded.
+    #[test]
+    fn resolving_a_refused_record_names_it() {
+        let (root, paths) = temp_paths("resolve-refused");
+        let path = plant_refused_record(&paths, "remote-gpu-box-11434");
+
+        let error = format!(
+            "{:#}",
+            session::resolve(&paths, "remote-gpu-box-11434").unwrap_err()
+        );
+        assert!(
+            !error.contains("no remote sessions are recorded"),
+            "the record is there; it was refused: {error}"
+        );
+        assert!(
+            error.contains("were refused") && error.contains(&path.display().to_string()),
+            "{error}"
+        );
+
+        // Beside a usable session, a miss still names the refused one.
+        let mut usable = sample_record();
+        usable.session_id = "remote-other-box-11434".to_owned();
+        usable.write(&paths).unwrap();
+        let error = format!("{:#}", session::resolve(&paths, "no-such").unwrap_err());
+        assert!(
+            error.contains("remote-other-box-11434") && error.contains(&path.display().to_string()),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `serve`'s collision guard used to say "Stop it first: rocm remote stop
+    /// <id>" for any record on disk — advice that provably fails for one `stop`
+    /// refuses. It names the file instead, and once the record is repaired the
+    /// guard is back to the ordinary refusal whose `stop` advice works.
+    #[test]
+    fn serving_over_a_refused_record_names_the_file_not_stop() {
+        let (root, paths) = temp_paths("serve-over-refused");
+        let request = request();
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request.remote_port);
+        let path = plant_refused_record(&paths, &session_id);
+
+        let transport = ScriptedTransport::new(Vec::new());
+        let error = serve_with_transport(&transport, &paths, peer_host, &request)
+            .expect_err("a refused record still holds the name");
+        let rendered = format!("{error:#}");
+        assert!(
+            !rendered.contains(&format!("rocm remote stop {session_id}")),
+            "`stop` cannot reach a refused record: {rendered}"
+        );
+        // The remedy is the refusal's own, said once, not a second one added by
+        // the guard.
+        assert!(
+            rendered.contains("cannot be used")
+                && rendered.contains(&path.display().to_string())
+                && rendered.contains("unexpected remote CLI")
+                && rendered.contains("set \"remote_cli\" in the file back"),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("does not stop").count(), 1, "{rendered}");
+        assert!(transport.calls().is_empty(), "{:?}", transport.calls());
+
+        // Repaired as the refusal says, the record is one `stop` can reach,
+        // and the guard says so.
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["remote_cli"] = serde_json::Value::String("rocm".to_owned());
+        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(session::resolve(&paths, &session_id).is_ok());
+        let rendered = format!(
+            "{:#}",
+            serve_with_transport(&transport, &paths, peer_host, &request).unwrap_err()
+        );
+        assert!(
+            rendered.contains(&format!("rocm remote stop {session_id}")),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sessions directory this user may not use is refused before anything
+    /// reaches the machine, not after it has been provisioned.
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_a_foreign_sessions_directory_before_touching_the_machine() {
+        let (root, paths) = temp_paths("serve-foreign-dir");
+        std::fs::create_dir_all(paths.remote_sessions_dir()).unwrap();
+        let request = request();
+        let someone_else = session::current_uid_for_tests().wrapping_add(1);
+
+        let transport = ScriptedTransport::new(Vec::new());
+        let error = session::with_expected_owner(someone_else, || {
+            serve_with_transport(
+                &transport,
+                &paths,
+                "gpu-box.example-tailnet.ts.net",
+                &request,
+            )
+            .unwrap_err()
+        });
+        assert!(
+            format!("{error:#}").contains("owned by another user"),
+            "{error:#}"
+        );
+        assert!(
+            transport.calls().is_empty(),
+            "nothing may be sent before the refusal: {:?}",
+            transport.calls()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Beside a usable session, a refused record is still counted: the listing
+    /// is followed by the same summary, so the user learns of the session that
+    /// is not listed and may still be serving.
+    #[test]
+    fn status_counts_refused_records_beside_usable_sessions() {
+        let (root, paths) = temp_paths("status-mixed");
+        let mut usable = sample_record();
+        usable.session_id = "remote-other-box-11434".to_owned();
+        usable.write(&paths).unwrap();
+        let refused = plant_refused_record(&paths, "remote-gpu-box-11434");
+
+        let loaded = session::load_all(&paths).unwrap();
+        let printed = status_report(&paths, &loaded, |_| SessionObservation {
+            server: ServerHealth::Unreachable,
+            publish: publish::PublishObservation::Unreachable("not probed in a test".to_owned()),
+        });
+        // The messages leave the listing out: it is asserted on, not shown.
+        assert!(
+            printed.contains("remote-other-box-11434"),
+            "the usable session must be listed"
+        );
+        assert!(
+            printed.contains("1 remote session record(s) were refused")
+                && printed.contains(&refused.display().to_string()),
+            "the refused record must be counted and named beside it"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record somebody else owns is refused by `serve`'s guard through the
+    /// same owner check `load_all` uses, so it is not offered `stop` either.
+    #[cfg(unix)]
+    #[test]
+    fn serving_over_a_record_another_user_owns_names_the_file_not_stop() {
+        let (root, paths) = temp_paths("serve-foreign-record");
+        let request = request();
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request.remote_port);
+        let mut record = sample_record();
+        record.session_id = session_id.clone();
+        record.write(&paths).unwrap();
+        let someone_else = session::current_uid_for_tests().wrapping_add(1);
+
+        let transport = ScriptedTransport::new(Vec::new());
+        let rendered = session::with_expected_owner(someone_else, || {
+            format!(
+                "{:#}",
+                serve_with_transport(&transport, &paths, peer_host, &request).unwrap_err()
+            )
+        });
+        assert!(
+            rendered.contains("owned by another user")
+                && rendered.contains(&record.path(&paths).display().to_string()),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("rocm remote stop {session_id}")),
+            "{rendered}"
+        );
+        assert!(transport.calls().is_empty(), "{:?}", transport.calls());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Under `sudo -E`, `serve` reads the user's own record as another user's.
+    /// The guard passes on the refusal's root advice — run as the owner — and
+    /// adds no advice to get rid of the record that would contradict it.
+    #[cfg(unix)]
+    #[test]
+    fn serving_under_root_over_the_users_own_record_says_to_run_as_them() {
+        let (root, paths) = temp_paths("serve-under-root");
+        let request = request();
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let mut record = sample_record();
+        record.session_id = RemoteSessionRecord::id_for(peer_host, request.remote_port);
+        record.write(&paths).unwrap();
+        let mut user = session::current_uid_for_tests();
+        if user == 0 {
+            // Run as root already: hand the record to an unprivileged uid, so
+            // the comparison below still sees somebody else's file.
+            user = 65534;
+            std::os::unix::fs::lchown(record.path(&paths), Some(user), None).unwrap();
+        }
+
+        let transport = ScriptedTransport::new(Vec::new());
+        let rendered = session::with_expected_owner(0, || {
+            format!(
+                "{:#}",
+                serve_with_transport(&transport, &paths, peer_host, &request).unwrap_err()
+            )
+        });
+        assert!(
+            rendered.contains(&format!("(uid {user}), not under sudo")),
+            "{rendered}"
+        );
+        for advice in [
+            "delete it",
+            "restore its ownership",
+            "Deleting it",
+            "remove it",
+        ] {
+            assert!(
+                !rendered.contains(advice),
+                "{advice:?} under root: {rendered}"
+            );
+        }
+        assert!(transport.calls().is_empty(), "{:?}", transport.calls());
+        assert!(record.path(&paths).exists(), "the record is left in place");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

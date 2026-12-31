@@ -5,7 +5,7 @@
 //! System-installed ROCm SDK detection and probing.
 //!
 //! Locates a ROCm SDK installed outside the managed runtime registry (for
-//! example via `amdgpu-install` or a distro package into `/opt/rocm`) and
+//! example via AMD's package repository or a distro package into `/opt/rocm`) and
 //! validates that it is usable: the HIP runtime library is present, at least
 //! one ROCm tool exists under `bin/`, and a version can be resolved. GPU
 //! absence is deliberately *not* a probe failure — gfx enumeration is
@@ -17,9 +17,16 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
-use crate::examine::{AMDGPU_INSTALL_MARKERS, extract_rocm_version};
-use crate::host_gpu::{OPTIONAL_COMMAND_TIMEOUT, capture_optional_path_command_with_env};
+use crate::command_capture::CommandOutcome;
+use crate::examine::REPO_NATIVE_INSTALL_MARKERS;
+use crate::process::run_bounded;
+use crate::rocm_install::rocm_install_version;
+
+/// How long an SDK tool gets to answer; one that hangs reads as no answer.
+const SDK_TOOL_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Environment variables that name a system ROCm root, in precedence order.
 const SYSTEM_ROCM_ENV_VARS: &[&str] = &["ROCM_PATH", "ROCM_HOME", "HIP_PATH"];
@@ -42,7 +49,7 @@ pub struct SystemSdkProbe {
     /// Resolved ROCm version string.
     #[serde(default)]
     pub version: String,
-    /// `Some("amdgpu-install")` when amdgpu-install repo markers are present.
+    /// `Some("repo-native")` when AMD package-repository markers are present.
     #[serde(default)]
     pub install_method: Option<String>,
     /// Existing tool directories: `root/bin`, `root/llvm/bin`.
@@ -149,10 +156,10 @@ pub fn probe_system_rocm_sdk(root: &Path) -> Result<SystemSdkProbe> {
         .filter(|path| path.is_dir())
         .collect();
 
-    let install_method = AMDGPU_INSTALL_MARKERS
+    let install_method = REPO_NATIVE_INSTALL_MARKERS
         .iter()
         .any(|marker| Path::new(marker).exists())
-        .then(|| "amdgpu-install".to_owned());
+        .then(|| "repo-native".to_owned());
 
     let gfx_targets = enumerate_system_gfx_targets(&root, &library_paths);
 
@@ -208,34 +215,21 @@ pub fn validate_system_sdk_probe(probe: &SystemSdkProbe) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the SDK version: `.info/version`, `.info/version-utils`,
-/// `.info/version-libs` (trimmed), then a `rocm-X.Y[.Z]` component of the
-/// canonicalized path, then `hipconfig --version` with a bounded timeout.
+/// Resolve the SDK version the way every other install probe does
+/// ([`rocm_install_version`]), then `hipconfig --version` with a bounded timeout.
 fn resolve_system_sdk_version(root: &Path) -> Option<String> {
-    for name in ["version", "version-utils", "version-libs"] {
-        if let Ok(text) = fs::read_to_string(root.join(".info").join(name)) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(version) = root.to_str().and_then(extract_rocm_version) {
-        return Some(version);
-    }
-    let hipconfig = root.join("bin").join("hipconfig");
-    if hipconfig.is_file()
-        && let Some(output) = capture_optional_path_command_with_env(
-            &hipconfig,
-            &["--version"],
-            &[],
-            OPTIONAL_COMMAND_TIMEOUT,
-        )
-        && let Some(token) = output.split_whitespace().next()
-    {
-        return Some(token.to_owned());
-    }
-    None
+    rocm_install_version(root).or_else(|| {
+        let mut command = Command::new(root.join("bin").join("hipconfig"));
+        command.arg("--version");
+        let output = sdk_tool_stdout(command)?;
+        output.split_whitespace().next().map(str::to_owned)
+    })
+}
+
+/// Stdout of an SDK tool that exited 0 in time; `None` for any other run.
+fn sdk_tool_stdout(command: Command) -> Option<String> {
+    let capture = run_bounded(command, SDK_TOOL_TIMEOUT, "ROCm SDK tool");
+    matches!(capture.outcome, CommandOutcome::Exited(0)).then_some(capture.stdout)
 }
 
 /// Best-effort gfx targets via `bin/rocm_agent_enumerator`.
@@ -250,15 +244,13 @@ fn enumerate_system_gfx_targets(root: &Path, library_paths: &[PathBuf]) -> Vec<S
     if !tool.is_file() {
         return Vec::new();
     }
-    let mut envs: Vec<(&str, OsString)> = Vec::new();
+    let mut command = Command::new(tool);
     if !library_paths.is_empty()
-        && let Ok(joined) = std::env::join_paths(library_paths.iter().cloned())
+        && let Ok(joined) = std::env::join_paths(library_paths)
     {
-        envs.push(("LD_LIBRARY_PATH", joined));
+        command.env("LD_LIBRARY_PATH", joined);
     }
-    let Some(output) =
-        capture_optional_path_command_with_env(&tool, &[], &envs, OPTIONAL_COMMAND_TIMEOUT)
-    else {
+    let Some(output) = sdk_tool_stdout(command) else {
         return Vec::new();
     };
     let mut targets: Vec<String> = Vec::new();

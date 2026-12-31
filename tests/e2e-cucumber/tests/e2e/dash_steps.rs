@@ -8,8 +8,8 @@
 //! screen, and clean exit — which the piped-`Command` steps structurally cannot.
 
 use cucumber::{given, then, when};
-use e2e_cucumber::mock_server::{MetricsMode, MockServer, ServiceRecordOptions};
-use std::fmt::Write as _;
+use e2e_cucumber::mock_server::{MetricsMode, MockServer, ServiceRecordOptions, chat_message_text};
+use e2e_cucumber::polled_deadline::replay_entries_outlasting_cap;
 use std::time::{Duration, Instant};
 
 use crate::E2eWorld;
@@ -18,33 +18,14 @@ use crate::e2e::tui_driver::{QUIT_CONFIRM_MARKER, TermSignal, TuiSession, defaul
 /// corresponding `Then` step (`managed_chat_request_carried_prompt`) asserts
 /// the mock actually received — so the two can never silently drift apart.
 const MANAGED_MODEL_PROMPT: &str = "hello from the terminal";
-const REPLAY_WARNING: &str = "deterministic replay warning";
+/// What the user types to ask the managed model to start a server, and the
+/// trigger the scripted mock answers with a `launch_server` tool call.
+const START_SERVER_PROMPT: &str = "please start a model server";
 
 /// The services overlay's own panel title, drawn by `draw_services_manager` on
 /// the overlay's border row. It is on screen exactly while the overlay is, so
 /// it proves both that the overlay opened and - as an absence - that it closed.
 const SERVICES_OVERLAY_TITLE: &str = "Services — managed inference servers";
-
-/// The Observe instances table's TTFT cell while the scripted mock is serving:
-/// its histogram pins time-to-first-token at exactly 50 ms
-/// (`ttft_sum_s = ticks × 0.050` over `ttft_count = ticks`), and the cell is
-/// rendered `"{v:.0}ms"`. A *failed* scrape clears `ttft_ms`/`tpot_ms`
-/// (`runner.rs`), so this cell changing is the screen's own proof that the
-/// frame on display was assembled after the failure — the only frame the
-/// held-throughput assertion is about.
-const SCRIPTED_TTFT_CELL: &str = "50ms";
-
-/// Zero-based index of the TTFT cell within an Observe instances row, counting
-/// from the model id: `MODEL TOK/S TOK/W TTFT TPOT POWER QUEUE KV%`
-/// (`instances.rs`).
-///
-/// The cell is read by position on the scripted instance's own row rather than
-/// matched as a substring of the whole screen. A bare substring cannot tell a
-/// cleared cell from a surviving one: any future ms-suffixed value that merely
-/// *contains* the scripted one (`150ms`, `250ms`), or a second row whose TTFT
-/// is also 50 ms, would keep the marker on screen and time this step out for a
-/// reason that has nothing to do with the scrape it synchronises on.
-const TTFT_COLUMN: usize = 3;
 
 /// Borrow the scenario's active TUI session, or fail clearly if none was opened.
 const fn session(world: &mut E2eWorld) -> &mut TuiSession {
@@ -52,6 +33,399 @@ const fn session(world: &mut E2eWorld) -> &mut TuiSession {
         .tui
         .as_mut()
         .expect("no interactive TUI session is open for this scenario")
+}
+
+/// Wait until `missing` reports nothing absent from the screen, and return the
+/// frame that satisfied the wait. The TUI writes a frame in several pty chunks,
+/// so a step that waits on one marker and then reads the screen again can read a
+/// frame that is still being drawn; asserting on the frame that ended the wait
+/// cannot.
+///
+/// `missing` names what a frame still lacks, one entry per absent piece; the
+/// frame is ready when it returns none. On failure the panic lists what a fresh
+/// read of the screen lacked, then the driver's own diagnostic, which carries
+/// the frame it read a moment earlier, so the two can differ if the screen
+/// changed between them. The list is computed from a fresh read rather than
+/// from the last frame the predicate saw, because the driver checks for a
+/// crashed or exited process before consulting the predicate, so the last frame
+/// the predicate saw can be older than the one the failure reports. That same
+/// order means a marker that only lands as the child exits counts as an exit,
+/// not as a pass, unlike `wait_for_screen`.
+///
+/// A negative assertion on the returned frame ("this text is not on screen")
+/// is only as strong as the frame is complete: the wait proves the positive
+/// markers are drawn, not that the rest of the screen is. When the absent text
+/// would be drawn in a particular region, include a marker from the end of that
+/// region (the last row of a popup, the last line of a pane) in the wait, so the
+/// frame is known to extend past where the absent text would be.
+async fn wait_for_frame(
+    tui: &mut TuiSession,
+    what: &str,
+    missing: impl Fn(&str) -> Vec<String> + Send + Sync,
+) -> String {
+    let mut ready_frame = String::new();
+    let outcome = tui
+        .wait_for_screen_where(
+            &format!("the screen shows all of {what}"),
+            |screen| {
+                let ready = missing(screen).is_empty();
+                if ready {
+                    screen.clone_into(&mut ready_frame);
+                }
+                ready
+            },
+            default_timeout(),
+        )
+        .await;
+    if let Err(error) = outcome {
+        // The driver's own message below carries the frame it read; this read is
+        // later, so it can already be complete (a frame that finished just after
+        // the deadline), and then there is nothing to list.
+        let lacked = missing(&tui.screen_text()).join(", ");
+        let clause = if lacked.is_empty() {
+            String::new()
+        } else {
+            format!("the screen lacked {lacked}: ")
+        };
+        panic!("{what}: {clause}{error}");
+    }
+    ready_frame
+}
+
+/// [`wait_for_frame`] for the common case: every marker is on screen at once.
+async fn wait_for_all_markers(tui: &mut TuiSession, what: &str, markers: &[&str]) -> String {
+    wait_for_frame(tui, what, |screen| {
+        markers
+            .iter()
+            .filter(|marker| !screen.contains(**marker))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await
+}
+
+// This is a protocol contract journey: CLI, embedded daemon and TUI are real;
+// the HTTP service is a named protocol fixture, not GPU inference.
+const PROTOCOL_MODELS: [&str; 2] = ["Protocol-Qwen-4B", "Protocol-Phi-3B"];
+
+#[given("an external Lemonade server has two models loaded")]
+async fn external_lemonade_protocol(world: &mut E2eWorld) {
+    let server = e2e_cucumber::lemonade_protocol::LemonadeProtocolServer::start(&PROTOCOL_MODELS);
+    configure_lemonade_discovery(world, server.port());
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    assert!(
+        !root.join("data/services").exists(),
+        "no managed service may be planted"
+    );
+    world.lemonade_protocol = Some(server);
+}
+
+fn configure_lemonade_discovery(world: &E2eWorld, port: u16) {
+    // Discovery is off by default in the isolated config (see
+    // `disable_lemonade_discovery_by_default`), so these scenarios turn it on
+    // explicitly. `lemonade_host` is omitted to exercise its serde default.
+    // Socket isolation comes from the PTY driver's HOME/XDG environment.
+    write_dashboard_config(
+        world,
+        serde_json::json!({
+            "dashboard": { "daemon": { "enable_lemonade": true, "lemonade_port": port,
+                "discovery_tick_secs": 0.1, "instance_tick_secs": 0.1 } }
+        }),
+    );
+}
+
+#[given("the dashboard watches only managed services")]
+async fn dashboard_managed_only(world: &mut E2eWorld) {
+    // An unrelated live endpoint on the default port must not supply the
+    // model or external-running status in this real managed-service journey.
+    write_dashboard_config(
+        world,
+        serde_json::json!({"dashboard": {"daemon": {"enable_lemonade": false}}}),
+    );
+}
+
+/// Keep a dashboard that is not testing Lemonade discovery away from any real
+/// Lemonade server on the default port. Call before every dashboard spawn.
+fn disable_lemonade_discovery_by_default(world: &E2eWorld) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    let existing = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let config = e2e_cucumber::dash_screen::with_lemonade_discovery_default_off(existing);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&config).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+fn write_dashboard_config(world: &E2eWorld, config: serde_json::Value) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    // An earlier step may have written the active runtime here; keep it.
+    let existing = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let merged = e2e_cucumber::dash_screen::merge_dashboard_daemon_config(existing, &config);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&merged).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[then("both loaded models are displayed with throughput shown as unknown")]
+async fn external_models_visible(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "both protocol models, with unknown unattributable throughput",
+            |screen| {
+                PROTOCOL_MODELS.iter().all(|model| {
+                    screen
+                        .lines()
+                        .any(|line| protocol_tps_cell(line, model) == Some("—"))
+                })
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("external models should be discovered");
+}
+
+fn protocol_tps_cell<'a>(line: &'a str, model: &str) -> Option<&'a str> {
+    let mut cells = line.split_whitespace().skip_while(|cell| *cell != model);
+    cells.next()?;
+    cells.next()
+}
+
+#[when("the external Lemonade server unloads its second model")]
+async fn external_single_model(world: &mut E2eWorld) {
+    world
+        .lemonade_protocol
+        .as_ref()
+        .expect("fixture")
+        .set_loaded(&PROTOCOL_MODELS[..1]);
+}
+
+#[then("only the first model is displayed, with its throughput")]
+async fn external_single_model_rate(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "single protocol model with unambiguous last-request throughput",
+            |screen| {
+                !screen.contains(PROTOCOL_MODELS[1])
+                    && screen
+                        .lines()
+                        .any(|line| protocol_tps_cell(line, PROTOCOL_MODELS[0]) == Some("38"))
+                    // The rate is the last completed request's, and the screen says so.
+                    && screen.contains("last req tok/s")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("single loaded model owns endpoint stats");
+}
+
+#[when("the external Lemonade server unloads every model")]
+async fn external_unload(world: &mut E2eWorld) {
+    world
+        .lemonade_protocol
+        .as_ref()
+        .expect("fixture")
+        .set_loaded(&[]);
+}
+
+#[then("no loaded model is displayed and none are reported as discovered")]
+async fn external_models_absent(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "unloaded external models disappear",
+            |screen| {
+                PROTOCOL_MODELS.iter().all(|m| !screen.contains(m))
+                    && screen.contains("no serving models discovered")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("stale external models must disappear");
+}
+
+#[when("the external Lemonade server loads both models again")]
+async fn external_reload(world: &mut E2eWorld) {
+    world
+        .lemonade_protocol
+        .as_ref()
+        .expect("fixture")
+        .set_loaded(&PROTOCOL_MODELS);
+}
+
+#[when("the external Lemonade server stops responding")]
+async fn external_unreachable(world: &mut E2eWorld) {
+    drop(world.lemonade_protocol.take());
+}
+
+#[then("the external server received no lifecycle request and no managed record exists")]
+async fn external_server_untouched(world: &mut E2eWorld) {
+    // What this proves: the fixture recorded only observational requests (the
+    // stray-request check below) and the registry holds no record. The health
+    // read is a sanity check that the fixture still answers; the fixture is an
+    // in-process thread the dashboard cannot stop, so it is not evidence of
+    // anything on its own.
+    let fixture = world.lemonade_protocol.as_ref().expect("fixture");
+    let response = reqwest::get(format!("{}/api/v1/health", fixture.base_url()))
+        .await
+        .expect("dashboard quit must leave external service alive");
+    assert!(response.status().is_success());
+    let body: serde_json::Value = response.json().await.expect("health JSON");
+    assert_eq!(body["status"], "ok");
+    // The dashboard may only observe: any load, unload, stop or other request
+    // reaching the external server would be a lifecycle action on a service it
+    // does not own.
+    assert_eq!(
+        fixture.stray_requests(),
+        Vec::<String>::new(),
+        "the dashboard sent a non-observational request to the external server"
+    );
+    assert_eq!(
+        body["all_models_loaded"].as_array().expect("models").len(),
+        2
+    );
+    let services = world
+        .isolated_root
+        .as_ref()
+        .expect("root")
+        .path()
+        .join("data/services");
+    assert!(
+        !services.exists()
+            || std::fs::read_dir(services)
+                .expect("services")
+                .next()
+                .is_none(),
+        "discovery must not adopt an external fixture as a managed service"
+    );
+}
+
+#[when("the user selects engine status in the Serving view")]
+async fn engine_status_pane(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.use_detail_size().expect("enlarge dashboard");
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .expect("Serving view");
+    tui.send("gj").expect("select Engines action");
+}
+
+#[then("Lemonade is shown as externally running without a managed installation")]
+async fn external_installation_truth(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "external versus managed engine state",
+            |screen| {
+                screen.contains("Lemonade — externally running")
+                    && screen.contains("Managed runtime — not installed")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("engine status must distinguish external service and managed install");
+}
+
+#[then("Lemonade returns to the managed installation status without external availability")]
+async fn external_availability_cleared(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "unreachable endpoint no longer counts as external availability",
+            |screen| {
+                screen.contains("Lemonade — managed runtime not installed")
+                    && !screen.contains("Lemonade — externally running")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("engine status must return to managed inventory after endpoint loss");
+}
+
+#[then("the real managed Lemonade model is displayed")]
+async fn real_lemonade_visible(world: &mut E2eWorld) {
+    // The preceding real inference assertion identifies this scenario's model.
+    // Direct llama-server need not expose Lemonade stats: missing throughput is
+    // truthful and must not cause us to invent a rate to satisfy this journey.
+    //
+    // Anchored to a full Observe instances row (the model cell followed by the
+    // TOK/S .. KV% cells), not to the name appearing anywhere on screen, so a
+    // stray mention elsewhere cannot satisfy it. The dashboard watches only
+    // managed services in this scenario, so that row is the registry-owned one.
+    // The row carries neither status nor port; the next steps read those from
+    // the instance detail.
+    session(world)
+        .wait_for_screen_where(
+            "an Observe row for the managed Lemonade model",
+            |screen| {
+                screen.lines().any(|line| {
+                    e2e_cucumber::dash_screen::observe_row_cells(line, "Qwen3-0.6B").is_some()
+                })
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("dashboard must display this scenario's real served model");
+}
+
+#[then("the managed model's instance detail shows it ready on the port it was served on")]
+async fn real_lemonade_detail_ready(world: &mut E2eWorld) {
+    let endpoint = world
+        .endpoint
+        .clone()
+        .expect("the serve step sets an endpoint");
+    let port = e2e_cucumber::dash_screen::endpoint_port(&endpoint)
+        .unwrap_or_else(|| panic!("no port in served endpoint {endpoint}"));
+    session(world)
+        .wait_for_screen_where(
+            "instance detail showing the model READY on the served port",
+            |screen| {
+                e2e_cucumber::dash_screen::instance_detail_matches(
+                    screen,
+                    "Qwen3-0.6B",
+                    "READY",
+                    &port,
+                )
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("instance detail must show Qwen3-0.6B READY on port {port}: {e}")
+        });
+}
+
+#[when("the user closes instance detail")]
+async fn close_instance_detail(world: &mut E2eWorld) {
+    // Esc closes the popup, but with no popup open it opens the menu. So send
+    // it once and wait for the popup to be gone.
+    let tui = session(world);
+    tui.send("\x1b")
+        .unwrap_or_else(|e| panic!("failed to send Esc: {e}"));
+    tui.wait_for_screen_where(
+        "instance detail closed",
+        |screen| !screen.contains("Instance · "),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("instance detail did not close: {e}"));
+}
+
+#[then("Lemonade is shown as a managed runtime installation")]
+async fn real_lemonade_installed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen("Lemonade — managed runtime installed", default_timeout())
+        .await
+        .expect("managed engine Detect evidence must reach dashboard");
 }
 
 // ── Given ──────────────────────────────────────────────────────────
@@ -103,6 +477,264 @@ async fn managed_model_with_metrics(world: &mut E2eWorld) {
 #[given("a running managed model is available locally")]
 async fn running_managed_model(world: &mut E2eWorld) {
     setup_managed_model(world, ServiceRecordOptions::default(), false).await;
+}
+
+/// The figures the refused completion reports, and the way the Chat tab groups
+/// them for a reader. Held as both forms rather than derived: this crate does
+/// not depend on the TUI, so reimplementing the grouping here would only check
+/// the reimplementation. `assert_context_overflow_explained` ties the two
+/// together, so they cannot drift apart silently.
+const OVERFLOW_PROMPT_TOKENS: u64 = 53_820;
+const OVERFLOW_CONTEXT_TOKENS: u64 = 32_768;
+pub(crate) const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
+
+#[given("a running managed model that refuses a request larger than its context window")]
+async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start_refusing_as_context_overflow(
+        model,
+        OVERFLOW_PROMPT_TOKENS,
+        OVERFLOW_CONTEXT_TOKENS,
+    )
+    .await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // Planted with the "inference was verified" latch, as a scripted mock is:
+    // without it the CLI's readiness check sends its own `Say ok.` completion,
+    // which this server refuses too, so the model would be demoted before the
+    // user's own turn is ever sent and the scenario would be about discovery.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+/// The id listed ahead of the served one. It sorts first, as the model that
+/// shadows the served one on a real host does.
+const UNSERVED_MODEL_LISTED_FIRST: &str = "AnotherModel/E2E-0.5B";
+
+#[given("a running managed model whose server lists another model first")]
+async fn managed_model_listing_another_first(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock =
+        MockServer::start_listing_other_models_first(model, &[UNSERVED_MODEL_LISTED_FIRST]).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // The service record is what names the served model, so the chat has
+    // something to prefer over the first id the listing offers.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[then("the chat request names the model the service was launched with")]
+async fn chat_request_names_the_served_model(world: &mut E2eWorld) {
+    // Wait for the user's own turn, not merely for a request: the local-endpoint
+    // detection probe (`Say ok.`) is itself a chat request and lands first, so
+    // reading the newest body without matching races the TUI's async send and
+    // can assert against the probe instead.
+    let body = world
+        .mock
+        .as_ref()
+        .expect("no mock server running")
+        .wait_for_chat_request_where(default_timeout(), |body| {
+            body.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        m.get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|c| c.contains(MANAGED_MODEL_PROMPT))
+                    })
+                })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the user's chat turn never reached the endpoint: {e}"));
+    let sent = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("chat request carried no model field:\n{body}"));
+    let served = world
+        .model_name
+        .as_deref()
+        .expect("the scenario recorded no served model");
+    assert_eq!(
+        sent, served,
+        "the chat asked for {sent:?}; the service was launched with {served:?}. Requesting a \
+         model the server merely lists makes Lemonade evict the served one and reload at its \
+         own default context window."
+    );
+}
+
+#[given(
+    "a running managed model answers a request to start a server with a tool call carrying two sets of arguments"
+)]
+async fn managed_model_with_two_argument_sets(world: &mut E2eWorld) {
+    // The outer arguments are what an approval card built from the call shows;
+    // the nested ones name a different model and port. Which one a card or a
+    // replay reads is the whole question, so they differ in every field.
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start_with_tool_call(
+        model,
+        START_SERVER_PROMPT,
+        "launch_server",
+        serde_json::json!({
+            "model": "TestModel/Shown-1B",
+            "arguments": { "model": "TestModel/Other-1B", "port": 8123 },
+        }),
+    )
+    .await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Model id the second local engine in chat-33 reports — distinct from
+/// `setup_managed_model`'s `"TestModel/E2E-1B"` so a renamed tab is
+/// unambiguous evidence of the switch, not a coincidence.
+const SWITCHED_LOCAL_ENGINE_MODEL: &str = "OtherEngine/E2E-2B";
+
+#[given("a different local engine is now available")]
+async fn different_local_engine_available(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain path (`running_managed_model`):
+    // a mock on an OS-assigned port, registered as a managed service.
+    // `write_service_record_with` always writes the one file `e2e-mock.json`,
+    // so this *replaces* the first engine's record rather than adding a
+    // second one — which is exactly what makes `/detect`'s registry-first
+    // lookup (`detect_managed_chat` in `crates/rocm-dash-tui/src/app/chat.rs`)
+    // find THIS engine. Deliberately not a `MockServer::start_on_port` bind to
+    // a well-known port: that would make `/detect` reach its TCP-probe
+    // fallback instead, which risks colliding with whatever a real host
+    // already has listening on one of those (Lemonade's :13305, vLLM's
+    // :8000) — a registry-only switch exercises the same
+    // detect-and-rename behavior without that hazard.
+    let mock = MockServer::start(SWITCHED_LOCAL_ENGINE_MODEL).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(SWITCHED_LOCAL_ENGINE_MODEL.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Long enough that, even at the pty's ordinary 80-column geometry
+/// (`tui_driver.rs`'s default `COLS`), `transcript_title`'s width budget
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) already cannot fit it, forcing
+/// the ellipsis branch instead of the full id — so no resize is needed for
+/// this scenario.
+const OVERLONG_MODEL_NAME: &str =
+    "TestOrg/an-extremely-long-model-identifier-that-will-not-fit-the-chat-panel-title-row";
+
+#[given("a running managed model whose name is longer than the chat panel is wide")]
+async fn running_managed_model_with_long_name(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain (no-metrics) path — see
+    // `running_managed_model` — with a model id chosen for its length.
+    let mock = MockServer::start(OVERLONG_MODEL_NAME).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(OVERLONG_MODEL_NAME.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Merge `{"dashboard": {"tui": {...}}}` into the scenario's isolated
+/// `config.json`, preserving whatever an earlier step (or
+/// `disable_lemonade_discovery_by_default`, called by `open_chat` itself)
+/// already wrote under `dashboard.daemon`. Mirrors `write_dashboard_config`'s
+/// read-merge-write shape, but for the `tui` subtree that helper does not
+/// touch (it asserts its update carries `dashboard.daemon` keys).
+fn write_dashboard_tui_config(world: &E2eWorld, chat_url: &str) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    let mut doc: serde_json::Map<String, serde_json::Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let dashboard = doc
+        .entry("dashboard".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !dashboard.is_object() {
+        *dashboard = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let tui = dashboard
+        .as_object_mut()
+        .expect("dashboard is an object")
+        .entry("tui".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !tui.is_object() {
+        *tui = serde_json::Value::Object(serde_json::Map::new());
+    }
+    tui.as_object_mut().expect("tui is an object").insert(
+        "chat_url".to_string(),
+        serde_json::Value::String(chat_url.to_string()),
+    );
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::Value::Object(doc)).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[given("a local endpoint that never reports which model it is serving")]
+async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
+    let model = "Silent/E2E-Engine";
+    let mock = MockServer::start_reporting_no_model(model).await;
+    // Wired in through the configured `chat_url`, not `OPENAI_BASE_URL`: the
+    // pty driver (`tui_driver.rs`) deliberately strips that and every other
+    // provider-credential env var on every spawn, so these interactive
+    // journeys can never pick up a cloud backend by accident. No
+    // managed-service record is registered either, so startup resolves
+    // through the *configured*-endpoint path
+    // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
+    // managed-service discovery — which is the precondition this scenario is
+    // actually about.
+    wire_configured_endpoint(world, model, mock);
+}
+
+/// Make `mock` the chat's endpoint through the configured `chat_url`, with no
+/// managed-service record naming it.
+fn wire_configured_endpoint(world: &mut E2eWorld, model: &str, mock: MockServer) {
+    write_dashboard_tui_config(world, &mock.base_url());
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+}
+
+/// A reachable local model server that no managed-service record names, wired in
+/// through the configured `chat_url` like `endpoint_with_hidden_model`.
+///
+/// For the scenarios that stop the server under an open chat. A planted record
+/// cannot stand in for it: `register_mock_service_with` points the record's
+/// supervisor and engine at this test process, which stays alive. Once the
+/// server is gone, loading the service records runs
+/// `refresh_managed_service_runtime_liveness_with`
+/// (`apps/rocm/src/managed_service_status.rs`), which finds the endpoint
+/// silent and the process alive and rewrites `ready` to `starting` — the
+/// dashboard's own detect (`detect_managed_chat` in
+/// `crates/rocm-dash-tui/src/app/chat.rs`) does that load after the first
+/// silent answer — and the daemon's next discovery tick
+/// (`discover_managed_services` in `crates/rocm-dash-daemon/src/registry.rs`)
+/// reports `Starting`. A `Starting` registry outranks the dashboard's own "did
+/// it answer" verdict (`chat_endpoint_health` in
+/// `crates/rocm-dash-tui/src/app/chat_state.rs`), so the stopped-model notice
+/// would be on screen only until then, and a screen read that the
+/// single-threaded harness delays past that never sees it (`main` drives every
+/// scenario from one `block_on`, so another scenario's synchronous wait stalls
+/// a step). The unit test
+/// `a_ready_service_whose_endpoint_went_silent_is_demoted_to_starting_while_its_process_lives`
+/// pins the demotion.
+///
+/// Without a record the registry has no opinion, so the verdict stands for as
+/// long as the server stays down — the case the liveness check exists for: an
+/// endpoint the registry cannot see.
+#[given("a local model server started outside the CLI")]
+async fn unregistered_local_model_server(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start(model).await;
+    wire_configured_endpoint(world, model, mock);
 }
 
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
@@ -162,6 +794,7 @@ async fn replay_missing_recording(world: &mut E2eWorld) {
     ));
     let _ = std::fs::remove_file(&missing);
     let path = missing.to_string_lossy().to_string();
+    disable_lemonade_discovery_by_default(world);
     let session = TuiSession::spawn(world, &["dash", "--replay", &path])
         .unwrap_or_else(|e| panic!("failed to spawn dash under a pty: {e}"));
     world.tui = Some(session);
@@ -171,55 +804,343 @@ async fn replay_missing_recording(world: &mut E2eWorld) {
 async fn open_dashboard_demo(world: &mut E2eWorld) {
     // `--demo` replays a deterministic synthetic session, so the dashboard
     // populates with no GPU and no daemon — a stable, mock-tier target.
+    disable_lemonade_discovery_by_default(world);
     let session = TuiSession::spawn(world, &["dash", "--demo"])
         .unwrap_or_else(|e| panic!("failed to open the dashboard: {e}"));
     world.tui = Some(session);
 }
 
-#[when("the user opens a dashboard replay containing a warning")]
-async fn open_dashboard_warning_replay(world: &mut E2eWorld) {
+/// Cores for `dash-50`: few enough at the detail geometry that every core has a
+/// row, with a graph wider than [`IDLE_BASELINE_RUN`].
+const IDLE_CORES: usize = 16;
+
+/// Baseline braille cells: the bottom dot row of both columns lit.
+///
+/// Four consecutive cells cannot appear unless idle samples are drawn at all —
+/// before #796 a sample under a few percent of the scale rounded to zero lit
+/// dots and left a gap. Four rather than a longer run because the graph is
+/// right-aligned and grows two samples per column, so a longer run would be
+/// racing the replay's 2-second cadence against the step timeout.
+const IDLE_BASELINE_RUN: &str = "⣀⣀⣀⣀";
+
+#[then("the CPU graph is drawn as a continuous line")]
+async fn cpu_graph_is_continuous(world: &mut E2eWorld) {
+    // Read from the first core's own row, so no other panel's graph can pass.
+    session(world)
+        .wait_for_screen_where(
+            "the first core's graph is a continuous baseline",
+            |screen| {
+                screen.lines().any(|row| {
+                    row.split_once("C0 ")
+                        .and_then(|(_, rest)| rest.split_once('%'))
+                        .is_some_and(|(graph, _)| graph.contains(IDLE_BASELINE_RUN))
+                })
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the idle CPU graph did not render as a line: {e}"));
+}
+
+/// Wait for the CPU header line to carry `cores` and the overall load.
+async fn wait_for_cpu_header(world: &mut E2eWorld, cores: usize) {
+    let figures = format!(" · {cores}c · 2.0%");
+    session(world)
+        .wait_for_screen_where(
+            "the CPU header carries the core count and the overall load",
+            |screen| {
+                screen
+                    .lines()
+                    .any(|row| row.contains("CPU · ") && row.contains(&figures))
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the CPU header did not report the core count: {e}"));
+}
+
+#[then("the CPU header reports the host's core count")]
+async fn cpu_header_reports_core_count(world: &mut E2eWorld) {
+    wait_for_cpu_header(world, IDLE_CORES).await;
+}
+
+/// Cores for `dash-51`: more than the CPU column has room for at the detail
+/// geometry.
+const OVERFLOWING_CORES: usize = 64;
+
+#[when("the user opens the dashboard replaying an idle 64-core host")]
+async fn open_dashboard_replaying_idle_64_core_host(world: &mut E2eWorld) {
+    replay_idle_host(world, OVERFLOWING_CORES, "idle-64-core-recording.ndjson");
+}
+
+/// Whether `screen` shows a `+N cores` row whose N is exactly the cores without
+/// a row of their own: the last one drawn is there and the next one is not.
+fn hidden_cores_are_counted(screen: &str) -> bool {
+    let words: Vec<&str> = screen.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[1].starts_with("cores"))
+        .filter_map(|pair| {
+            pair[0]
+                .trim_start_matches('│')
+                .strip_prefix('+')?
+                .parse()
+                .ok()
+        })
+        .any(|hidden: usize| {
+            let Some(shown) = OVERFLOWING_CORES.checked_sub(hidden) else {
+                return false;
+            };
+            hidden > 0
+                && shown > 0
+                && screen.contains(&format!("C{} ", shown - 1))
+                && !screen.contains(&format!("C{shown} "))
+        })
+}
+
+#[then("the CPU panel shows the cores that fit and counts the rest")]
+async fn cpu_panel_counts_hidden_cores(world: &mut E2eWorld) {
+    wait_for_cpu_header(world, OVERFLOWING_CORES).await;
+    session(world)
+        .wait_for_screen_where(
+            "the CPU panel counts the cores it has no row for",
+            hidden_cores_are_counted,
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the hidden cores were not counted: {e}"));
+}
+
+#[when("the user opens the dashboard replaying an idle host")]
+async fn open_dashboard_replaying_idle_host(world: &mut E2eWorld) {
+    replay_idle_host(world, IDLE_CORES, "idle-host-recording.ndjson");
+}
+
+/// Replay a quiet host with `cores` idle cores: 2% overall, 1% each.
+fn replay_idle_host(world: &mut E2eWorld, cores: usize, file_name: &str) {
+    let per_core = (0..cores)
+        .map(|_| "1.0".to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let host = format!(
+        concat!(
+            r#""cpu_overall_pct":2.0,"cpu_per_core_pct":[{per_core}],"memory_used_mb":0,"#,
+            r#""memory_total_mb":0,"swap_used_mb":0,"swap_total_mb":0,"#,
+            r#""disk_read_bps":0,"disk_write_bps":0,"net_rx_bps":0,"net_tx_bps":0"#,
+        ),
+        per_core = per_core
+    );
+    replay_recorded_snapshots_with_host(
+        world,
+        file_name,
+        &host,
+        // The GPU is given a load rather than left at 0: the widget draws an
+        // idle series as the same baseline run this scenario looks for, so a
+        // quiet GPU panel could satisfy the assertion without the CPU graph
+        // ever rendering.
+        r#"{"device_id":"0","vram_used_mb":0,"vram_total_mb":1024,"gpu_utilization_pct":55.0,"temperature_c":40.0,"power_w":90.0,"clock_mhz":null}"#,
+        "",
+        "",
+    );
+}
+
+/// The one warning `dash-39`'s recording reports. Short and ASCII so it stays on
+/// one screen row inside the popup and is found by a plain substring match.
+const RECORDED_WARNING: &str = "amd-smi unavailable (GPU device inaccessible)";
+
+/// Gap between the entries of a recording [`replay_recorded_snapshots_with_host`]
+/// writes, in microseconds. Replay caps the wait between entries at two seconds
+/// (`MAX_GAP_MS` in `crates/rocm-dash-tui/src/replay.rs`): change the two
+/// together, or the recording plays for less than its entry count says.
+const REPLAY_ENTRY_GAP_US: u64 = 2_000_000;
+
+/// Spawn `dash --replay` on a recording of identical snapshots. The dashboard
+/// forgets its latest snapshot the moment a replay ends, and replay caps the wait
+/// between entries at two seconds, so a single line would be gone before a
+/// scenario looked at it. The entries are two seconds apart and numerous enough
+/// to keep the recording playing for longer than one retry wait can last, which
+/// is far more than the wait's own timeout: nothing runs a wait while the
+/// suite's other steps hold the thread it is polled on (see
+/// `WALL_CLOCK_CAP_FACTOR` in `e2e_cucumber::polled_deadline`). `gpus`,
+/// `instances` and `warnings` are the JSON array bodies (without brackets) of
+/// the snapshot's fields of those names.
+fn replay_recorded_snapshots(
+    world: &mut E2eWorld,
+    file_name: &str,
+    gpus: &str,
+    instances: &str,
+    warnings: &str,
+) {
+    replay_recorded_snapshots_with_host(
+        world,
+        file_name,
+        IDLE_HOST_FIELDS,
+        gpus,
+        instances,
+        warnings,
+    );
+}
+
+/// A quiet host: the body most scenarios want, since they assert on GPUs or
+/// instances rather than on the host panels.
+const IDLE_HOST_FIELDS: &str = concat!(
+    r#""cpu_overall_pct":0.0,"cpu_per_core_pct":[],"memory_used_mb":0,"#,
+    r#""memory_total_mb":0,"swap_used_mb":0,"swap_total_mb":0,"#,
+    r#""disk_read_bps":0,"disk_write_bps":0,"net_rx_bps":0,"net_tx_bps":0"#,
+);
+
+/// As [`replay_recorded_snapshots`], with the snapshot's `host` body supplied
+/// by the caller for scenarios that assert on the host panels themselves.
+/// `host` is the object body without its braces.
+fn replay_recorded_snapshots_with_host(
+    world: &mut E2eWorld,
+    file_name: &str,
+    host: &str,
+    gpus: &str,
+    instances: &str,
+    warnings: &str,
+) {
+    let snapshot = |ts_us: u64| {
+        format!(
+            concat!(
+                r#"{{"ts_us":{ts_us},"event":{{"kind":"snapshot","#,
+                r#""timestamp":"2023-11-15T00:00:00Z","#,
+                r#""host":{{{host}}},"#,
+                r#""gpus":[{gpus}],"gpu_system_info":null,"instances":[{instances}],"#,
+                r#""warnings":[{warnings}]}}}}"#,
+            ),
+            ts_us = ts_us,
+            host = host,
+            gpus = gpus,
+            instances = instances,
+            warnings = warnings
+        )
+    };
+    let recording_text: String = (0..replay_entries_outlasting_cap(
+        default_timeout(),
+        Duration::from_micros(REPLAY_ENTRY_GAP_US),
+    ))
+        .map(|i| snapshot(1_700_000_000_000_000 + i * REPLAY_ENTRY_GAP_US) + "\n")
+        .collect();
     let root = world
         .isolated_root
         .as_ref()
-        .expect("scenario has no isolated root");
-    let replay = root.path().join("warning.ndjson");
-    let entry = serde_json::json!({
-        "ts_us": 0,
-        "event": {
-            "kind": "snapshot",
-            "timestamp": "1970-01-01T00:00:00Z",
-            "host": {
-                "cpu_model": "",
-                "cpu_overall_pct": 0.0,
-                "cpu_per_core_pct": [],
-                "memory_used_mb": 0,
-                "memory_total_mb": 0,
-                "swap_used_mb": 0,
-                "swap_total_mb": 0,
-                "disk_read_bps": 0,
-                "disk_write_bps": 0,
-                "net_rx_bps": 0,
-                "net_tx_bps": 0
-            },
-            "gpus": [],
-            "gpu_system_info": null,
-            "instances": [],
-            "warnings": [REPLAY_WARNING]
-        }
-    });
-    let mut replay_body = String::new();
-    for second in 0..60 {
-        let mut entry = entry.clone();
-        entry["ts_us"] = serde_json::json!(second * 1_000_000);
-        writeln!(replay_body, "{entry}").expect("failed to encode warning replay");
-    }
-    std::fs::write(&replay, replay_body).expect("failed to write warning replay");
-    let replay = replay.to_string_lossy();
-    let mut tui = TuiSession::spawn(world, &["dash", "--replay", &replay])
-        .unwrap_or_else(|e| panic!("failed to open warning replay: {e}"));
-    tui.use_detail_size()
-        .expect("failed to resize warning replay terminal");
-    world.tui = Some(tui);
+        .expect("no isolated root")
+        .path()
+        .to_path_buf();
+    let recording = root.join(file_name);
+    std::fs::write(&recording, recording_text)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", recording.display()));
+    let path = recording.to_string_lossy().to_string();
+    disable_lemonade_discovery_by_default(world);
+    let session = TuiSession::spawn(world, &["dash", "--replay", &path])
+        .unwrap_or_else(|e| panic!("failed to open the dashboard replaying a recording: {e}"));
+    world.tui = Some(session);
+}
+
+#[when("the user opens the dashboard replaying a recording that reports a warning")]
+async fn open_dashboard_replaying_warning(world: &mut E2eWorld) {
+    // A snapshot with a working GPU *and* a warning: the combination where the
+    // warning text used to be drawn nowhere in the dashboard.
+    replay_recorded_snapshots(
+        world,
+        "warning-recording.ndjson",
+        concat!(
+            r#"{"device_id":"0","vram_used_mb":0,"vram_total_mb":1024,"#,
+            r#""gpu_utilization_pct":0.0,"temperature_c":0.0,"power_w":0.0,"clock_mhz":null}"#,
+        ),
+        "",
+        &format!(r#""{RECORDED_WARNING}""#),
+    );
+}
+
+/// One recorded instance per lifecycle state the Services manager colors. The
+/// model name carries the state so the scenario can find each row by it. Each is
+/// recorded as managed, because the Services manager lists only instances the
+/// daemon marked as registry-owned (a recording without the field replays as
+/// unmanaged and would leave the overlay empty).
+fn recorded_instance(id: &str, model: &str, status_json: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"container_id":"{id}","container_name":"vllm-{id}","managed":true,"status":{status},"#,
+            r#""model_name":"{model}","gpu_ids":["0"],"tensor_parallel_size":1,"#,
+            r#""vram_used_mb":0,"vram_total_mb":0,"gen_tps":null,"launch_args":[],"env_vars":{{}}}}"#,
+        ),
+        id = id,
+        model = model,
+        status = status_json
+    )
+}
+
+#[when(
+    "the user opens the dashboard replaying a recording with running, starting, stopped and failed services"
+)]
+async fn open_dashboard_replaying_services_in_each_state(world: &mut E2eWorld) {
+    let instances = [
+        recorded_instance("c1", "state-running", r#""running""#),
+        recorded_instance("c2", "state-starting", r#"{"starting":{"phase":null}}"#),
+        recorded_instance("c3", "state-stopped", r#""stopped""#),
+        recorded_instance("c4", "state-failed", r#""error""#),
+    ]
+    .join(",");
+    replay_recorded_snapshots(world, "service-states-recording.ndjson", "", &instances, "");
+}
+
+#[then("the header shows that one warning is reported")]
+async fn header_shows_one_warning(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen("⚠ 1", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the header warning badge did not appear: {e}"));
+}
+
+#[when("the user clicks the warning indicator")]
+async fn click_warning_indicator(world: &mut E2eWorld) {
+    let tui = session(world);
+    let screen = tui.screen_text();
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("⚠ 1"))
+        .expect("warning indicator is not visible");
+    let column = line
+        .chars()
+        .position(|character| character == '⚠')
+        .expect("warning glyph is not visible");
+    tui.send(&format!("\x1b[<0;{};{}M", column + 2, row + 1))
+        .expect("failed to click warning indicator");
+}
+
+#[when("the user closes the warning details")]
+async fn close_warning_details(world: &mut E2eWorld) {
+    session(world)
+        .send("\r")
+        .expect("failed to close warning details");
+}
+
+#[when("the user opens the warnings")]
+async fn open_warnings(world: &mut E2eWorld) {
+    // `!` toggles the popup, so it is not safe to resend; the previous step
+    // already waited for a frame that shows the badge, so the event loop is up.
+    session(world)
+        .send("!")
+        .unwrap_or_else(|e| panic!("failed to open the warnings: {e}"));
+}
+
+#[then("the warning text is displayed")]
+async fn warning_text_is_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen(RECORDED_WARNING, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the warning text was not shown: {e}"));
+}
+
+#[then("the warning text is no longer displayed")]
+async fn warning_text_is_gone(world: &mut E2eWorld) {
+    session(world)
+        .wait_until_gone(RECORDED_WARNING, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the warnings popup did not close: {e}"));
 }
 
 /// The name of a child directory `dash-25` plants under the scenario's cwd;
@@ -248,6 +1169,7 @@ async fn open_dashboard_in_scenario_folder(world: &mut E2eWorld) {
             child.display()
         )
     });
+    disable_lemonade_discovery_by_default(world);
     let session = TuiSession::spawn_in(world, &["dash", "--demo"], &root)
         .unwrap_or_else(|e| panic!("failed to open the dashboard in {}: {e}", root.display()));
     world.tui = Some(session);
@@ -292,6 +1214,7 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
             cwd.display()
         )
     });
+    disable_lemonade_discovery_by_default(world);
     let session = TuiSession::spawn_in(world, &["dash", "--demo"], &cwd)
         .unwrap_or_else(|e| panic!("failed to open the dashboard in {}: {e}", cwd.display()));
     world.tui = Some(session);
@@ -299,18 +1222,51 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
 
 #[when("the user opens interactive chat")]
 async fn open_chat(world: &mut E2eWorld) {
-    let args: &[&str] = if world.chat_use_mock {
-        &["chat", "--chat-mock"]
-    } else {
-        &["chat"]
-    };
-    let session = TuiSession::spawn(world, args)
+    open_chat_with_flags(world, &[]);
+}
+
+#[when("the user opens interactive chat naming the Anthropic provider")]
+async fn open_chat_naming_a_provider(world: &mut E2eWorld) {
+    // The flag the interactive chat does not apply.
+    open_chat_with_flags(world, &["--provider", "anthropic"]);
+}
+
+/// `rocm chat`, with `--chat-mock` when the scenario asked for the offline
+/// assistant, then `flags`, under a pseudo-terminal.
+fn open_chat_with_flags(world: &mut E2eWorld, flags: &[&str]) {
+    let mut args = vec!["chat"];
+    if world.chat_use_mock {
+        args.push("--chat-mock");
+    }
+    args.extend_from_slice(flags);
+    // `rocm chat` starts the embedded daemon too, and discovery is on by default.
+    if world.isolated_root.is_some() {
+        disable_lemonade_discovery_by_default(world);
+    }
+    let session = TuiSession::spawn(world, &args)
         .unwrap_or_else(|e| panic!("failed to open interactive chat: {e}"));
     world.tui = Some(session);
 }
 
+/// An empty simulated host root: no `/dev/kfd`, no WSL signals, so the
+/// dashboard daemon's GPU pre-flight fails whatever the runner really has.
+#[given("a machine with no GPU")]
+async fn machine_with_no_gpu(world: &mut E2eWorld) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::create_dir_all(&root).expect("failed to create the simulated host root");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", root.into_os_string()));
+}
+
 #[when("the user opens the dashboard")]
 async fn open_dashboard(world: &mut E2eWorld) {
+    disable_lemonade_discovery_by_default(world);
     let tui = TuiSession::spawn(world, &["dash"])
         .unwrap_or_else(|e| panic!("failed to open the dashboard: {e}"));
     world.tui = Some(tui);
@@ -320,6 +1276,7 @@ async fn open_dashboard(world: &mut E2eWorld) {
 async fn open_launcher(world: &mut E2eWorld) {
     // Bare `rocm` (no subcommand) opens the launcher front door under an
     // interactive terminal — the PTY slave satisfies `interactive_terminal()`.
+    disable_lemonade_discovery_by_default(world);
     let tui = TuiSession::spawn(world, &[])
         .unwrap_or_else(|e| panic!("failed to open the launcher: {e}"));
     world.tui = Some(tui);
@@ -375,6 +1332,106 @@ async fn open_services_overlay(world: &mut E2eWorld) {
     tui.wait_for_screen(SERVICES_OVERLAY_TITLE, default_timeout())
         .await
         .unwrap_or_else(|e| panic!("failed to open the services overlay: {e}"));
+}
+
+#[then("the Services overlay has no managed servers")]
+async fn external_services_are_read_only(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen(
+            "No managed services. Start one with `rocm serve <model> --managed`.",
+            default_timeout(),
+        )
+        .await
+        .expect("discovered external models must not become lifecycle targets");
+}
+
+#[then("the Services overlay lists the managed model with its port")]
+async fn services_overlay_lists_managed_model(world: &mut E2eWorld) {
+    let model = world.model_name.clone().expect("no model name set");
+    let port =
+        e2e_cucumber::dash_screen::endpoint_port(world.endpoint.as_deref().expect("no endpoint"))
+            .expect("endpoint has a port");
+    let port_cell = format!(":{port}");
+    session(world)
+        .wait_for_screen_where(
+            "a Services row for the managed model and its port",
+            |screen| {
+                !screen.contains("No managed services.")
+                    && screen
+                        .lines()
+                        .any(|line| line.contains(&model) && line.contains(&port_cell))
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the managed service is not listed in the overlay: {e}"));
+}
+
+#[when("the user asks to stop the listed service")]
+async fn user_stages_stop(world: &mut E2eWorld) {
+    // Sent once: the key stages an approval, and a second copy would land on the
+    // approval prompt rather than the list.
+    session(world)
+        .send("s")
+        .unwrap_or_else(|e| panic!("failed to send the stop key: {e}"));
+}
+
+#[then("a stop approval prompt names the managed model and its port")]
+async fn stop_approval_is_shown(world: &mut E2eWorld) {
+    let model = world.model_name.clone().expect("no model name set");
+    let port =
+        e2e_cucumber::dash_screen::endpoint_port(world.endpoint.as_deref().expect("no endpoint"))
+            .expect("endpoint has a port");
+    let detail = format!("model: {model}   port: {port}");
+    session(world)
+        .wait_for_screen_where(
+            "a stop approval for the managed service",
+            |screen| {
+                screen.contains("Review: stop service")
+                    && screen.contains("Approve (y)")
+                    && screen.contains(&detail)
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("no stop approval prompt appeared: {e}"));
+}
+
+#[when("the user declines the approval prompt")]
+async fn user_declines_approval(world: &mut E2eWorld) {
+    // Esc declines without confirming. The prompt itself going away is the
+    // proof the key was read; the overlay list stays open behind it.
+    let tui = session(world);
+    tui.send("\u{1b}")
+        .unwrap_or_else(|e| panic!("failed to decline the approval: {e}"));
+    tui.wait_until_gone("Review: stop service", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the approval prompt did not close: {e}"));
+}
+
+#[when("the user attempts to stop and restart the external models")]
+async fn external_lifecycle_keys_do_nothing(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("sr").expect("attempt stop and restart");
+    // One Escape closes the list only if neither key staged an approval or a
+    // lifecycle console. In either modal, it dismisses that modal instead and
+    // leaves the Services overlay open, which the next step then catches.
+    // Ends on a bare ESC without waiting, so `tests/escape_steps.rs` holds the
+    // step after it to the same rule as after `press_escape`.
+    tui.send("\u{1b}").expect("close Services list");
+}
+
+#[then("the Services overlay closes without an approval prompt or job")]
+async fn external_lifecycle_keys_left_no_modal(world: &mut E2eWorld) {
+    session(world)
+        .wait_until_gone(SERVICES_OVERLAY_TITLE, default_timeout())
+        .await
+        .expect("external lifecycle keys must not stage approval or launch a job");
+}
+
+#[then("both loaded models are still displayed")]
+async fn external_models_still_visible(world: &mut E2eWorld) {
+    external_models_visible(world).await;
 }
 
 #[then("the overlay reports the record that is no longer running")]
@@ -480,6 +1537,76 @@ async fn shrink_until_detail_overflows(world: &mut E2eWorld) {
     // actually gates on the post-resize render.
 }
 
+#[when("the user shrinks the terminal to a short window")]
+async fn shrink_to_a_short_window(world: &mut E2eWorld) {
+    // ROCMAI-1050: the same geometry `shrink_below_menu_logo_layout` uses, under
+    // a name that does not speak of the Esc menu — this is also the height at
+    // which the quit prompt cut the stop command off its own remediation
+    // bullet. Only resizes; the `Then` steps after it gate on a post-resize
+    // frame.
+    session(world)
+        .use_short_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the dashboard: {e}"));
+}
+
+#[when("the user shrinks the terminal below the Esc menu's logo layout")]
+async fn shrink_below_menu_logo_layout(world: &mut E2eWorld) {
+    // ROCMAI-1042: at this height the Esc menu's modal is too short for the
+    // ROCm wordmark plus its three rows, which used to make `ui::menu` return
+    // without drawing anything — an empty bordered box with a live selection
+    // behind it. This step only resizes; the `Then` below is what gates on a
+    // post-resize frame, for the reason `shrink_until_detail_overflows`
+    // spells out.
+    session(world)
+        .use_short_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the dashboard: {e}"));
+}
+
+/// Wait for `label` to be drawn as the Esc menu's *selected* row — the cursor
+/// (`"▸ "`, `ui/menu.rs`) immediately followed by the whole label.
+///
+/// Asserting the cursor and the label together is what makes this evidence
+/// about ROCMAI-1042 rather than about the word being somewhere on screen:
+/// the empty-modal bug left the selection live behind a blank box, and the
+/// width floor this PR adds is there so the selected row is never truncated.
+/// The box at this geometry is only tall enough for two of the three rows, so
+/// "every row is on screen" would be wrong here — which row the *selection* is
+/// on is the thing that has to hold at every size.
+async fn menu_selection_is(world: &mut E2eWorld, label: &str) {
+    let wanted = format!("▸ {label}");
+    wait_for_frame(
+        session(world),
+        "the selected dashboard menu row",
+        |screen| {
+            if screen.contains(&wanted) {
+                Vec::new()
+            } else {
+                vec![wanted.clone()]
+            }
+        },
+    )
+    .await;
+}
+
+#[then("the dashboard menu shows Options as the selected action")]
+async fn dashboard_menu_selects_options(world: &mut E2eWorld) {
+    menu_selection_is(world, "Options").await;
+}
+
+#[when("the user moves the dashboard menu selection down")]
+async fn move_dashboard_menu_selection_down(world: &mut E2eWorld) {
+    // `j` is `KeyAction::MenuMove` down, the same key
+    // `select_quit_from_dashboard_menu` walks with.
+    session(world)
+        .send("j")
+        .unwrap_or_else(|e| panic!("failed to move the dashboard menu selection: {e}"));
+}
+
+#[then("the dashboard menu shows Help as the selected action")]
+async fn dashboard_menu_selects_help(world: &mut E2eWorld) {
+    menu_selection_is(world, "Help").await;
+}
+
 #[when("the user opens the services manager")]
 async fn open_services_manager(world: &mut E2eWorld) {
     // Bound to `s` only on the Observe tab (`OpenServices`) — a manager opened
@@ -490,11 +1617,88 @@ async fn open_services_manager(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
+#[when("the user opens the services manager with Caps Lock on")]
+async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
+    // A PTY cannot toggle Caps Lock; `S` is the byte the terminal sends for
+    // `s` with it on.
+    session(world)
+        .send("S")
+        .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
+}
+
+/// Sends one bare ESC and does not wait. The step after it must wait for the
+/// screen to show the Escape took effect before any further key is sent: an
+/// ESC that reaches the dashboard in the same read as the next key is decoded
+/// together with it (ESC ESC as one Esc, ESC `q` as Alt+`q`), so a key sent
+/// straight after this one can swallow it. `tests/escape_steps.rs` names the
+/// crossterm code that does this, and fails unless the next step in a feature
+/// file is one of the `Then` steps in its `WAITING_THENS` list.
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world)
         .send("\x1b")
         .unwrap_or_else(|e| panic!("failed to send Escape: {e}"));
+}
+
+#[when("the user toggles mouse capture")]
+async fn toggle_mouse_capture(world: &mut E2eWorld) {
+    session(world)
+        .send("m")
+        .unwrap_or_else(|e| panic!("failed to send m: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is on")]
+async fn mouse_tracking_mode_is_on(world: &mut E2eWorld) {
+    // Polls rather than reading `mouse_capture_active()` immediately: a
+    // keystroke just sent races the reader thread actually processing the
+    // response bytes, the same reason every other emitted-state read in this
+    // driver waits first (`wait_for_screen`, `wait_for_refusal`).
+    session(world)
+        .wait_for_mouse_capture(true, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned on: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is off")]
+async fn mouse_tracking_mode_is_off(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_mouse_capture(false, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned off: {e}"));
+}
+
+// The two steps below read the footer's own label off the real screen, in the
+// same scenario that reads the terminal's real tracking mode — so "the footer
+// reflects the terminal's actual state" is asserted against both halves at
+// once, rather than resting on in-process unit tests that never drive a
+// terminal. The label fits on the Home tab at the default 80-column pty
+// (`which_help_and_theme_chips_survive_at_the_minimum_supported_width` renders
+// that row), so there is no width reason to check it only in-process.
+//
+// The released label contains the captured one, so the "on" check has to
+// require `mouse off` to be absent rather than merely matching `mouse`.
+#[then("the footer says mouse capture is off")]
+async fn footer_says_mouse_capture_off(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the footer to read `mouse off`",
+            |screen| screen.contains("mouse off"),
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the footer never reported capture released: {e}"));
+}
+
+#[then("the footer says mouse capture is on")]
+async fn footer_says_mouse_capture_on(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the footer to read `mouse` without `off`",
+            |screen| screen.contains("mouse") && !screen.contains("mouse off"),
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the footer never reported capture restored: {e}"));
 }
 
 #[when("the user opens dashboard help")]
@@ -549,6 +1753,279 @@ async fn choose_serving(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to select Serving: {e}"));
     tui.send("\r")
         .unwrap_or_else(|e| panic!("failed to open Serving: {e}"));
+}
+
+#[when("the user opens the serve wizard")]
+async fn open_serve_wizard(world: &mut E2eWorld) {
+    // `w` opens the serve wizard, but only from the Observe tab (`actions.rs`),
+    // so the preceding `the user opens the Observe view` step is load-bearing
+    // — it also proves the event loop is reading input, the same way
+    // `open_services_overlay` relies on it for `s`.
+    let tui = session(world);
+    tui.send("w")
+        .unwrap_or_else(|e| panic!("failed to open the serve wizard: {e}"));
+    tui.wait_for_screen("Serve a model", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("serve wizard did not open: {e}"));
+}
+
+#[then("the serve wizard shows only the model, Advanced settings, and Launch")]
+async fn serve_wizard_shows_only_basic_fields(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("[ Launch ]", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("serve wizard did not finish drawing: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains("Model   ")
+            && screen.contains("Advanced settings ▸ Automatic")
+            && screen.contains("[ Launch ]"),
+        "serve wizard is missing one of its collapsed-view fields:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Engine  ")
+            && !screen.contains("Device  ")
+            && !screen.contains("Host    ")
+            && !screen.contains("Port    ")
+            && !screen.contains("Mode    "),
+        "serve wizard shows an advanced field while collapsed:\n{screen}"
+    );
+}
+
+// `Field::Model` is at index 0 of the collapsed `BASIC_FIELDS`, so one Down
+// reaches `Field::Advanced`. Arrow keys are sent as their raw VT100 escape
+// sequences, same as a real terminal would report them; the wizard's `on_key`
+// only matches literal `KeyCode::Up`/`Down`, not vim-style `j`/`k`, so those
+// would be typed straight into the focused field instead of moving focus.
+#[when("the user expands the serve wizard's Advanced settings")]
+async fn expand_serve_wizard_advanced(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b[B")
+        .unwrap_or_else(|e| panic!("failed to move to Advanced settings: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to expand Advanced settings: {e}"));
+    tui.wait_for_screen("Advanced settings ▾", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("Advanced settings did not expand: {e}"));
+}
+
+// With Advanced expanded, focus is still on `Field::Advanced` (index 1 of the
+// full `FIELDS` order); three more Downs walk Engine → Device → Host.
+#[when("the user starts editing the serve wizard's Host field")]
+async fn start_editing_serve_wizard_host(world: &mut E2eWorld) {
+    let tui = session(world);
+    for _ in 0..3 {
+        tui.send("\x1b[B")
+            .unwrap_or_else(|e| panic!("failed to move toward the Host field: {e}"));
+    }
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to start editing the Host field: {e}"));
+    tui.wait_for_screen("editing host", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("Host field editor did not open: {e}"));
+}
+
+#[when(expr = "the user types {string} into the serve wizard")]
+async fn type_into_serve_wizard(world: &mut E2eWorld, text: String) {
+    session(world)
+        .send(&text)
+        .unwrap_or_else(|e| panic!("failed to type {text:?} into the serve wizard: {e}"));
+}
+
+#[then("the serve wizard is still open with the host unchanged")]
+async fn serve_wizard_still_open_host_unchanged(world: &mut E2eWorld) {
+    // Every part is read from the one frame that ended the wait rather than
+    // from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its Host edit cancelled",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("editing host") {
+                missing.push("the Host edit cancelled".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            if !screen.contains("[127.0.0.1]") {
+                missing.push("\"[127.0.0.1]\" (the host unchanged)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
+}
+
+#[when(expr = "the user presses Down {int} times in the serve wizard")]
+async fn press_down_in_serve_wizard(world: &mut E2eWorld, times: u32) {
+    for _ in 0..times {
+        session(world)
+            .send("\x1b[B")
+            .unwrap_or_else(|e| panic!("failed to move down in the serve wizard: {e}"));
+    }
+}
+
+#[when("the user presses Enter in the serve wizard")]
+async fn press_enter_in_serve_wizard(world: &mut E2eWorld) {
+    session(world)
+        .send("\r")
+        .unwrap_or_else(|e| panic!("failed to press Enter in the serve wizard: {e}"));
+}
+
+#[when(expr = "the user presses Right {int} times in the serve wizard")]
+async fn press_right_in_serve_wizard(world: &mut E2eWorld, times: u32) {
+    for _ in 0..times {
+        session(world)
+            .send("\x1b[C")
+            .unwrap_or_else(|e| panic!("failed to cycle right in the serve wizard: {e}"));
+    }
+}
+
+// Enter on the Model field (where the wizard opens focused) is what opens the
+// recipe picker, so this step deliberately does no navigation first.
+#[when("the user opens the model list")]
+async fn open_model_list(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the model list: {e}"));
+    tui.wait_for_screen("Pick a model recipe", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not open: {e}"));
+}
+
+#[then(expr = "the model list offers {string} normally")]
+async fn model_list_offers_normally(world: &mut E2eWorld, model: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("{model} is not listed: {e}"));
+    let screen = tui.screen_text();
+    let row = screen
+        .lines()
+        .find(|line| line.contains(&model))
+        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
+    assert!(
+        !row.contains("unavailable:"),
+        "{model} is wrongly marked unavailable:\n{row}"
+    );
+}
+
+#[then("the model list marks nothing as unavailable")]
+async fn model_list_marks_nothing(world: &mut E2eWorld) {
+    let screen = session(world).screen_text();
+    assert!(
+        !screen.contains("unavailable:"),
+        "a host that can serve every engine marked something:\n{screen}"
+    );
+}
+
+// The approval card is what the user is asked to approve, so the staged
+// command line is asserted there: an automatic form stages a bare
+// `serve <model>`, with no engine or port flag the CLI should be choosing.
+#[then(expr = "the serve wizard asks to approve {string} with an automatic port")]
+async fn serve_wizard_asks_to_approve_automatic(world: &mut E2eWorld, command: String) {
+    let tui = session(world);
+    tui.wait_for_screen(
+        "Port: automatic; endpoint shown after launch",
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the serve wizard did not stage an approval: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains(&command) && !screen.contains("--engine") && !screen.contains("--port"),
+        "expected a bare `{command}` with no engine or port flag:\n{screen}"
+    );
+}
+
+/// The approval card is up AND carries `--engine <engine>`.
+///
+/// Pins the key arithmetic the Windows-only engine-gate scenarios depend on:
+/// if cycling or the walk to Launch were off by one, Enter would do something
+/// else and no approval would be staged — which on the Windows lane would look
+/// identical to the refusal those scenarios are asserting.
+#[then(expr = "the serve wizard stages a launch on {string}")]
+async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
+    let tui = session(world);
+    tui.wait_for_screen(
+        "Port: automatic; endpoint shown after launch",
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the serve wizard did not stage an approval: {e}"));
+    let screen = tui.screen_text();
+    let flag = format!("--engine {engine}");
+    assert!(
+        screen.contains(&flag),
+        "expected the staged command to carry `{flag}`:\n{screen}"
+    );
+}
+
+#[then("the serve wizard approval closes and the wizard stays open")]
+async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the approval to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the approval. Both halves are read from the one frame that ended
+    // the wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its approval closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Port: automatic; endpoint shown after launch") {
+                missing.push("the serve approval closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
+}
+
+#[then(expr = "the serve wizard refuses to launch and says {string}")]
+async fn serve_wizard_refuses_to_launch(world: &mut E2eWorld, message: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&message, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the serve wizard did not refuse the launch: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains("Serve a model") && !screen.contains("Port: automatic;"),
+        "a refused launch must leave the form open and stage nothing:\n{screen}"
+    );
+}
+
+#[then("the model list closes and the serve wizard stays open")]
+async fn model_list_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the list to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the list. Both halves are read from the one frame that ended the
+    // wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its model list closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Pick a model recipe") {
+                missing.push("the model list closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
+}
+
+#[then("the serve wizard is closed")]
+async fn serve_wizard_closed(world: &mut E2eWorld) {
+    session(world)
+        .wait_until_gone("Serve a model", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the serve wizard is still open after Escape: {e}"));
 }
 
 #[when("the user opens onboarding setup")]
@@ -714,6 +2191,27 @@ async fn accept_local_endpoint(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to accept local endpoint: {e}"));
 }
 
+/// Mid-session re-detect-and-accept, through the `/detect` slash command
+/// (`crates/rocm-dash-tui/src/app/slash.rs`) — the only way to swap the local
+/// engine once chat is already accepted (the pre-accept gate's `d`/`y` keys no
+/// longer apply). Accepting consent already focused the input (see
+/// `send_managed_model_message`), so this types straight into it.
+#[when("the user detects and accepts a local engine")]
+async fn detect_and_accept_local_engine(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("/detect")
+        .unwrap_or_else(|e| panic!("failed to type /detect: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect: {e}"));
+    tui.wait_for_screen("Detected a local engine:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the local-engine detection offer never appeared: {e}"));
+    tui.send("/detect accept")
+        .unwrap_or_else(|e| panic!("failed to type /detect accept: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect accept: {e}"));
+}
+
 #[when("the user sends a message to the managed model")]
 async fn send_managed_model_message(world: &mut E2eWorld) {
     let tui = session(world);
@@ -725,6 +2223,19 @@ async fn send_managed_model_message(world: &mut E2eWorld) {
     // instead of a focus gesture (contrast the offline path in
     // `send_gpu_message`, whose `--chat-mock` consent does not focus the input).
     tui.send(MANAGED_MODEL_PROMPT)
+        .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
+}
+
+#[when("the user asks the managed model to start a model server")]
+async fn ask_managed_model_to_start_server(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("No messages yet.", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("chat surface never became ready: {e}"));
+    // Consent already focused the input; see `send_managed_model_message`.
+    tui.send(START_SERVER_PROMPT)
         .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
     tui.send("\r")
         .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
@@ -745,29 +2256,6 @@ async fn send_gpu_message(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
     tui.send("\r")
         .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
-}
-#[when("the user clicks the warning indicator")]
-async fn click_warning_indicator(world: &mut E2eWorld) {
-    let tui = session(world);
-    let screen = tui.screen_text();
-    let (row, line) = screen
-        .lines()
-        .enumerate()
-        .find(|(_, line)| line.contains("⚠ 1"))
-        .expect("warning indicator is not visible");
-    let column = line
-        .chars()
-        .position(|character| character == '⚠')
-        .expect("warning glyph is not visible");
-    tui.send(&format!("\x1b[<0;{};{}M", column + 2, row + 1))
-        .expect("failed to click warning indicator");
-}
-
-#[when("the user closes the warning details")]
-async fn close_warning_details(world: &mut E2eWorld) {
-    session(world)
-        .send("\r")
-        .expect("failed to close warning details");
 }
 
 /// Counterpart of `send_gpu_message` for a chat input that is already
@@ -828,6 +2316,416 @@ async fn quit_tui(world: &mut E2eWorld, surface: &str) {
 #[when("the user quits the dashboard")]
 async fn quit_dashboard(world: &mut E2eWorld) {
     quit_tui(world, "the dashboard").await;
+}
+
+#[when("the user quits the dashboard with Caps Lock on")]
+async fn quit_dashboard_caps_lock(world: &mut E2eWorld) {
+    // Sent once, not resent like `quit_and_wait` does: the previous step waited
+    // for the idle Observe frame, so nothing transient can swallow the key.
+    // Demo data never serves a model (`AppState::has_live_instance`), so no
+    // quit-confirm prompt opens.
+    session(world)
+        .send_once_and_wait("Q", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the dashboard did not quit on Q: {e}"));
+}
+
+// ── Two dashboards at once (dash-56) ───────────────────────────────
+
+/// Wait until `tui`'s header says it is connected to a telemetry daemon.
+///
+/// The header carries the socket path and is cut off before "rocm daemon" at
+/// the default 80-column pty, so the terminal is widened first. Match
+/// "· rocm daemon" rather than "connected", which "disconnected" contains.
+async fn wait_until_connected(tui: &mut TuiSession, which: &str) {
+    tui.use_wide_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge {which}: {e}"));
+    tui.wait_for_screen_where(
+        "the connected header",
+        |screen| screen.contains("· rocm daemon"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{which} is not connected to a telemetry daemon: {e}"));
+}
+
+const fn second_session(world: &mut E2eWorld) -> &mut TuiSession {
+    world
+        .second_tui
+        .as_mut()
+        .expect("no second dashboard is open for this scenario")
+}
+
+#[then("the dashboard is connected to its telemetry daemon")]
+async fn dashboard_connected(world: &mut E2eWorld) {
+    wait_until_connected(session(world), "the dashboard").await;
+}
+
+/// Same isolated environment as the first, so the same socket path: the
+/// second dashboard finds the first one's daemon there.
+#[when("the user opens a second dashboard")]
+async fn open_second_dashboard(world: &mut E2eWorld) {
+    let tui = TuiSession::spawn(world, &["dash"])
+        .unwrap_or_else(|e| panic!("failed to open a second dashboard: {e}"));
+    world.second_tui = Some(tui);
+}
+
+#[then("the second dashboard is connected to its telemetry daemon")]
+async fn second_dashboard_connected(world: &mut E2eWorld) {
+    wait_until_connected(second_session(world), "the second dashboard").await;
+}
+
+/// Records how many connections the client log holds first, so the surviving
+/// dashboard's reconnection can be told from the connection it already had.
+/// Both dashboards are connected by now, but the log is written through a
+/// non-blocking appender, so the second one's line may not be in the file
+/// yet; wait for both lines first, or that line arriving late would pass for
+/// the reconnection.
+#[when("the user quits the first dashboard")]
+async fn quit_first_dashboard(world: &mut E2eWorld) {
+    let log_dir = world.app_paths().client_log_dir();
+    wait_for_log_lines(
+        &log_dir,
+        CLIENT_CONNECTED,
+        2,
+        "both dashboards' connections before the first one quits",
+    )
+    .await;
+    world.dash_connections_before_quit =
+        Some(client_log(&log_dir).matches(CLIENT_CONNECTED).count());
+    quit_tui(world, "the first dashboard").await;
+}
+
+/// Everything the dashboards of this scenario wrote to the client log in
+/// `log_dir`. Every `rocm` process of the scenario appends to the same daily
+/// file.
+fn client_log(log_dir: &std::path::Path) -> String {
+    std::fs::read_dir(log_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The line the TUI client logs (with its `rocm_dash_tui::client` target)
+/// once per connection to a telemetry daemon, in
+/// `crates/rocm-dash-tui/src/client.rs`; this crate cannot import it, so the
+/// text is copied. Change them together.
+const CLIENT_CONNECTED: &str = "rocm_dash_tui::client: connected";
+
+/// Wait until the client log in `log_dir` holds at least `count` lines
+/// containing `needle`.
+async fn wait_for_log_lines(log_dir: &std::path::Path, needle: &str, count: usize, what: &str) {
+    let deadline = tokio::time::Instant::now() + default_timeout();
+    loop {
+        let seen = client_log(log_dir).matches(needle).count();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: the client log holds {seen} of the {count} `{needle}` lines expected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Where `rocm dash` puts its telemetry socket under the scenario's
+/// environment: `rocmdashd.sock` directly in `XDG_RUNTIME_DIR` (see `pty_env`).
+fn telemetry_socket_path(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("runtime")
+        .join("rocmdashd.sock")
+}
+
+/// What the file at the socket path holds, so the scenario can tell the very
+/// same file is still there.
+const NOT_A_SOCKET_CONTENTS: &str = "not a socket: leave me alone\n";
+
+#[given("a file that is not a socket sits where the dashboard's telemetry socket goes")]
+async fn file_at_telemetry_socket_path(world: &mut E2eWorld) {
+    let path = telemetry_socket_path(world);
+    std::fs::create_dir_all(path.parent().expect("socket path has a parent"))
+        .expect("failed to create the runtime dir");
+    std::fs::write(&path, NOT_A_SOCKET_CONTENTS).expect("failed to plant the file");
+}
+
+/// `text` with all whitespace removed: a long report line wraps across
+/// screen rows, possibly at a space, so both sides of a match are squashed.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// [`squash`] for text still inside a panel, where the border characters of
+/// each row would otherwise land in the middle of a wrapped sentence.
+fn squash_frame(screen: &str) -> String {
+    squash(&e2e_cucumber::dash_screen::strip_box_drawing(screen))
+}
+
+/// Read once the dashboard has exited: the report goes to the terminal the
+/// dashboard gave back, so it is on the main screen. A long line wraps across
+/// rows, possibly at a space, so whitespace is dropped from both sides before
+/// matching.
+///
+/// The fixed text matched here is copied from the producer, because this
+/// crate does not depend on `rocm` or `rocm-dash-daemon`: the tail of
+/// `REPORT_COULD_NOT_START` from "telemetry daemon", `REPORT_LOG_LINE` without
+/// its leading `rocm: `, and the fragment "could not serve its socket" of
+/// `KEEPER_WARNING`, all in `apps/rocm/src/dash_daemon.rs`, plus all of
+/// `NOT_A_SOCKET` in `crates/rocm-dash-daemon/src/server.rs`. Change them
+/// together.
+#[then("the dashboard reports that its telemetry daemon could not use that file")]
+async fn dashboard_reports_unusable_socket(world: &mut E2eWorld) {
+    let path = telemetry_socket_path(world).display().to_string();
+    let screen = session(world).drain_final_screen().await;
+    let shown = squash(&screen);
+    assert!(
+        shown.contains(&squash(&format!(
+            "telemetry daemon could not start: {path} exists and is not a socket"
+        ))),
+        "expected the dashboard to say it could not start because {path} is not a \
+         socket, got:\n{screen}"
+    );
+    // The report names the log only when the warning was recorded there, so
+    // check the log really holds it.
+    let log_dir = world.app_paths().client_log_dir();
+    assert!(
+        shown.contains(&squash(&format!(
+            "each failed attempt is logged in the files under {}",
+            log_dir.display()
+        ))),
+        "expected the report to name {}, got:\n{screen}",
+        log_dir.display()
+    );
+    let logged = client_log(&log_dir);
+    assert!(
+        logged.contains("could not serve its socket") && logged.contains(&path),
+        "the log the report points at holds no warning about {path}"
+    );
+}
+
+// ── A daemon that stopped serving (dash-59) ───────────────────────
+
+/// Undo [`socket_directory_becomes_unreadable`], best effort, from the world's
+/// teardown, so the isolated root can be removed.
+#[cfg(unix)]
+pub(crate) fn restore_telemetry_socket_dir_permissions(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("runtime");
+    if dir.is_dir() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// The directory the telemetry socket sits in stops being readable: the
+/// daemon serving it can no longer check its socket, and no client can reach
+/// it. Root ignores directory permissions, hence `@requires-dir-permissions`.
+#[when("the folder holding the dashboard's telemetry socket stops being readable")]
+async fn socket_directory_becomes_unreadable(world: &mut E2eWorld) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = telemetry_socket_path(world)
+            .parent()
+            .expect("the socket path has a parent")
+            .to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+            .unwrap_or_else(|e| panic!("failed to make {} unreadable: {e}", dir.display()));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = world;
+        panic!("dash-59 is Linux only (@requires-os:linux): no telemetry socket here");
+    }
+}
+
+/// A serving daemon gives its path up after five unreadable checks two
+/// seconds apart, and its keeper then logs the failure (`KEEPER_WARNING` in
+/// `apps/rocm/src/dash_daemon.rs`; its fragment "could not serve its socket"
+/// is copied here, as for dash-57).
+#[when("the dashboard stays open until its telemetry daemon stops serving")]
+async fn stay_open_until_daemon_stops_serving(world: &mut E2eWorld) {
+    wait_for_log_lines(
+        &world.app_paths().client_log_dir(),
+        "could not serve its socket",
+        1,
+        "the telemetry daemon did not stop serving",
+    )
+    .await;
+}
+
+#[then("the dashboard shows it is disconnected from its telemetry daemon")]
+async fn dashboard_shows_disconnected(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.use_wide_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge the dashboard: {e}"));
+    tui.wait_for_screen_where(
+        "the disconnected header",
+        |screen| screen.contains("disconnected") && !screen.contains("· rocm daemon"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the dashboard does not show it is disconnected: {e}"));
+}
+
+/// Matches the tail of `REPORT_STOPPED_SERVING` (`apps/rocm/src/dash_daemon.rs`)
+/// from "telemetry daemon", copied as for dash-57. What follows it is the
+/// error of the daemon's last attempt, which names the socket path.
+#[then("the dashboard reports that its telemetry daemon stopped serving")]
+async fn dashboard_reports_daemon_stopped_serving(world: &mut E2eWorld) {
+    let path = telemetry_socket_path(world).display().to_string();
+    let screen = session(world).drain_final_screen().await;
+    let shown = squash(&screen);
+    let opening = squash("telemetry daemon stopped serving:");
+    let Some((_, report)) = shown.split_once(&opening) else {
+        panic!("expected the dashboard to say its telemetry daemon stopped serving, got:\n{screen}")
+    };
+    assert!(
+        report.contains(&squash(&path)),
+        "expected the report to name {path}, got:\n{screen}"
+    );
+    assert!(
+        !shown.contains(&squash("telemetry daemon could not start:")),
+        "a daemon that served must not be reported as unable to start:\n{screen}"
+    );
+}
+
+#[then("that file is left in place")]
+async fn file_left_in_place(world: &mut E2eWorld) {
+    let path = telemetry_socket_path(world);
+    let contents = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} is gone: {e}", path.display()));
+    assert_eq!(contents, NOT_A_SOCKET_CONTENTS, "the file was changed");
+}
+
+/// The first dashboard ran the daemon, so its exit drops the second one's
+/// connection, and the header the second one showed before that still reads
+/// connected: a check of the header alone could pass on that stale frame. The
+/// disconnected header in between is no reliable marker either -- it is on
+/// screen for as little as the client's first 250 ms reconnect wait, which
+/// can be over before this step starts. So the step first waits for the
+/// client log to record one more connection than it held when the first
+/// dashboard was quit -- the surviving dashboard connecting to the daemon
+/// that took over, the only daemon left -- and then for the connected header.
+#[then("the second dashboard is connected to its telemetry daemon again")]
+async fn second_dashboard_connected_again(world: &mut E2eWorld) {
+    let before = world
+        .dash_connections_before_quit
+        .expect("the first dashboard was not quit by this scenario");
+    wait_for_log_lines(
+        &world.app_paths().client_log_dir(),
+        CLIENT_CONNECTED,
+        before + 1,
+        "the second dashboard did not connect again",
+    )
+    .await;
+    wait_until_connected(second_session(world), "the second dashboard").await;
+}
+
+// ── Benchmark results across a hand-off (dash-58) ─────────────────
+
+/// The cells of the benchmark results dash-58 records: names nothing else on
+/// the dashboard shows.
+const RECORDED_BENCH_CELLS: [&str; 2] = ["handoff-a", "handoff-b"];
+
+/// Writes them to the benchmark CSV the telemetry daemon reads by default,
+/// `bench/results.csv` under the data directory (the file `rocm bench load`
+/// writes).
+#[given("two benchmark results have been recorded")]
+async fn two_benchmark_results_recorded(world: &mut E2eWorld) {
+    let csv = world.app_paths().data_dir.join("bench").join("results.csv");
+    std::fs::create_dir_all(csv.parent().expect("the CSV path has a parent"))
+        .expect("failed to create the bench directory");
+    let rows = RECORDED_BENCH_CELLS
+        .map(|cell| format!("{cell},1,e2e-model\n"))
+        .concat();
+    std::fs::write(&csv, format!("cell,run,model\n{rows}"))
+        .expect("failed to record the benchmark results");
+}
+
+#[when("the user opens the Observe view of the second dashboard")]
+async fn open_observe_view_of_second(world: &mut E2eWorld) {
+    second_session(world)
+        .send_until("4", "● Observe", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the second dashboard did not open Observe: {e}"));
+}
+
+/// The total in the Bench rows table's title, `Bench rows · N total`.
+fn bench_rows_total(screen: &str) -> Option<usize> {
+    let (_, rest) = screen.split_once("Bench rows · ")?;
+    rest.split_once(" total")?.0.trim().parse().ok()
+}
+
+/// How long the list must keep showing exactly the recorded rows once it
+/// has: rows sent twice arrive within milliseconds of the first copy.
+const BENCH_ROWS_SETTLE: Duration = Duration::from_secs(1);
+
+/// Wait until `daemons` telemetry daemons have read the recorded results
+/// (each logs `bench rows broadcast` once when it reads them, in
+/// `crates/rocm-dash-daemon/src/runner.rs`; copied, as above), then until the
+/// second dashboard's Bench table lists exactly those rows, and require it to
+/// keep listing exactly those for [`BENCH_ROWS_SETTLE`].
+async fn assert_second_lists_recorded_rows_once(world: &mut E2eWorld, daemons: usize) {
+    wait_for_log_lines(
+        &world.app_paths().client_log_dir(),
+        "bench rows broadcast",
+        daemons,
+        "the telemetry daemon did not read the recorded benchmark results",
+    )
+    .await;
+    let recorded = RECORDED_BENCH_CELLS.len();
+    let tui = second_session(world);
+    tui.use_tall_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge the second dashboard: {e}"));
+    tui.wait_for_screen_where(
+        "the Bench table lists the recorded results",
+        |screen| {
+            bench_rows_total(screen) == Some(recorded)
+                && RECORDED_BENCH_CELLS
+                    .iter()
+                    .all(|cell| screen.contains(cell))
+        },
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the second dashboard does not list the recorded results: {e}"));
+    let settled = tokio::time::Instant::now() + BENCH_ROWS_SETTLE;
+    while tokio::time::Instant::now() < settled {
+        let screen = tui.screen_text();
+        let total = bench_rows_total(&screen);
+        assert!(
+            total.is_none_or(|total| total == recorded),
+            "the second dashboard lists {total:?} benchmark rows, expected each of the \
+             {recorded} recorded once:\n{screen}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let screen = tui.screen_text();
+    assert_eq!(
+        bench_rows_total(&screen),
+        Some(recorded),
+        "the Bench table must end listing the recorded results:\n{screen}"
+    );
+}
+
+#[then("the second dashboard lists each recorded benchmark result once")]
+async fn second_lists_each_result_once(world: &mut E2eWorld) {
+    assert_second_lists_recorded_rows_once(world, 1).await;
+}
+
+/// After the hand-off a second daemon has read the results file from the
+/// start and sent every row again.
+#[then("the second dashboard still lists each recorded benchmark result once")]
+async fn second_still_lists_each_result_once(world: &mut E2eWorld) {
+    assert_second_lists_recorded_rows_once(world, 2).await;
 }
 
 /// Send the plain quit gesture and nothing else — unlike `quit_dashboard`,
@@ -902,7 +2800,7 @@ async fn quit_confirm_is_displayed(world: &mut E2eWorld) {
 /// mention of the model name — directly answering AGENTS.md §3's rule that a
 /// remediation command must be asserted, not just its wording.
 ///
-/// The command sits on its own screen row (`ui::quit_confirm_body` pushes it
+/// The command sits on its own screen row (`ui::quit_confirm::quit_confirm_body` pushes it
 /// as a separate line from the model-name row above it) rather than trailing
 /// the model name on one combined line, so at this PTY's width it is not
 /// expected to word-wrap. Whitespace is still
@@ -922,6 +2820,32 @@ async fn quit_confirm_shows_real_stop_command(world: &mut E2eWorld) {
                     .collect::<Vec<_>>()
                     .join(" ")
                     .contains(expected)
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// ROCMAI-1050's overflow half: growing the popup cannot save every body, so a
+/// body that still does not fit has to advertise itself instead of being cut
+/// silently — which is the original defect, not a lesser version of it.
+///
+/// The notice and the key names are asserted together on purpose. A notice
+/// that named no keys would leave the user exactly as stuck as the silent cut,
+/// and the keys alone would not say there was anything below. Matched on the
+/// whitespace-collapsed screen because the row is padded out to the popup's
+/// width. It cannot wrap: the footer is an unwrapped `Paragraph` in a one-row
+/// constraint, so a row too long for the popup is clipped instead. At this
+/// geometry the tail is clipped, but "PgUp/PgDn" sits inside that boundary.
+#[then("the quit prompt says there is more to read and names the keys that scroll it")]
+async fn quit_confirm_announces_more_to_read(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the quit prompt says \"More to read\" and names PgUp/PgDn",
+            |screen| {
+                let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+                flat.contains("More to read") && flat.contains("PgUp/PgDn")
             },
             default_timeout(),
         )
@@ -1000,7 +2924,7 @@ async fn try_quit_launcher(world: &mut E2eWorld) {
 
 /// Launcher counterpart of `quit_confirm_is_displayed`: same marker, same
 /// prompt (`ui::launcher::draw`'s own quit_confirm arm renders the identical
-/// `ui::quit_confirm_body`), reached from the launcher's own event loop
+/// `ui::quit_confirm::quit_confirm_body`), reached from the launcher's own event loop
 /// instead of the dashboard's.
 #[then("the launcher asks whether to quit while a model is still being served")]
 async fn launcher_quit_confirm_is_displayed(world: &mut E2eWorld) {
@@ -1016,7 +2940,7 @@ async fn decline_quit_prompt(world: &mut E2eWorld) {
         .send("n")
         .unwrap_or_else(|e| panic!("failed to decline the quit prompt: {e}"));
     // The prompt's own body names the serving model (`quit_confirm_body` in
-    // `ui/mod.rs`), so the very next assertion — "the managed model is
+    // `ui/quit_confirm.rs`), so the very next assertion — "the managed model is
     // displayed" (dash-26) or "the launcher shows the model serving"
     // (dash-27; a different step, same risk) — could pass on the prompt's
     // own text even if `n` did nothing and the prompt never actually closed.
@@ -1172,6 +3096,66 @@ async fn open_dashboard_from_launcher(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the dashboard did not open from the launcher: {e}"));
 }
 
+/// The launcher's "Serve a model" row (`LauncherChoice::Serve`, index 1 of
+/// `ui::launcher::ROWS`, after "Set up this system"), which routes to
+/// `run_focused(Focus::Serve)` — a focused host, not the full dashboard.
+///
+/// The form's own panel title is also "Serve a model", the same words as the
+/// menu row that opens it, so the title cannot tell the two screens apart.
+/// `[ Launch ]` can: it is the form's launch button and the front door never
+/// draws it.
+#[when("the user chooses to serve a model from the launcher")]
+async fn open_serve_from_launcher(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Sync on the front door before sending keys, same rationale as
+    // `open_dashboard_from_launcher`.
+    tui.wait_for_screen("Set up this system", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the launcher front door never appeared: {e}"));
+    // Serve has no single-key shortcut like `d` (`OpenDashboard`'s): it is the
+    // 2nd row, one move down from the default (Set up) selection, then `Enter`
+    // (`choice_for(sel)`).
+    tui.send("j")
+        .unwrap_or_else(|e| panic!("failed to select Serve in the launcher: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the serve flow from the launcher: {e}"));
+    tui.wait_for_screen("[ Launch ]", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the serve form did not open from the launcher: {e}"));
+}
+
+/// The focused host is asserted by what only it draws: `ui::draw_focused`'s
+/// single footer hint, whose whole point is that this window returns to the
+/// launcher menu rather than to a tab shell. The full dashboard draws its tab
+/// legend there instead — so a regression that routed this row into the
+/// dashboard (or that opened the form over a tab shell) fails here rather than
+/// passing on the form alone, which both routes show.
+#[then("the serve form is shown in a window that offers the way back to the menu")]
+async fn focused_serve_window_displayed(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("Esc  back to menu", default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the serve form did not open as a focused window — if the form is \
+                 showing but this footer is not, the launcher's Serve row stopped \
+                 routing to `run_focused`: {e}"
+            )
+        });
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains("[ Launch ]"),
+        "the focused window is not showing the serve form:\n{screen}"
+    );
+    // "Updates" is the marker `open_dashboard_from_launcher` waits for to prove
+    // the FULL dashboard opened, so its absence is what distinguishes the two
+    // routes from the same menu.
+    assert!(
+        !screen.contains("Updates"),
+        "the Serve row opened the full dashboard instead of a focused window:\n{screen}"
+    );
+}
+
 #[when("the user quits back to the launcher")]
 async fn quit_back_to_launcher(world: &mut E2eWorld) {
     let tui = session(world);
@@ -1245,7 +3229,7 @@ async fn quit_chat_back_to_launcher(world: &mut E2eWorld) {
     // see `request_quit`'s doc comment.
     //
     // No `i` here, unlike `try_quit_chat`: that step's own comment notes "a
-    // fresh session starts unfocused", but `accept_chat_consent` (`app/mod.rs`)
+    // fresh session starts unfocused", but `accept_chat_consent` (`app/chat_state.rs`)
     // sets `chat_focused = true` as part of accepting the endpoint prompt this
     // step's caller (`open_chat_from_launcher`) already sent `y` to, so the
     // input here is already focused. Sending `i` first — as a first attempt
@@ -1309,22 +3293,6 @@ async fn launcher_ctrl_c(world: &mut E2eWorld) {
 
 // ── Then ───────────────────────────────────────────────────────────
 
-#[then("the warning indicator is displayed")]
-async fn warning_indicator_displayed(world: &mut E2eWorld) {
-    session(world)
-        .wait_for_screen("⚠ 1", default_timeout())
-        .await
-        .expect("warning indicator was not displayed");
-}
-
-#[then("the warning details are displayed")]
-async fn warning_details_displayed(world: &mut E2eWorld) {
-    session(world)
-        .wait_for_screen(REPLAY_WARNING, default_timeout())
-        .await
-        .expect("warning details were not displayed");
-}
-
 #[then("the dashboard is refused before taking over the terminal")]
 async fn dashboard_refused_before_takeover(world: &mut E2eWorld) {
     // Fail-fast contract: the child must exit non-zero *promptly*. Under a PTY the
@@ -1358,16 +3326,102 @@ async fn told_replay_file_not_found(world: &mut E2eWorld) {
 
 #[then("the dashboard home view is displayed")]
 async fn home_view_displayed(world: &mut E2eWorld) {
-    let tui = session(world);
     // The Home tab's summary cards (Running / Health / Updates) are drawn at any
     // size; the wider "GPU UTILIZATION" hero is not, so assert on the cards.
-    tui.wait_for_screen("Updates", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the home view did not appear: {e}"));
+    wait_for_all_markers(
+        session(world),
+        "the home summary cards",
+        &["Running", "Health", "Updates"],
+    )
+    .await;
+}
+
+#[then("the hero reports no GPU telemetry available")]
+async fn hero_reports_no_gpu_telemetry(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The VRAM/TEMP/POWER/T/S rows sit low in the hero, and a short pty
+    // squeezes the hero until `hero_rows` drops its bottom rows; enlarge first.
+    tui.use_wide_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge the dashboard: {e}"));
+
+    // Runs after the resize: the header line carries the socket path and is
+    // cut off before "rocm daemon" at the default 80-column pty.
+    // A client that never reached the daemon also reads "Unknown GPU" with
+    // "—" values (`Disconnected` ends the pending placeholder), so first
+    // require the connected header, which proves a snapshot channel exists.
+    // Match "rocm daemon" rather than "connected", which "disconnected"
+    // contains.
+    tui.wait_for_screen_where(
+        "the connected header",
+        |screen| screen.contains("· rocm daemon"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the dashboard never connected to its daemon: {e}"));
+
+    // `use_wide_size` only resizes the pty; the TUI redraws asynchronously
+    // once it processes the resulting SIGWINCH. Wait for that redraw by
+    // polling for the hero's wide-layout content, not just "Unknown GPU"
+    // (already visible pre-resize from the title bar alone).
+    // The VRAM, TEMP and POWER rows are drawn one under the other, so VRAM on
+    // screen does not mean TEMP and POWER are. Wait until all three carry their
+    // placeholder in the same frame; a fake reading in one of them leaves it
+    // lacking, and the failure names the row.
+    wait_for_frame(tui, "the hero's wide VRAM/TEMP/POWER layout", |screen| {
+        let mut lacking = Vec::new();
+        if !screen.contains("Unknown GPU") {
+            lacking.push("\"Unknown GPU\"".to_string());
+        }
+        for label in ["VRAM", "TEMP", "POWER"] {
+            let Some(row) = screen.lines().find(|line| line.contains(label)) else {
+                lacking.push(format!("a {label} row"));
+                continue;
+            };
+            // Check the text *after* the label, not the whole row: the
+            // utilization gauge on the same row draws its own "—" placeholder,
+            // which would make this pass even if this mini-spark's value were a
+            // fake reading instead of the placeholder.
+            if !row
+                .split_once(label)
+                .is_some_and(|(_, rest)| rest.contains('—'))
+            {
+                lacking.push(format!("the \"—\" placeholder after {label}"));
+            }
+        }
+        lacking
+    })
+    .await;
+}
+
+#[then("the hero reports no generation throughput")]
+async fn hero_reports_no_generation_throughput(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Self-contained rather than relying on a preceding step: cucumber matches
+    // step text globally, so this has to hold wherever it is written. The T/S
+    // row sits low in the hero and a short pty drops it, so enlarge and wait
+    // for the redraw before reading the screen.
+    tui.use_wide_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge the dashboard: {e}"));
+    tui.wait_for_screen_where(
+        "the hero's T/S row",
+        |screen| screen.contains("T/S"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the hero's T/S row did not render: {e}"));
+
     let screen = tui.screen_text();
-    assert!(
-        screen.contains("Running") && screen.contains("Health"),
-        "home summary cards missing:\n{screen}"
+    let row = screen
+        .lines()
+        .find(|line| line.contains("T/S"))
+        .unwrap_or_else(|| panic!("no T/S row on screen:\n{screen}"));
+    let value = row
+        .split_once("T/S")
+        .and_then(|(_, rest)| rest.split('│').next())
+        .map_or_else(|| panic!("no text after T/S on row:\n{row}"), str::trim);
+    assert_eq!(
+        value, "—",
+        "T/S should show the \"—\" placeholder when nothing is served:\n{row}"
     );
 }
 
@@ -1402,13 +3456,17 @@ async fn select_rocm_diagnose_action(world: &mut E2eWorld) {
 
 #[then("the diagnose action says it runs rocm examine")]
 async fn diagnose_action_runs_examine(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_for_screen("Runs: rocm examine", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the diagnose action's `Runs:` line did not appear: {e}"));
-    let screen = tui.screen_text();
+    // The detail pane draws top to bottom and the 80x24 session clips it at the
+    // `Runs:` line, so that line is the last one drawn: once it is on screen,
+    // everything the `rocm doctor` check below could find in the pane is too.
+    let screen = wait_for_all_markers(
+        session(world),
+        "the diagnose action",
+        &["Diagnose & fix", "Runs: rocm examine"],
+    )
+    .await;
     assert!(
-        screen.contains("Diagnose & fix") && !screen.contains("rocm doctor"),
+        !screen.contains("rocm doctor"),
         "the `Runs:` line must belong to the diagnose action and name a real \
          subcommand, not `rocm doctor`:\n{screen}"
     );
@@ -1432,15 +3490,16 @@ async fn gpu_response_displayed(world: &mut E2eWorld) {
 
 #[then("a tool approval prompt is displayed")]
 async fn approval_prompt_displayed(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_for_screen("Review: Install TheRock ROCm SDK?", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the approval prompt did not appear: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Approve (y)") && screen.contains("Deny (n)"),
-        "approval prompt is missing its Approve/Deny buttons:\n{screen}"
-    );
+    wait_for_all_markers(
+        session(world),
+        "the approval prompt",
+        &[
+            "Review: Install TheRock ROCm SDK?",
+            "Approve (y)",
+            "Deny (n)",
+        ],
+    )
+    .await;
 }
 
 #[then("the tool call is shown as declined")]
@@ -1454,12 +3513,464 @@ async fn tool_call_shown_declined(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the declined-tool-call message did not appear: {e}"));
 }
 
+#[then("the model is told the tool call was refused")]
+async fn model_told_tool_call_refused(world: &mut E2eWorld) {
+    // The client reports a tool's outcome back to the model in a `tool`
+    // message on its next request. That message is the CLI's own account of
+    // what it did with the call, so it is asserted here, not the canned reply.
+    let body = world
+        .mock
+        .as_ref()
+        .expect("no mock server running")
+        .wait_for_chat_request_where(default_timeout(), |body| {
+            body.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| {
+                    messages
+                        .iter()
+                        .any(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("tool"))
+                })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the model was never sent the tool call's outcome: {e}"));
+    let outcome = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("tool"))
+        .map(|m| chat_message_text(m.get("content").unwrap_or(&serde_json::Value::Null)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        outcome.contains("nested `arguments`") && !outcome.contains("surfaced_for_approval"),
+        "the tool call should have been refused for its nested arguments, \
+         not surfaced for approval; the model was told:\n{outcome}"
+    );
+}
+
+#[then("no tool approval prompt is displayed")]
+async fn no_approval_prompt_displayed(world: &mut E2eWorld) {
+    // The model's reply to the refusal is the last thing this turn renders, so
+    // once it is on screen any approval prompt the call raised would be too.
+    // The dialog's title prefix and approve button are the strings the dash
+    // draws in `rocm_dash_tui::ui::approval` (`draw_approval_inner`,
+    // `buttons_line`); its test
+    // `an_approval_dialog_shows_its_review_title_and_approve_button` pins them
+    // there, so a rename fails that test instead of passing this check.
+    let tui = session(world);
+    tui.wait_for_screen("mock response for testing", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model's reply to the refusal did not appear: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        !screen.contains("Approve (y)") && !screen.contains("Review: "),
+        "an approval prompt was shown for a refused tool call:\n{screen}"
+    );
+}
+
 #[then("the managed model's response is displayed")]
 async fn managed_model_response_displayed(world: &mut E2eWorld) {
     session(world)
         .wait_for_screen("mock response for testing", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
+}
+
+/// The transcript panel's title prefix, copied from `TITLE_PREFIX` and the
+/// separator in `transcript_title` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs` because this crate does not
+/// depend on the TUI. Change them together. The separator is an em dash (U+2014)
+/// with a space either side, as the panel renders it.
+const CHAT_TITLE_NAMING: &str = "Chat — ";
+
+#[then("the chat names the model that is answering")]
+async fn chat_names_the_answering_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record which model is served");
+    let tui = session(world);
+    // The pre-accept consent gate already prints the bare model id (it echoes
+    // `{base_url}  (model: {model})`), so waiting on the id alone would be
+    // satisfied by a frame drawn *before* the title this scenario is about —
+    // exactly the failure `wait_for_screen`'s own doc comment warns of, since
+    // `accept_local_endpoint` returns without waiting for the gate to go.
+    // So wait the gate out first, then assert on the rendered title, whose
+    // `"Chat — <model>"` shape the gate never produces (its own title is
+    // `"Chat — use this endpoint?"`).
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never named the model it is connected to ({title:?}): {e}")
+        });
+}
+
+#[then("the chat names the newly connected model")]
+async fn chat_names_the_newly_connected_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record the newly detected model");
+    let tui = session(world);
+    // No gate to wait out here (chat was already accepted before the
+    // mid-session `/detect accept`), so the rendered title is the only place
+    // this model id appears — unlike `chat_names_the_answering_model`'s first
+    // accept, which also has the pre-accept gate's bare echo to get past.
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never renamed itself to the newly connected model ({title:?}): {e}")
+        });
+}
+
+/// Copied from `crate::llm::DEFAULT_CHAT_MODEL` in
+/// `crates/rocm-dash-tui/src/llm.rs` because this crate does not depend on the
+/// TUI. Change them together.
+const UNRESOLVED_MODEL_PLACEHOLDER: &str = "local-model";
+
+/// Copied from `UNRESOLVED_MODEL_SUFFIX` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
+
+/// Copied from `UNRESOLVED_MODEL_SHORT` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SHORT: &str = "(model unknown)";
+
+#[then("the chat captions the connection as a model the endpoint never named")]
+async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Same hazard as `chat_names_the_answering_model`: the pre-accept gate
+    // echoes the endpoint's own bare config first, so wait it out before
+    // reading the rendered title.
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title =
+        format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_PLACEHOLDER}{UNRESOLVED_MODEL_SUFFIX}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never captioned the connection as unresolved ({title:?}): {e}")
+        });
+}
+
+#[when("the user shrinks the terminal until the chat title narrows")]
+async fn shrink_until_chat_title_narrows(world: &mut E2eWorld) {
+    // Only resizes; the `Then` step after this gates on a post-resize frame,
+    // for the reason `shrink_until_detail_overflows` spells out.
+    session(world)
+        .use_narrow_chat_size()
+        .unwrap_or_else(|e| panic!("failed to narrow the chat panel: {e}"));
+}
+
+#[then("the chat's caption narrows but still never names a model")]
+async fn chat_narrows_caption_to_unresolved_stand_in(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The exact stand-in string is itself the proof the placeholder id was
+    // dropped: `transcript_title` draws this title as one literal
+    // replacement for the full caption, never alongside it, so a frame
+    // containing this exact string cannot also carry the stranded
+    // placeholder id — a separate "frame excludes the placeholder" assertion
+    // on top of this wait could never fail.
+    let title = format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_SHORT}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the chat never narrowed the caption to the unresolved stand-in ({title:?}): {e}"
+            )
+        });
+}
+
+#[then("the chat names a shortened form of the model, not its full name")]
+async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    // Comfortably inside the cut `transcript_title`'s ellipsis branch keeps —
+    // see `OVERLONG_MODEL_NAME`'s own doc comment — so this does not depend on
+    // the exact column the cut lands on, only that it lands past this prefix.
+    let prefix = format!("{CHAT_TITLE_NAMING}{}", &OVERLONG_MODEL_NAME[..30]);
+    let frame = wait_for_frame(tui, "a shortened model title", move |screen| {
+        if screen.contains(&prefix) {
+            Vec::new()
+        } else {
+            vec![format!("{prefix:?}")]
+        }
+    })
+    .await;
+    assert!(
+        !frame.contains(OVERLONG_MODEL_NAME),
+        "the full model name must not reach the screen once the title shortens it: {frame:?}"
+    );
+}
+
+/// The sentence the Chat tab shows in place of a provider's context-overflow
+/// body, copied from `context_overflow_message` in
+/// `crates/rocm-dash-core/src/chat_error.rs` because `e2e-cucumber` does not
+/// depend on `rocm-dash-core`. Change them together. Squashed before matching: it wraps
+/// across transcript rows, possibly at a space (see [`squash`]).
+///
+/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-39). One
+/// copy, deliberately: the whole point of the shared rewrite is that both front
+/// ends say the identical thing, so two scenarios asserting two copies of the
+/// sentence could pass while the front ends disagreed.
+pub(crate) const CONTEXT_OVERFLOW_SENTENCE: &str =
+    "This request is larger than the model's context window";
+pub(crate) const CONTEXT_OVERFLOW_CAUSES: &str =
+    "The assistant's built-in instructions and any long ROCm check result both count toward it.";
+pub(crate) const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
+
+/// The refusal body's own wire detail, which either front end would leak if it
+/// showed the engine's body instead of the rewrite, so both assert against it.
+/// Deliberately not `400`, which a port or a byte count elsewhere on screen
+/// could supply.
+pub(crate) const REFUSAL_BODY_WIRE_DETAIL: [&str; 3] =
+    ["exceed_context_size_error", "n_prompt_tokens", "n_ctx"];
+
+/// The chat backend's own transport wrapper, which only the Chat tab's error
+/// text can carry: the TUI reaches the provider through `rig`, whose failure
+/// reads `CompletionError: HttpError: …`, while the CLI's funnel has no such
+/// layer and refuses as `local provider returned …`. Kept apart from
+/// [`REFUSAL_BODY_WIRE_DETAIL`] rather than folded in, because a marker
+/// asserted absent from text that could never contain it is a check that
+/// cannot fail.
+pub(crate) const TUI_TRANSPORT_WIRE_DETAIL: &str = "HttpError";
+
+#[then(
+    "the user is told the request is larger than the model's context window and what counts toward it"
+)]
+async fn assert_context_overflow_explained(world: &mut E2eWorld) {
+    assert_eq!(
+        OVERFLOW_COUNTS_AS_SHOWN.replace(',', ""),
+        format!("({OVERFLOW_PROMPT_TOKENS} of {OVERFLOW_CONTEXT_TOKENS} tokens)"),
+        "the counts asserted on screen must be the ones the mock refuses with"
+    );
+    let markers = [
+        squash(CONTEXT_OVERFLOW_SENTENCE),
+        squash(OVERFLOW_COUNTS_AS_SHOWN),
+        squash(CONTEXT_OVERFLOW_CAUSES),
+        squash(CONTEXT_OVERFLOW_REMEDY),
+    ];
+    let tui = session(world);
+    wait_for_frame(tui, "the context-overflow explanation", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// Stop the server backing the chat endpoint.
+///
+/// Dropping the handle shuts the server down (`ServerHandle`'s `Drop`). The
+/// scenarios that use this give the chat an endpoint no managed-service record
+/// names (`a local model server started outside the CLI`, which says why a
+/// planted record would not do): a dashboard that noticed only because the
+/// registry changed would pass them while the reported defect — an endpoint the
+/// registry cannot see going quiet — stayed broken.
+#[when("the served model stops")]
+async fn served_model_stops(world: &mut E2eWorld) {
+    drop(world.mock.take().expect("scenario has no mock server"));
+}
+
+#[when("the user leaves the Chat view and returns to it")]
+async fn leave_and_return_to_chat(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Accepting the endpoint focused the input, so a tab digit would be typed
+    // into the message rather than switching tabs. Esc leaves insert mode, but
+    // it is NOT safe to resend: a second Esc on an unfocused tab opens the Esc
+    // menu. Plain `send` plus a wait, as `open_instance_detail` does for the
+    // same reason. An idle hint is the marker rather than the panel title,
+    // which reads "Message" focused or not.
+    //
+    // EITHER idle hint, because which one is drawn depends on the liveness
+    // verdict (`draw_input` in `crates/rocm-dash-tui/src/ui/tabs/chat.rs`) and
+    // the verdict is not settled here. Accepting the endpoint itself asks —
+    // `accept_chat_consent` does whenever no managed instance holds the chat
+    // port, and none does for the endpoint these scenarios configure through
+    // `chat_url` — and the stop just before this step can land ahead of that
+    // answer, so the input may already read stopped; waiting on the healthy
+    // hint alone would race it. Both hints mean the same thing about the input,
+    // which is all this wait is for: unfocused, and still empty.
+    tui.send("\u{1b}")
+        .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
+    tui.wait_for_screen_where(
+        "the chat input shows an idle hint",
+        |screen| screen.contains("press i to type") || screen.contains("model stopped — /detect"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));
+    // The return half is exactly the existing step; call it rather than keep a
+    // second copy of "send 5, wait for ● Chat" here to drift from it.
+    open_chat_view(world).await;
+}
+
+/// Wait until the liveness verdict has actually reached the screen.
+///
+/// The question is asked on arrival and answered off the reducer, so the tab
+/// round-trip returning — which only waits for the `● Chat` marker — does not
+/// mean the endpoint has been found silent yet. Everything that acts on the
+/// verdict waits here first: asserting it, and sending a message that has to
+/// be refused. Without the wait the keystrokes can land while the answer is
+/// still in flight, the send dispatches for real, and the scenario fails on a
+/// timeout that says nothing about the behaviour under test.
+async fn await_stopped_model_notice(world: &mut E2eWorld) {
+    let markers = [squash("Message (model stopped)")];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-model notice", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// The input row titles itself for the stopped endpoint and the hint names the
+/// way back, so the user learns the model is gone on arrival rather than from a
+/// failed message.
+#[then("the Chat view reports that the model is no longer served")]
+async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+}
+
+/// Type and submit a message after the round trip away from the tab.
+///
+/// Differs from `send_managed_model_message` twice over. It does not wait for
+/// "No messages yet.", which is gone by now — finding the endpoint silent also
+/// starts a search for a live one, and that search reports itself into the
+/// transcript. And it does press `i`, because leaving the tab required leaving
+/// insert mode first, so the input is no longer focused.
+#[when("the user sends a message to the stopped model")]
+async fn send_message_to_stopped_model(world: &mut E2eWorld) {
+    // The verdict is answered asynchronously; sending before it lands would
+    // dispatch the message for real.
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    // A single `i`, not `send_until`: once the endpoint is known down the panel
+    // title is "Message (model stopped)" whether or not the input has focus, so
+    // there is no focus marker to wait on. One press is still deterministic —
+    // the step before this left insert mode, so `i` is read as the focus
+    // gesture, and keys on one stream are handled in order.
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(MANAGED_MODEL_PROMPT)
+        .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
+}
+
+/// The same send through `/chat <prompt>`, which is a separate dispatch site:
+/// the slash branch returns `Handled` before `submit_chat` reaches its refusal,
+/// so this route had to carry the guard itself. Identical to the step above
+/// except for the leading `/chat `, so the two differ only in the thing under
+/// test.
+#[when("the user sends a message to the stopped model with the /chat command")]
+async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(&format!("/chat {MANAGED_MODEL_PROMPT}"))
+        .unwrap_or_else(|e| panic!("failed to type the /chat command: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the /chat command: {e}"));
+}
+
+/// The refusal replaces the raw transport error the send used to produce, so
+/// both halves matter: the plain-language explanation, and the command that
+/// picks up another engine.
+///
+/// Matched as **one contiguous span** of `ENDPOINT_DOWN_MSG`
+/// (`crates/rocm-dash-tui/src/app/chat_state.rs`) rather than as two
+/// independent markers, so the explanation and the command are pinned to the
+/// same string rather than to any two places on screen that happen to carry
+/// them. `squash_frame` removes all whitespace, so the TUI's wrapping of this
+/// sentence across rows does not break the span.
+///
+/// The hazard this guards against is real but is *not* currently live, and the
+/// difference is worth recording so nobody re-derives it wrongly. `draw_input`
+/// (`ui/tabs/chat.rs`) has its own idle hint, "model stopped — /detect to
+/// reconnect", which would satisfy a bare `"/detect"` marker on its own. It is
+/// drawn only in the unfocused-and-empty branch, and both scenarios using this
+/// step send a message first, which leaves the input focused — so the hint is
+/// off screen here and the old two-marker form did still fail when `/detect`
+/// was renamed in `ENDPOINT_DOWN_MSG` alone (checked by running exactly that
+/// mutation against both forms). The contiguous span keeps it that way if the
+/// step is ever reused from an unfocused state.
+///
+/// Keep this in step with `ENDPOINT_DOWN_MSG`; this crate cannot depend on
+/// `rocm-dash-tui`, so the text is copied, as elsewhere in this file.
+#[then("the user is told the model is no longer served and how to reconnect")]
+async fn assert_stopped_model_refusal(world: &mut E2eWorld) {
+    let markers = [squash(
+        "no longer being served — start it again and this tab will pick it up, \
+         or use `/detect`",
+    )];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-endpoint refusal", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+#[then("none of the provider's wire detail is shown")]
+async fn assert_no_provider_wire_detail(world: &mut E2eWorld) {
+    // Waits for the tail of the same explanation rather than reading the
+    // screen directly: a negative assertion is only as strong as the frame is
+    // complete, and the frame this returns is one the whole sentence -- which
+    // is where the wire detail used to sit -- was drawn into. See
+    // `wait_for_frame`. The wait itself is already satisfied by the step above.
+    let tui = session(world);
+    let frame = wait_for_frame(
+        tui,
+        "a complete frame carrying the context-overflow explanation",
+        |screen| {
+            let marker = squash(CONTEXT_OVERFLOW_REMEDY);
+            if squash_frame(screen).contains(&marker) {
+                Vec::new()
+            } else {
+                vec![format!("{marker:?}")]
+            }
+        },
+    )
+    .await;
+    // Squashed, so a token the panel wrapped across two rows is still caught:
+    // read raw, `n_prompt_tokens` broken over a border would pass this.
+    let squashed = squash_frame(&frame);
+    // The transport wrapper only this front end's error carries is asserted
+    // here and nowhere else, for the reason its own comment gives.
+    for noise in REFUSAL_BODY_WIRE_DETAIL
+        .iter()
+        .copied()
+        .chain([TUI_TRANSPORT_WIRE_DETAIL])
+    {
+        assert!(
+            !squashed.contains(&squash(noise)),
+            "`{noise}` leaked into the transcript:\n{frame}"
+        );
+    }
 }
 
 #[then("the mock received the typed prompt")]
@@ -1518,8 +4029,10 @@ async fn recorded_chat_messages(world: &mut E2eWorld) -> Vec<String> {
                 .is_some_and(|messages| {
                     messages.iter().any(|m| {
                         m.get("role").and_then(serde_json::Value::as_str) == Some("user")
-                            && message_text(m.get("content").unwrap_or(&serde_json::Value::Null))
-                                .contains(MANAGED_MODEL_PROMPT)
+                            && chat_message_text(
+                                m.get("content").unwrap_or(&serde_json::Value::Null),
+                            )
+                            .contains(MANAGED_MODEL_PROMPT)
                     })
                 })
         })
@@ -1530,30 +4043,8 @@ async fn recorded_chat_messages(world: &mut E2eWorld) -> Vec<String> {
         .unwrap_or_else(|| panic!("chat request had no messages array:\n{body}"))
         .iter()
         .filter_map(|m| m.get("content"))
-        .map(message_text)
+        .map(chat_message_text)
         .collect()
-}
-
-/// The text of one OpenAI-format message. `content` is a bare string on the
-/// turns the TUI builds, but an array of typed parts on the system message the
-/// chat client emits — read both, or the grounding looks absent when it is
-/// simply wrapped.
-fn message_text(content: &serde_json::Value) -> String {
-    content.as_str().map_or_else(
-        || {
-            content
-                .as_array()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        },
-        str::to_owned,
-    )
 }
 
 /// The single line of the sent prompt that opens with `label`, or a failure
@@ -1631,16 +4122,42 @@ async fn managed_model_shown_loading(world: &mut E2eWorld) {
     // the selected instance exposes the status a user uses to diagnose startup.
     tui.send("\r")
         .unwrap_or_else(|e| panic!("failed to open instance details: {e}"));
-    tui.wait_for_screen("LOADING", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the loading state did not appear: {e}"));
-    let screen = tui.screen_text();
-    assert!(screen.contains(&model), "managed model missing:\n{screen}");
+    let screen = wait_for_all_markers(
+        tui,
+        "the loading instance details",
+        &["LOADING", model.as_str()],
+    )
+    .await;
     assert!(
         !screen
             .lines()
             .any(|line| line.contains(&model) && line.contains("READY")),
         "loading model was presented as ready:\n{screen}"
+    );
+}
+
+#[then("the Home view counts the managed model as running and shows it as loading")]
+async fn home_counts_loading_model_as_running(world: &mut E2eWorld) {
+    let model = world.model_name.clone().expect("no model name set");
+    let tui = session(world);
+    tui.use_detail_size()
+        .unwrap_or_else(|e| panic!("failed to enlarge the dashboard: {e}"));
+    tui.wait_for_screen("Running · 1", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("Home did not count the starting model: {e}"));
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the starting model did not appear on Home: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        screen
+            .lines()
+            .any(|l| l.contains(&model) && l.contains("loading")),
+        "the loading stage is not on the model's row:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Nothing running"),
+        "Home claims nothing is running:\n{screen}"
     );
 }
 
@@ -1651,19 +4168,19 @@ async fn managed_model_metrics_displayed(world: &mut E2eWorld) {
     tui.wait_for_screen(&model, default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the managed model did not appear: {e}"));
-    tui.wait_for_screen("50ms", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("TTFT metrics did not appear: {e}"));
-    let screen = tui.screen_text();
-    assert!(screen.contains("20ms"), "TPOT metrics missing:\n{screen}");
-    let row = screen
-        .lines()
-        .find(|line| line.contains(&model))
-        .unwrap_or_default();
-    assert!(
-        row.contains("50ms") && row.contains("20ms") && row.contains("1/0") && row.contains("25%"),
-        "managed serving metrics were incomplete:\n{screen}"
-    );
+    // Wait for the whole row, not its first cell: the cells are drawn left to
+    // right, so "50ms" can be on screen while "20ms", "1/0" and "25%" are not.
+    wait_for_frame(tui, "the managed model's metrics row", |screen| {
+        let Some(row) = screen.lines().find(|line| line.contains(&model)) else {
+            return vec![format!("a row naming {model:?}")];
+        };
+        ["50ms", "20ms", "1/0", "25%"]
+            .into_iter()
+            .filter(|cell| !row.contains(cell))
+            .map(|cell| format!("{cell:?} in the model's row"))
+            .collect()
+    })
+    .await;
 }
 
 #[then("GPU, per-core CPU, VRAM, and combined I/O instruments are displayed")]
@@ -1687,17 +4204,19 @@ async fn observe_hardware_instruments_displayed(world: &mut E2eWorld) {
 
 #[then("navigation and next-step guidance are displayed")]
 async fn navigation_guidance_displayed(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_for_screen("toggle this help", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("dashboard help did not appear: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("next / previous tab")
-            && screen.contains("Home tab")
-            && screen.contains("jump ±60s"),
-        "navigation or contextual guidance missing:\n{screen}"
-    );
+    // The markers sit at different depths of the help popup, so the first one
+    // on screen does not mean the popup is fully drawn.
+    wait_for_all_markers(
+        session(world),
+        "the dashboard help",
+        &[
+            "toggle this help",
+            "next / previous tab",
+            "Home tab",
+            "jump ±60s",
+        ],
+    )
+    .await;
 }
 
 #[then("the services manager is displayed")]
@@ -1708,25 +4227,84 @@ async fn services_manager_displayed(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the services manager did not appear: {e}"));
 }
 
+#[then("each service's status is colored by its state")]
+async fn services_status_colored_by_state(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Every row carries its model name; waiting for the last one means the whole
+    // list has rendered.
+    tui.wait_for_screen("state-failed", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the services list did not render every row: {e}"));
+    // A row is read only when it carries both the model name and the status
+    // word, and every such row (the Instances tab behind the overlay can draw
+    // one too) must agree, so no layout order can hide a wrong color.
+    let color = |model: &str, label: &str| {
+        let found = tui.foregrounds_in_rows_with(model, label);
+        let first = *found.first().unwrap_or_else(|| {
+            panic!(
+                "no row shows {label} next to {model}:\n{}",
+                tui.screen_text()
+            )
+        });
+        assert!(
+            found.iter().all(|c| *c == first),
+            "{label} next to {model} is not colored consistently: {found:?}\n{}",
+            tui.screen_text()
+        );
+        first
+    };
+    let running = color("state-running", "RUNNING");
+    let starting = color("state-starting", "STARTING");
+    let stopped = color("state-stopped", "STOPPED");
+    let failed = color("state-failed", "ERROR");
+    // Before the fix every row's status was painted the "ok" color, so a stopped
+    // or failed service looked as healthy as a running one.
+    assert_ne!(
+        running, stopped,
+        "a stopped service is colored like a running one"
+    );
+    assert_ne!(
+        running, failed,
+        "a failed service is colored like a running one"
+    );
+    assert_ne!(
+        running, starting,
+        "a starting service is colored like a running one"
+    );
+    assert_ne!(
+        starting, stopped,
+        "a stopped service is colored like a starting one"
+    );
+    assert_eq!(
+        stopped, failed,
+        "stopped and failed services are both errors and share a color"
+    );
+}
+
 #[then("the services manager is closed")]
 async fn services_manager_closed(world: &mut E2eWorld) {
     let tui = session(world);
     tui.wait_until_gone("Services — managed inference servers", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the services manager is still open after Escape: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("● Observe"),
-        "Escape left the Observe tab entirely, not just the manager:\n{screen}"
-    );
-    // Belt-and-suspenders: `wait_until_gone` above is the primary regression
-    // check (the manager itself closed). This additionally guards against
-    // Esc falling through to open the main menu instead — "Options"/"Quit"
-    // are unique to `Modal::Menu`.
-    assert!(
-        !screen.contains("Options") && !screen.contains("Quit"),
-        "the main menu is open on top of the closed manager:\n{screen}"
-    );
+    // The tab bar is drawn above the manager and stays on screen while it is
+    // open, so "● Observe" alone proves nothing about the redraw. The footer is
+    // the last row drawn, and its Esc chip reads "menu" only when no manager and
+    // no modal is open (`footer.rs`): waiting for it means the frame is drawn
+    // through the rows where the main menu would be. The same chip is what
+    // guards against Esc falling through to open the main menu instead: with
+    // `Modal::Menu` open it reads "close", so this wait fails rather than
+    // passing on a frame with the menu over the closed manager. The literal
+    // depends on the chip's spacing and on the "menu" arm, which the dash-tui
+    // unit test `footer_esc_chip_renders_the_text_the_e2e_dashboard_steps_wait_for`
+    // (`footer.rs`) pins for both the idle and the menu-open footer, so a change
+    // to either fails there rather than as a timeout here.
+    wait_for_all_markers(
+        tui,
+        "the Observe tab, with no main menu opened by Escape",
+        &["● Observe", "Esc  menu"],
+    )
+    .await;
 }
 
 #[then("instance details are displayed")]
@@ -1735,6 +4313,29 @@ async fn instance_details_displayed(world: &mut E2eWorld) {
         .wait_for_screen("Instance · ", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("instance details did not appear: {e}"));
+}
+
+#[then("the instance detail lists recent throughput samples")]
+async fn detail_lists_recent_throughput_samples(world: &mut E2eWorld) {
+    // A populated row is "<N>s ago" then a numeric tok/s cell. The panel title
+    // and the idle placeholder both contain "recent throughput", and the
+    // summary's freshness line ("held · 1s ago") contains " ago", so neither
+    // substring alone distinguishes rows from the placeholders.
+    session(world)
+        .wait_for_screen_where(
+            "the detail modal's recent throughput panel lists an 'Ns ago <tok/s>' row",
+            |screen| {
+                screen.lines().any(|line| {
+                    line.split_once("s ago").is_some_and(|(head, tail)| {
+                        head.ends_with(|c: char| c.is_ascii_digit())
+                            && tail.trim_start().starts_with(|c: char| c.is_ascii_digit())
+                    })
+                })
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("recent throughput samples never appeared: {e}"));
 }
 
 #[then("the instance detail footer shows the scroll hint")]
@@ -1753,10 +4354,15 @@ async fn detail_footer_does_not_show_scroll_hint(world: &mut E2eWorld) {
     // enlarged pre-shrink geometry must genuinely have no hint yet, or the
     // shrink step's own wait would silently revert to a no-op (its marker
     // already present) for the same reason a prior round of this scenario
-    // was flagged for. A plain read is correct here — this runs right after
-    // `open_instance_detail`'s own wait, with no action in between that
-    // could still be in flight.
-    let screen = session(world).screen_text();
+    // was flagged for. `open_instance_detail` only waited for the popup's
+    // title, and the footer is the last thing the popup draws, so wait for its
+    // "log: " label before asserting the hint is absent from it.
+    let screen = wait_for_all_markers(
+        session(world),
+        "the instance detail footer",
+        &["Instance · ", "log: "],
+    )
+    .await;
     assert!(
         !screen.contains("↑/↓ scroll"),
         "footer must not show the scroll hint before the terminal shrinks:\n{screen}"
@@ -1788,15 +4394,21 @@ async fn backdrop_is_dimmed(world: &mut E2eWorld) {
 
 #[then("dashboard destinations are displayed")]
 async fn dashboard_destinations_displayed(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_for_screen("Go to", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("command palette did not appear: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Home") && screen.contains("Serving") && screen.contains("Observe"),
-        "command-palette destinations missing:\n{screen}"
-    );
+    // The tab bar behind the palette already draws "Home", "Serving", "Observe"
+    // and "Chat", and the dimmed backdrop can carry any of those words beside
+    // the popup, so the words alone are not evidence the popup is on screen.
+    // Each destination is therefore looked for as a palette row (the cursor
+    // column `PALETTE_DESTS` rows start with, then the label) at the popup's own
+    // text column, on a later line than the row before it
+    // (`e2e_cucumber::palette_rows`, unit-tested). Chat is the palette's last
+    // destination row, so the wait ends only once every row is drawn.
+    wait_for_frame(session(world), "the command palette", |screen| {
+        e2e_cucumber::palette_rows::palette_rows_missing(
+            screen,
+            &["Home", "ROCm", "Serving", "Observe", "Chat"],
+        )
+    })
+    .await;
 }
 
 #[then("the dashboard menu is displayed")]
@@ -1810,8 +4422,8 @@ async fn dashboard_menu_is_displayed(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("dashboard menu did not appear: {e}"));
 }
 
-/// Navigates `Modal::Menu`'s items (`["Options", "Help", "Quit"]`,
-/// `ui/modal.rs`) down to "Quit" and activates it — `j` twice from the
+/// Navigates `Modal::Menu`'s items (Options, Help, Quit: `MENU_ITEMS` in
+/// the dash-TUI's `app/types.rs`) down to "Quit" and activates it — `j` twice from the
 /// default `menu_sel: 0`, then `Enter` (`KeyAction::MenuActivate`). Requires
 /// the menu to already be open (`the dashboard menu is displayed`).
 #[when("the user selects Quit from the dashboard menu")]
@@ -1921,15 +4533,14 @@ async fn approval_preview_quotes_whitespace_root(world: &mut E2eWorld) {
         .join(ADOPT_WHITESPACE_ROOT)
         .canonicalize()
         .unwrap_or_else(|e| panic!("failed to canonicalize the scenario root: {e}"));
-    // `quote_display_arg` (`crates/rocm-dash-tui/src/ui/exec.rs`, #500) wraps
-    // any whitespace-containing argument value in a pair of quote characters
-    // with no other transformation (our path has no embedded quote to
-    // escape), so the rendered `--root` argument is this exact string,
-    // quoted. #693's contract is "rendered as one unambiguous, quoted unit" —
-    // not any particular quote character — so this accepts either common
-    // convention rather than pinning the double-quote `quote_display_arg`
-    // happens to use today; a future change to the escaping character alone
-    // should not read as a regression here.
+    // `quote_display_arg` (`crates/rocm-dash-tui/src/ui/exec.rs`) wraps any
+    // value that is not one inert word in POSIX single quotes, escaping only
+    // an embedded `'` (our path has none), so the rendered `--root` argument
+    // is this exact string, single-quoted. #500 first introduced it with
+    // double quotes. #693's contract is "rendered as one unambiguous, quoted
+    // unit" — not any particular quote character — so this accepts either
+    // convention; a change to the quote character alone should not read as a
+    // regression here.
     //
     // Deliberately *without* a `--root ` prefix, and matched against
     // `TuiSession::popup_body_text` rather than the raw `screen_text()` grid
@@ -2006,7 +4617,26 @@ fn assert_tui_opened(world: &E2eWorld) {
 
 #[then("the dashboard exits successfully")]
 async fn dashboard_exited(world: &mut E2eWorld) {
+    assert_exited_cleanly(world, "the dashboard");
+}
+
+#[then("the first dashboard exits successfully")]
+async fn first_dashboard_exited(world: &mut E2eWorld) {
+    assert_exited_cleanly(world, "the first dashboard");
+}
+
+/// Reads the exit code the quit recorded, rather than relying on the `When`
+/// step having succeeded, so a `Then` that says the dashboard exited
+/// successfully holds that outcome itself.
+fn assert_exited_cleanly(world: &mut E2eWorld, which: &str) {
     assert_tui_opened(world);
+    let tui = session(world);
+    assert!(tui.is_finished(), "{which} is still running");
+    assert_eq!(
+        tui.observed_exit_code(),
+        Some(0),
+        "{which} did not exit successfully"
+    );
 }
 
 /// Assert the exit code stashed by the terminating `When` step. Shared by the
@@ -2081,16 +4711,15 @@ async fn launcher_shows_serving(world: &mut E2eWorld) {
         .to_string();
     let tui = session(world);
     // The front door's status strip renders "Serving <model>" for a live
-    // registry instance; wait on the model name to synchronise with the first
-    // paint before inspecting the whole screen.
-    tui.wait_for_screen(&model, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the launcher never showed the serving model: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serving"),
-        "launcher did not show the model as serving:\n{screen}"
-    );
+    // registry instance, or "Idle — nothing serving" on the same row when none
+    // is running. Wait for the model name and "Serving" together; the idle check
+    // below then names that failure mode if the strip regresses to idle.
+    let screen = wait_for_all_markers(
+        tui,
+        "the launcher's status strip",
+        &[model.as_str(), "Serving"],
+    )
+    .await;
     assert!(
         !screen.contains("Idle — nothing serving"),
         "launcher still reported idle despite a live registry instance:\n{screen}"
@@ -2107,13 +4736,40 @@ async fn interactive_chat_exited(world: &mut E2eWorld) {
     assert_tui_opened(world);
 }
 
+/// The note is written to standard error before the chat takes over the
+/// terminal, so the user reads it once the chat has closed and the terminal is
+/// back on its normal screen; this reads that screen after the exit. Whitespace
+/// is normalised because the 80-column terminal wraps the line. This pins the
+/// wording as the user sees it; that the interactive route is the one that
+/// drops `--provider` is proven by
+/// `chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it`, and
+/// that `/provider <name>` switches the provider by
+/// `slash_provider_switches_backend` in `rocm-dash-tui`'s `app/slash.rs`.
+#[then("the terminal shows that --provider was not applied and how to switch")]
+async fn terminal_shows_provider_note(world: &mut E2eWorld) {
+    let screen = session(world).drain_final_screen().await;
+    let seen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        seen.contains(
+            "note: --provider is not applied in the interactive chat, which chooses its own \
+             provider; switch with /provider <name>"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str()
+        ),
+        "the note was not on the terminal after the chat closed:\n{screen}"
+    );
+}
+
 // ── Then: chat privacy consent gate (real endpoint) ──
 
 #[then("the local endpoint is shown for confirmation")]
 async fn local_endpoint_shown(world: &mut E2eWorld) {
     // The consent gate echoes the detected endpoint; its port is the mock's
-    // OS-assigned one, proving the CLI discovered the planted managed service
-    // (not a hard-coded default) before offering it.
+    // OS-assigned one, proving the CLI offered the endpoint the scenario set up
+    // (a planted managed service or the configured `chat_url`), not a
+    // hard-coded default.
     let port = world
         .mock
         .as_ref()
@@ -2234,19 +4890,27 @@ fn write_dash_clock(path: &std::path::Path, directive: &str) {
     std::fs::rename(&tmp, path).expect("failed to publish the dashboard test clock");
 }
 
-/// The TTFT cell `model`'s row is currently rendering, or `None` while that row
-/// is not on screen at all.
+/// The count on the header's `⚠ N` warnings badge, or 0 while no badge is drawn.
 ///
-/// Cells are whitespace-separated and a model id carries no spaces, so counting
-/// fields from the id yields one field per column — including the `—`
-/// placeholder a cleared cell renders, which keeps the columns aligned.
-fn scripted_ttft_cell<'a>(screen: &'a str, model: &str) -> Option<&'a str> {
+/// The badge counts the daemon's current warnings, and a failed `/metrics`
+/// scrape adds a `vllm scrape: N failed` warning to the snapshot it publishes.
+/// A TTFT or throughput cell cannot serve as proof that a failure reached the
+/// screen: those values are deliberately *held* through a failed scrape (and,
+/// with the clock held, stay marked fresh), so the badge growing is the
+/// visible evidence that a frame assembled after the failure is on display.
+fn warning_badge_count(screen: &str) -> usize {
     screen
-        .lines()
-        .find(|line| line.contains(model))?
-        .split_whitespace()
-        .skip_while(|field| *field != model)
-        .nth(TTFT_COLUMN)
+        .split('⚠')
+        .nth(1)
+        .map(|after| {
+            after
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The Observe tab's node-throughput hero shows the "tok/s" unit whenever
@@ -2290,12 +4954,17 @@ async fn dashboard_observation_time_is_held(world: &mut E2eWorld) {
 
 /// Switch the scripted mock to Failure mode and wait for the failure to reach
 /// the screen: first the mock's own counter proves the daemon was served a 503,
-/// then the cleared TTFT cell proves the frame on display is one the daemon
-/// assembled after that scrape. Both waits are synchronizations on observed
-/// events, not fixed sleeps, and — the clock being held — neither can consume
-/// the validity window they precede.
+/// then the header warnings badge growing proves the frame on display is one
+/// the daemon assembled after that scrape. Both waits are synchronizations on
+/// observed events, not fixed sleeps, and — the clock being held — neither can
+/// consume the validity window they precede.
 #[when("the metrics endpoint fails transiently")]
 async fn metrics_endpoint_fails(world: &mut E2eWorld) {
+    // Read the badge before the failure is injected: the count that matters is
+    // the one this failure adds, and other warnings (e.g. no amd-smi on a
+    // GPU-less runner) are already present and constant.
+    let before = warning_badge_count(&session(world).screen_text());
+
     let mock = world.mock.as_ref().expect("no mock server running");
     mock.set_metrics_mode(MetricsMode::Failure);
 
@@ -2315,16 +4984,10 @@ async fn metrics_endpoint_fails(world: &mut E2eWorld) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let model = world
-        .model_name
-        .clone()
-        .expect("the scripted-metrics Given records the model this row belongs to");
     session(world)
         .wait_for_screen_where(
-            &format!("the scripted instance's TTFT cell leaves {SCRIPTED_TTFT_CELL:?}"),
-            |screen| {
-                scripted_ttft_cell(screen, &model).is_some_and(|cell| cell != SCRIPTED_TTFT_CELL)
-            },
+            &format!("the header warnings badge grows past {before}"),
+            |screen| warning_badge_count(screen) > before,
             default_timeout(),
         )
         .await
@@ -2336,10 +4999,169 @@ async fn metrics_endpoint_fails(world: &mut E2eWorld) {
         });
 }
 
+/// Create `path` as a symbolic link to itself, so opening it fails with a loop
+/// error. The scenario that uses it is `@requires-os:linux`.
+#[cfg(unix)]
+fn make_unreadable_record(path: &std::path::Path) {
+    std::os::unix::fs::symlink(path, path).expect("failed to plant the unreadable record");
+}
+
+#[cfg(not(unix))]
+fn make_unreadable_record(_path: &std::path::Path) {
+    panic!("the unreadable-registry scenario is Linux-only (@requires-os:linux)");
+}
+
+/// Make the managed-service registry unreadable and wait for the failure to
+/// reach the screen. The registry is made unreadable by adding one record file
+/// that cannot be opened: a symbolic link to itself, which fails with a loop
+/// error rather than "not found" (a dangling link would read as a record that
+/// was removed on purpose, and be skipped). That is a single atomic step that
+/// leaves the existing record and the directory in place, and it works for a
+/// privileged user, which a permission change does not. The dashboard process
+/// polls the registry on its own schedule, so the step must never expose a
+/// registry with the records gone: deleting the directory before putting
+/// something in its place would let a poll in between read an absent registry,
+/// which is a confirmed-empty one, and retire the model the scenario expects to
+/// survive. The header warnings badge growing is the evidence that a frame the
+/// daemon assembled after the failed pass is on display (the daemon adds a
+/// warning for as long as the registry cannot be read); the count is read before
+/// the change because other warnings, such as no amd-smi on a GPU-less runner,
+/// are already present and constant.
+#[when("the managed-service registry becomes unreadable")]
+async fn managed_registry_becomes_unreadable(world: &mut E2eWorld) {
+    let before = warning_badge_count(&session(world).screen_text());
+    let services_dir = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("data")
+        .join("services");
+    let looping = services_dir.join("unreadable.json");
+    make_unreadable_record(&looping);
+
+    session(world)
+        .wait_for_screen_where(
+            &format!("the header warnings badge grows past {before}"),
+            |screen| warning_badge_count(screen) > before,
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the unreadable registry never reached the header warnings badge, so no \
+                 frame here is known to postdate the failed read: {e}"
+            )
+        });
+}
+
+/// The badge growing is what the `When` step waited for; this reads it back so
+/// the scenario states the expectation, and a failure here names the half that
+/// broke: the registry failure went unreported, rather than the model dropped.
+#[then("the header warns that the registry is not being read")]
+async fn header_warns_registry_unread(world: &mut E2eWorld) {
+    assert!(
+        warning_badge_count(&session(world).screen_text()) > 0,
+        "the header shows no warning after the registry became unreadable"
+    );
+}
+
+/// The model must be on screen in the frame that carries the warning and stay
+/// on every frame for a few seconds after it. A daemon that retired the model
+/// on a failed read would drop it in the same frame as the warning appears, so
+/// the first sample already catches it; the dwell covers a retirement that
+/// trails by a discovery tick.
+#[then("the managed model stays displayed")]
+async fn managed_model_stays_displayed(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .as_deref()
+        .expect("no model name set")
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let screen = session(world).screen_text();
+        assert!(
+            screen.contains(&model),
+            "the managed model left the screen while its registry could not be read:\n{screen}"
+        );
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The model `another managed model is served` adds beside the first one.
+const OTHER_MODEL: &str = "TestModel/E2E-2B";
+
+/// Serve a second model: write a record for it into the registry, as `rocm serve`
+/// does, by copying the first model's record under another service id and name.
+/// It is written to a temporary name and renamed into place, so a poll of the
+/// registry never reads half a record (which would read as a malformed one, not
+/// as the new service).
+///
+/// The record points at a disposable `sleep` child, not at the harness, for the
+/// reason `managed_model_record_points_at_disposable_process` gives: the World's
+/// teardown runs `rocm services stop <id> --yes` for every record but the first
+/// model's, and that signals whatever process the record names. The child is kept
+/// in `recorded_process`, which teardown reaps.
+#[when("another managed model is served")]
+async fn another_managed_model_is_served(world: &mut E2eWorld) {
+    let child = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("failed to spawn the disposable process for the second model");
+    let pid = child.id();
+    let start_ticks = rocm_core::process_start_ticks(pid);
+    world.recorded_process = Some(child);
+    let services_dir = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("data")
+        .join("services");
+    let first = std::fs::read(services_dir.join("e2e-mock.json"))
+        .expect("the first model's record should be in the registry");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&first).expect("the first model's record should be JSON");
+    record["service_id"] = "e2e-second".into();
+    record["model_ref"] = OTHER_MODEL.into();
+    record["canonical_model_id"] = OTHER_MODEL.into();
+    record["supervisor_pid"] = pid.into();
+    record["engine_pid"] = pid.into();
+    record["supervisor_start_ticks"] = serde_json::to_value(start_ticks).unwrap();
+    let staged = services_dir.join("e2e-second.json.tmp");
+    std::fs::write(
+        &staged,
+        serde_json::to_vec_pretty(&record).expect("failed to serialize the second record"),
+    )
+    .expect("failed to stage the second record");
+    std::fs::rename(&staged, services_dir.join("e2e-second.json"))
+        .expect("failed to publish the second record");
+}
+
+/// The second model is on screen although the registry still holds a record that
+/// cannot be opened. The step before it left the header warning in place, so the
+/// registry is known to be failing while this waits.
+#[then("the other managed model is displayed")]
+async fn other_managed_model_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen(OTHER_MODEL, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the newly served model never appeared while one registry record could not \
+                 be read: {e}"
+            )
+        });
+}
+
 /// EAI-7960 principal regression assertion.
 ///
-/// The frame under assertion is provably post-failure (the TTFT cell it used to
-/// show is gone) and the logical clock is held, so the only way "tok/s" can be
+/// The frame under assertion is provably post-failure (the header warnings
+/// badge has grown past its pre-failure count) and the logical clock is held, so the only way "tok/s" can be
 /// missing here is the regression itself: the daemon clearing a held rate on a
 /// failed scrape instead of keeping it for the validity window.
 #[then("generation throughput remains visible within the validity window")]
@@ -2469,21 +5291,22 @@ async fn prepare_doctor_report(world: &mut E2eWorld) {
 
 #[then("the report is displayed for review")]
 async fn report_displayed_for_review(world: &mut E2eWorld) {
-    let tui = session(world);
     // Whichever way this machine goes, the command prints one JSON object that
-    // carries a `schema`: the report, or the refusal envelope.
-    tui.wait_for_screen("\"schema\"", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the report preview did not appear: {e}"));
-    // The console's dismiss hint appears only once the job has finished, so
-    // the key that follows cannot land on a job still running.
-    tui.wait_for_screen("Enter/Esc dismiss", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the report preview never finished: {e}"));
+    // carries a `schema`: the report, or the refusal envelope. The console's
+    // dismiss hint appears only once the job has finished, so the key that
+    // follows cannot land on a job still running. Both are waited for together
+    // so the answer below is read from the frame that ended the wait, not from a
+    // later read of a screen that can still be changing.
+    let frame = wait_for_all_markers(
+        session(world),
+        "the report preview, finished",
+        &["\"schema\"", "Enter/Esc dismiss"],
+    )
+    .await;
     // What the CLI said, read from its own output on the console: the refusal
     // envelope is the one with a `refused` key. The card is checked against it
     // after the console is left.
-    world.dash_report_refused = Some(tui.screen_text().contains("\"refused\""));
+    world.dash_report_refused = Some(frame.contains("\"refused\""));
 }
 
 #[when("the user leaves the report review")]
@@ -2532,6 +5355,106 @@ async fn dashboard_offers_send_only_if_the_cli_prepared_one(world: &mut E2eWorld
     }
 }
 
+/// Title of the send approval the `s` key opens.
+const SEND_REVIEW_TITLE: &str = "Report this diagnosis";
+
+/// The part of the dashboard's sender notice this suite matches on, mirrored
+/// from `REPORT_SENDER_NOTICE` in `crates/rocm-dash-tui/src/ui/examine_manager.rs`
+/// (this crate runs the built binary and links neither).
+const SENDER_NOTICE_FRAGMENT: &str = "it goes from your own mail account and carries your address";
+
+/// The send review's title as the shared approval popup stamps it, which is
+/// what `TuiSession::wait_for_popup_body_where` finds the popup by.
+const SEND_REVIEW_TITLE_BAR: &str = "Review: Report this diagnosis";
+
+#[when("the user asks to review the report for sending")]
+async fn ask_to_review_for_sending(world: &mut E2eWorld) {
+    // `s` only opens the review. Nothing is sent before an approve, and this
+    // scenario never approves.
+    session(world)
+        .send("s")
+        .unwrap_or_else(|e| panic!("failed to ask to review the report for sending: {e}"));
+}
+
+#[then("the review says the mail carries the user's own address before showing the report")]
+async fn review_states_the_sender_notice_first(world: &mut E2eWorld) {
+    let refused = world
+        .dash_report_refused
+        .expect("the preview step records whether the CLI refused");
+    let tui = session(world);
+    if refused {
+        // Nothing to send, so no review may open. Give a stray dialog the
+        // time it would take to draw before looking.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let screen = tui.screen_text();
+        assert!(
+            !screen.contains(SEND_REVIEW_TITLE),
+            "a refusal opened a send review:\n{screen}"
+        );
+        return;
+    }
+    // Read the popup's own body, not the whole screen. The review is drawn
+    // over the Diagnose screen and the Observe panels, which share its rows,
+    // so the whole screen joined into one line puts their text (a panel's
+    // "MODEL" heading, say) into the middle of any sentence the review
+    // wrapped. `wait_for_popup_body_where` slices each row to the popup's own
+    // columns and undoes the wrap. It waits for the report's first key so the
+    // body is read once the review has drawn the report.
+    //
+    // Both sides are then compared with all whitespace removed. A wrap that
+    // ends flush with the popup's right border cannot be told apart from a
+    // word split mid-word, so the rejoined body can read "carriesyour" there
+    // (see `popup_body_text`). Without whitespace the fragment still occurs
+    // only in the notice.
+    let mut body = String::new();
+    tui.wait_for_popup_body_where(
+        "the send review shows the report",
+        SEND_REVIEW_TITLE_BAR,
+        |text| {
+            text.clone_into(&mut body);
+            text.contains("\"schema\"")
+        },
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the send review did not open with the report: {e}"));
+    let screen = tui.screen_text();
+    let unspaced = |text: &str| text.split_whitespace().collect::<String>();
+    let compact = unspaced(&body);
+    let notice = compact.find(&unspaced(SENDER_NOTICE_FRAGMENT));
+    let report = compact.find("\"schema\"");
+    assert!(
+        notice.is_some(),
+        "the send review does not say the mail carries the user's address:\n{body}\n{screen}"
+    );
+    // On the first screen of the review, above the report: the body scrolls
+    // and Approve does not, so a notice below the report could be approved
+    // past without ever being seen. The report's first key, `"schema"`, is on
+    // that first screen too; requiring it keeps the order check from passing
+    // only because the report was missing.
+    assert!(
+        report.is_some(),
+        "the review's first screen does not show the report it asks about:\n{screen}"
+    );
+    assert!(
+        notice < report,
+        "the notice must come before the report in the review:\n{screen}"
+    );
+}
+
+#[when("the user declines the send")]
+async fn decline_the_send(world: &mut E2eWorld) {
+    if world.dash_report_refused == Some(true) {
+        return;
+    }
+    let tui = session(world);
+    tui.send("n")
+        .unwrap_or_else(|e| panic!("failed to decline the send: {e}"));
+    tui.wait_until_gone(SEND_REVIEW_TITLE, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the send review is still open after declining: {e}"));
+}
+
 #[when("the user closes the Diagnose screen")]
 async fn close_diagnose_screen(world: &mut E2eWorld) {
     // An open overlay eats the quit key, so a scenario that opened one closes it
@@ -2542,4 +5465,176 @@ async fn close_diagnose_screen(world: &mut E2eWorld) {
     tui.wait_until_gone(DIAGNOSE_SCREEN_TITLE, default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the Diagnose screen is still open after Escape: {e}"));
+}
+
+// ---------------------------------------------------------------------------
+// ROCMAI-1476 — a streaming dialog follows its job's newest output.
+// ---------------------------------------------------------------------------
+
+/// The Logs dialog's search-box footer, on screen exactly while the dialog is
+/// still asking for a search term. Its disappearance is what says the job
+/// console has replaced it — a marker that holds whether or not the job is
+/// still running, unlike the console's own footer, which rewords the moment
+/// `rocm logs` exits.
+const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
+
+/// The first thing `rocm logs` prints after its title. A dialog showing it is a
+/// dialog sitting at the start of the output; a dialog that followed its job to
+/// the newest line has scrolled it off the top.
+///
+/// Chosen over naming a planted log line because the tail of `rocm logs` is
+/// assembled from several sources whose order is the command's business, while
+/// this block is unconditionally first.
+const LOGS_OUTPUT_HEAD: &str = "File locations:";
+
+/// Pages of scrolling sent by the two scroll steps. A page is ten lines
+/// (`console_scroll_delta`), so this clears any `rocm logs` output the dialog
+/// can hold in either direction, and paging past either end is a no-op — so
+/// overshooting is safe and the steps need no assertion of their own.
+const SCROLL_PAGES: usize = 15;
+
+/// Planted lines. `rocm logs` reads only the last twelve of any one command
+/// log and then pages the result, so most of these never reach the screen —
+/// the overflow the scenario needs comes from the command's own header block
+/// plus that page, not from this count. It is set well above twelve so the
+/// tail the dialog *does* show is unambiguously ours.
+const PLANTED_LOG_LINES: usize = 40;
+
+/// A line from the matching-lines block `rocm logs` prints last. On screen
+/// only once the output has arrived *and* the dialog is showing its end, which
+/// is what makes it a positive anchor rather than an absence that is also true
+/// of a console that has not printed anything yet.
+///
+/// Deliberately the entry's source prefix rather than the planted text after
+/// it: the console pans horizontally instead of wrapping, so at this width
+/// every entry is cut off long before its line number. The header block names
+/// the same file as `cli/e2e-dialog-scroll.log`, a different string, so this
+/// cannot match up there.
+const LOGS_OUTPUT_TAIL: &str = "command log e2e-dialog-scroll.log:";
+
+#[given("recorded command logs with more output than a dialog window can show")]
+async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
+    use std::fmt::Write as _;
+
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root for the planted logs");
+    let cli_logs = root.path().join("data").join("logs").join("cli");
+    std::fs::create_dir_all(&cli_logs).expect("failed to create the cli logs dir");
+    let mut body = String::new();
+    for i in 1..=PLANTED_LOG_LINES {
+        let _ = writeln!(body, "2026-01-01T00:00:00 planted dialog log line {i:03}");
+    }
+    std::fs::write(cli_logs.join("e2e-dialog-scroll.log"), body)
+        .expect("failed to write the planted log file");
+}
+
+#[when("the user shrinks the terminal so the dialog cannot show everything")]
+async fn shrink_for_the_dialog(world: &mut E2eWorld) {
+    // Deliberately after the dialog is already streaming, not before: a
+    // resize is followed by a redraw the harness cannot gate on, so a bare
+    // keystroke sent immediately after one can be swallowed. Resizing here
+    // leaves only a polling `Then` behind it, and it exercises the more
+    // interesting path anyway — the console has to re-measure its viewport
+    // and re-pin to the tail at the new geometry.
+    session(world)
+        .use_overflow_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
+}
+
+#[when("the user opens the logs dialog")]
+async fn open_logs_dialog(world: &mut E2eWorld) {
+    let tui = session(world);
+    // `l` opens the Logs dialog, but only from the Observe tab, so the step
+    // before this one is load-bearing. Idempotent while the search box has
+    // focus — a printable key there only appends to the search term, and `l`
+    // appended twice still runs `rocm logs --search ll`, so this is sent once
+    // and waited on rather than resent.
+    tui.send("l")
+        .unwrap_or_else(|e| panic!("failed to send the logs dialog key: {e}"));
+    tui.wait_for_screen(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs dialog did not open: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to run the logs search: {e}"));
+    tui.wait_until_gone(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs console never replaced the search box: {e}"));
+}
+
+#[then("the dialog is showing the end of the output rather than its beginning")]
+async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Anchored on a positive marker before the negative one, because an
+    // absence is trivially true of a marker that never appeared — and there
+    // is a real window where that holds: the Logs dialog sets its `active_job`
+    // in the same tick as `StartJob`, so the console renders an empty ring
+    // before the subprocess writes a line, and "the head is not on screen" is
+    // satisfied by a console showing nothing at all. The driver's own
+    // `wait_until_gone` carries the same warning.
+    //
+    // `LOGS_OUTPUT_TAIL` is the last line `rocm logs` prints here, so it is on
+    // screen only once the output has arrived AND the view is at its end. The
+    // absence below then says the view is not *also* showing the start, which
+    // is what distinguishes a followed console from a short one.
+    tui.wait_for_screen_where(
+        "the dialog shows the last line of its job's output",
+        |screen| screen.contains(LOGS_OUTPUT_TAIL),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the dialog never showed the end of its job's output, so it is \
+             still parked where it opened: {e}"
+        )
+    });
+    let screen = tui.screen_text();
+    assert!(
+        !screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog is showing the start of the output as well as the end, so \
+         it has not moved:\n{screen}"
+    );
+}
+
+#[when("the user scrolls the dialog back to the beginning")]
+async fn scroll_the_dialog_back(world: &mut E2eWorld) {
+    // A fixed burst of PgUp, with no assertion in it. `send_until` is the
+    // obvious tool and is wrong here: it returns only once its marker is on
+    // screen, so driving on the marker the following `Then` reads makes that
+    // assertion true by construction — `tui_driver`'s own docs call a step
+    // that re-waits on an already-awaited marker "a silent no-op, not a
+    // barrier". Leaving the waiting to the `Then` is what lets it fail.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[5~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+    }
+}
+
+#[then("the dialog is showing the beginning of the output")]
+async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
+    // Polls rather than reading once, symmetric with its sibling below: the
+    // keystrokes before it are raw writes that confirm nothing, so a single
+    // synchronous read races the redraw they provoke. The failure that would
+    // cause is a false alarm rather than a false pass, but a scenario that
+    // goes red on a loaded runner is one people learn to re-run.
+    session(world)
+        .wait_for_screen(LOGS_OUTPUT_HEAD, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the dialog should have stayed where the reader scrolled it: {e}")
+        });
+}
+
+#[when("the user scrolls the dialog to the end")]
+async fn scroll_the_dialog_to_the_end(world: &mut E2eWorld) {
+    // A fixed burst of PgDn, with no assertion in the loop condition, for the
+    // same reason as the scroll-back step above.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[6~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog down: {e}"));
+    }
 }

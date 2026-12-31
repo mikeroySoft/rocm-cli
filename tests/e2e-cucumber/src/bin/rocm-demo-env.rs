@@ -11,7 +11,16 @@
 //! GPU, no real model, fully deterministic. Runs until signalled; xtask kills it
 //! when rendering finishes.
 //!
+//! The printed `export ROCM_CLI_*=...` lines and the trailing `rocm-demo-env ready on`
+//! marker are the output format; its parser is `read_environment` in `xtask/src/demos.rs`.
+//!
 //! Usage: `rocm-demo-env --root <dir> [--model <id>]`
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "screencast demo environment for the e2e mocks, never shipped: a setup failure should stop it loudly"
+)]
 
 use std::io::Write as _;
 use std::path::PathBuf;

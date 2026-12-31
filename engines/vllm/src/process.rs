@@ -3,16 +3,12 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, anyhow, bail};
-use rocm_core::terminal::{
-    is_control_or_format, is_control_or_line_separator, strip_terminal_control_sequences,
-};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_PORT, require_nonempty};
 use rocm_engine_protocol::{
     DevicePolicy, ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint, GpuSelection, LaunchRequest,
     LaunchResponse, ResolveModelRequest, ResolveModelResponse, StopRequest, StopResponse,
 };
 use serde_json::json;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -20,11 +16,10 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::{
     VllmRuntime, ensure_therock_compat_shims, runtime_bin_paths, runtime_has_discover_build,
-    therock_library_path_entries_for_launch,
+    therock_library_path_entries, therock_library_path_entries_for_launch,
 };
+use crate::startup_diagnostics::{FatalLogWatch, fatal_startup_message, startup_log_context};
 use crate::{ServeHttpRequest, engine_recipe_launch_args};
-
-const STARTUP_FAILURE_LOG_TAIL_LINES: usize = 80;
 
 /// How long a stop waits for the server to actually exit after each signal
 /// before reporting a timeout (or, under `force`, escalating to `SIGKILL`).
@@ -39,6 +34,7 @@ pub(crate) fn resolve_model_response(request: ResolveModelRequest) -> Result<Res
     let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
     Ok(ResolveModelResponse {
         canonical_model_id: request.model_ref,
+        served_model_id: None,
         task: "text-generation".to_owned(),
         source: "huggingface_or_local".to_owned(),
         revision: "main".to_owned(),
@@ -130,6 +126,89 @@ pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
     })
 }
 
+/// Tear down a server that never became ready: stop its process tree, reap it,
+/// and record the service as `failed`. A state file that cannot be written is
+/// reported on stderr rather than returned, so the readiness failure stays the
+/// error the caller reports.
+///
+/// A server still held unreaped is stopped with [`stop_spawned_server`] and
+/// [`STOP_GRACE`]. When that stop is not confirmed, the reason is written to
+/// stderr and the server is killed (`SIGKILL`): this process owns it and has not
+/// reaped it, so its PID cannot belong to anyone else. That kill is what bounds
+/// the wait after an `Unverified` stop, which signals nothing. The wait that
+/// follows is therefore bounded on every path but one: a server that survives
+/// `SIGKILL`, such as one in uninterruptible sleep in the kernel, is waited on
+/// until it leaves that state. A process under a server whose stop was not
+/// confirmed is not reached by the kill.
+///
+/// The readiness poll may already have reaped the server, because it exited
+/// before becoming ready. Its PID may then belong to an unrelated process, so
+/// nothing is signalled, and any worker it left running is not reached either:
+/// a reaped process can no longer be walked for its children.
+fn fail_unready_server(child: &mut std::process::Child, state_path: &Path) {
+    fail_unready_server_with(child, state_path, |pid| {
+        stop_spawned_server(pid, STOP_GRACE)
+    });
+}
+
+/// [`fail_unready_server`] with the stop supplied by the caller, so a test can
+/// drive an outcome a real process cannot be made to produce on demand.
+fn fail_unready_server_with(
+    child: &mut std::process::Child,
+    state_path: &Path,
+    stop: impl FnOnce(u32) -> rocm_core::TerminationOutcome,
+) {
+    let already_reaped = matches!(child.try_wait(), Ok(Some(_)));
+    if !already_reaped {
+        let outcome = stop(child.id());
+        if let Some(reason) = outcome.unconfirmed_reason() {
+            eprintln!(
+                "Warning: process {} was not confirmed stopped: {reason}. Killing it; processes under it are not reached by that kill.",
+                child.id()
+            );
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
+    if let Err(error) = crate::state::write_terminal_state(state_path, "failed") {
+        eprintln!(
+            "Warning: could not record the vLLM service as failed in {}: {error:#}",
+            state_path.display()
+        );
+    }
+}
+
+/// Force-stop the server tree this process spawned and still holds as an
+/// unreaped child.
+///
+/// `SIGTERM` to the whole tree, then `SIGKILL` for whatever outlives `grace`, so
+/// the call returns within about twice `grace`. That alone does not bound a
+/// following `child.wait()`: an `Unverified` outcome means nothing was signalled,
+/// and a server that survives `SIGKILL` outlives the stop (`TimedOut`), so the
+/// caller handles both ([`fail_unready_server_with`]). The identity is captured
+/// here, which is safe only while the caller holds the unreaped child: until it
+/// is reaped its PID cannot be reused. [`fail_unready_server_with`] checks
+/// that before calling it.
+fn stop_spawned_server(pid: u32, grace: Duration) -> rocm_core::TerminationOutcome {
+    rocm_core::terminate_verified(
+        &rocm_core::ProcessIdentity::capture(pid),
+        STOP_SCOPE,
+        grace,
+        true,
+    )
+}
+
+/// The memory reservation a launch started from `engine_recipe` carries, which is
+/// what [`wait_for_vllm_ready`]'s failure advice is about. Read from the same
+/// `required_flags` [`vllm_serve_args`] puts on the command line.
+fn launch_reservation(
+    engine_recipe: Option<&EngineRecipeHint>,
+) -> rocm_core::VllmMemoryReservation {
+    rocm_core::VllmMemoryReservation::from_launch_flags(
+        engine_recipe.map_or(&[][..], |recipe| recipe.required_flags.as_slice()),
+    )
+}
+
 pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
     request.gpu_indices = resolve_serve_gpu_indices(&request.gpu_indices)?;
     let runtime = crate::runtime::resolve_vllm_runtime(request.runtime_id.as_deref())?;
@@ -144,29 +223,114 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         &request.model_ref,
         vllm_ready_timeout(),
         request.log_path.as_deref(),
+        // What this launch was given, read off the recipe it was started with, so
+        // an out-of-memory failure is advised on that and not on vLLM's default.
+        launch_reservation(request.engine_recipe.as_ref()),
     ) {
         // Terminate the whole vLLM process tree so the EngineCore worker (which
-        // holds the GPU allocation) does not survive and leak device memory.
-        let _ = rocm_core::terminate_process_tree(child.id());
-        let _ = child.wait();
-        crate::state::write_terminal_state(&request.state_path, "failed")?;
+        // holds the GPU allocation) does not survive and leak device memory, and
+        // escalate so a server ignoring SIGTERM is killed rather than waited on.
+        // The teardown still blocks on a server that survives SIGKILL, such as
+        // one in uninterruptible sleep in the kernel. A server that already
+        // exited is not signalled; see `fail_unready_server`.
+        fail_unready_server(&mut child, &request.state_path);
         return Err(e);
     }
 
+    let status =
+        wait_for_ready_server_to_end(&mut child, &request.state_path, request.log_path.as_deref())?;
+    if status.success() {
+        Ok(())
+    } else {
+        // With a log path the service log already says so (`note_ready_server_exit`).
+        if request.log_path.is_none() {
+            eprintln!("vLLM server exited with status {status}");
+        }
+        std::process::exit(status.code().unwrap_or(rocm_core::exit_code::INTERNAL));
+    }
+}
+
+/// Sends the server's output to the service log, starting the log over and
+/// through an append-mode handle (`rocm_core::start_service_log`).
+///
+/// The handle the server writes through has to append: the CLI and the daemon
+/// append a line to this log when they stop the service, while the server is
+/// still writing, and a handle with its own offset would write over that line.
+fn attach_service_log(command: &mut ProcessCommand, log_path: &Path) -> Result<()> {
+    let log = rocm_core::start_service_log(log_path)
+        .with_context(|| format!("failed to start {}", log_path.display()))?;
+    command.stdout(Stdio::from(
+        log.try_clone().context("failed to clone log handle")?,
+    ));
+    command.stderr(Stdio::from(log));
+    Ok(())
+}
+
+/// What `serve_http` does once the server has reported ready: wait for it to
+/// end, write how it ended to the service log ([`note_ready_server_exit`]), and
+/// record the terminal state, `stopped` for a clean exit and `failed` otherwise.
+fn wait_for_ready_server_to_end(
+    child: &mut std::process::Child,
+    state_path: &Path,
+    log_path: Option<&Path>,
+) -> Result<std::process::ExitStatus> {
+    let ready_at = Instant::now();
+    let server_pid = child.id();
     let status = child.wait().context("failed waiting for vLLM server")?;
+    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     crate::state::write_terminal_state(
-        &request.state_path,
+        state_path,
         if status.success() {
             "stopped"
         } else {
             "failed"
         },
     )?;
-    if status.success() {
-        Ok(())
-    } else {
-        eprintln!("vLLM server exited with status {status}");
-        std::process::exit(status.code().unwrap_or(1));
+    Ok(status)
+}
+
+/// The line the service log gets when the server this process spawned ends
+/// after it reported ready: its PID, how long after ready it ended, and how,
+/// as the platform words it (`signal: 9 (SIGKILL)`, `exit status: 1`).
+///
+/// The service state records only `stopped` or `failed`, and the log held only
+/// what vLLM itself printed before it went. A server killed from outside (the
+/// out-of-memory killer sends `SIGKILL`) prints nothing, so without this line
+/// it cannot be told from one that crashed or was stopped.
+fn ready_server_exit_note(
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) -> String {
+    format!(
+        "rocm: vLLM server (pid {pid}) ended {}s after it reported ready: {status}",
+        after_ready.as_secs()
+    )
+}
+
+/// Appends [`ready_server_exit_note`] to the service log, when there is one.
+///
+/// Written through the log path, not to this process's stderr: the stderr
+/// attach is what `record_engine_serve_http_failure` in `apps/rocm`'s
+/// `engine_ipc.rs` calls "exactly what can be missing". There is a log path only
+/// for a launch that passes `--log-path`, as `rocm serve` and `rocm services
+/// restart` do; for a server `rocmd` supervises there is none, and `serve_http`
+/// prints a failed exit to its stderr instead. The note is also written by the
+/// process that supervises the server, so a supervisor that is itself killed writes
+/// nothing. Best-effort, through
+/// [`rocm_core::append_to_service_log`]: a log that cannot be written to must not
+/// change how the server's exit is recorded.
+fn note_ready_server_exit(
+    log_path: Option<&Path>,
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) {
+    if let Some(log_path) = log_path {
+        rocm_core::append_to_service_log(
+            log_path,
+            &ready_server_exit_note(pid, after_ready, status),
+        );
     }
 }
 
@@ -180,6 +344,14 @@ fn spawn_vllm_server(
     if !matches!(request.device_policy, DevicePolicy::GpuRequired) {
         bail!("vLLM launch requires ROCm GPU execution; no CPU fallback is used");
     }
+
+    // Before the host-library checks below: a torch that cannot import because a
+    // library is missing reports nothing here, so those checks still give their
+    // own guidance, and a wheel that does not match its torch is named first. The
+    // gate probes with the launch's loader path, so it runs the shim step (which
+    // is idempotent) here, and a check below that then refuses the launch has
+    // already run it.
+    require_importable_extensions(runtime)?;
 
     // Fail fast when the OpenMPI runtime is missing. vLLM's ROCm torch wheel
     // dlopen()s the OpenMPI libraries during `import torch`; without them the
@@ -239,32 +411,21 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let mut command = ProcessCommand::new(&runtime.command);
-    command
-        .args(vllm_serve_args(
-            &request.model_ref,
-            &request.host,
-            request.port,
-            vllm_enforce_eager_enabled(),
-            request.engine_recipe.as_ref(),
-        ))
-        .stdin(Stdio::null());
-    // When `rocm serve` protects a public endpoint, the key arrives via the
-    // environment / key file (never argv). Hand it to vLLM as `VLLM_API_KEY` so
-    // its OpenAI server rejects unauthenticated requests; passing it through the
-    // env keeps it out of the process table.
-    if let Some(api_key) = rocm_engine_protocol::resolve_endpoint_api_key() {
-        command.env("VLLM_API_KEY", api_key);
-    }
-    apply_therock_env(&mut command, runtime)?;
-    rocm_engine_protocol::apply_gpu_visibility(&mut command, &request.gpu_indices);
+    // When `rocm serve` protects an endpoint, the key arrives via the key file
+    // (never argv). It reaches vLLM through the environment, which keeps it out
+    // of the process table, and is enforced on every route by the middleware
+    // `endpoint_auth` installs: vLLM's own `VLLM_API_KEY` check alone leaves
+    // routes such as `/invocations` open.
+    let api_key = rocm_engine_protocol::resolve_endpoint_api_key();
+    let mut command = vllm_server_command(
+        request,
+        runtime,
+        api_key.as_deref(),
+        || Ok(crate::endpoint_auth::module_dir(&AppPaths::discover()?)),
+        vllm_enforce_eager_enabled(),
+    )?;
     if let Some(log_path) = log_path {
-        let log = fs::File::create(log_path)
-            .with_context(|| format!("failed to create {}", log_path.display()))?;
-        command.stdout(Stdio::from(
-            log.try_clone().context("failed to clone log handle")?,
-        ));
-        command.stderr(Stdio::from(log));
+        attach_service_log(&mut command, log_path)?;
     }
 
     command.spawn().map_err(|error| {
@@ -277,6 +438,40 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
             None => base,
         }
     })
+}
+/// The `vllm serve` command for `request`, short of where its output goes:
+/// argv, TheRock environment and GPU visibility, plus, with an `api_key`, the
+/// endpoint-key protection: the `--middleware` argument, `VLLM_API_KEY`, and
+/// the middleware module written to `module_dir()` and put at the front of
+/// `PYTHONPATH`. `--middleware` depends on the other two: vLLM has to import
+/// the module from `PYTHONPATH`, and the middleware refuses to construct
+/// without `VLLM_API_KEY`. So all three are built in one place and asserted
+/// together by one test. `module_dir` is consulted only for a keyed launch.
+fn vllm_server_command(
+    request: &ServeHttpRequest,
+    runtime: &VllmRuntime,
+    api_key: Option<&str>,
+    module_dir: impl FnOnce() -> Result<PathBuf>,
+    enforce_eager: bool,
+) -> Result<ProcessCommand> {
+    let mut command = ProcessCommand::new(&runtime.command);
+    command
+        .args(vllm_serve_args(
+            &request.model_ref,
+            &request.host,
+            request.port,
+            enforce_eager,
+            request.engine_recipe.as_ref(),
+            api_key.is_some(),
+        ))
+        .stdin(Stdio::null());
+    apply_therock_env(&mut command, runtime)?;
+    // After `apply_therock_env`, which may set its own `PYTHONPATH` entry.
+    if let Some(api_key) = api_key {
+        crate::endpoint_auth::protect_endpoint(&mut command, api_key, &module_dir()?)?;
+    }
+    rocm_engine_protocol::apply_gpu_visibility(&mut command, &request.gpu_indices);
+    Ok(command)
 }
 /// Explain a spawn that failed on a script whose `#!` interpreter is gone.
 ///
@@ -348,8 +543,8 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
     if usable.is_empty() {
         bail!(
             "no usable AMD GPU detected; vLLM requires ROCm GPU execution and does not fall back \
-             to CPU. Check the driver with `rocm examine` and ensure HIP_VISIBLE_DEVICES / \
-             ROCR_VISIBLE_DEVICES are not masking every device."
+             to CPU. Check the driver with `rocm examine --verbose` and ensure \
+             HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
     if requested.is_empty() {
@@ -408,12 +603,31 @@ pub(crate) fn apply_therock_env(command: &mut ProcessCommand, runtime: &VllmRunt
 /// Same as [`apply_therock_env`], with the `libmpi_cxx` probe
 /// [`ensure_therock_compat_shims`] takes injectable, so a test can exercise
 /// the whole "no shim needed" hand-off into `LD_LIBRARY_PATH` without
-/// depending on this host's own OpenMPI/compiler state. Production code
-/// always goes through [`apply_therock_env`].
+/// depending on this host's own OpenMPI/compiler state. The launch path always
+/// goes through [`apply_therock_env`]; the read-only form is
+/// [`apply_therock_env_read_only`].
 fn apply_therock_env_with(
     command: &mut ProcessCommand,
     runtime: &VllmRuntime,
     ensure_mpi_cxx_compat: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Result<()> {
+    apply_therock_env_using(command, runtime, |runtime| {
+        let compat_shim = ensure_therock_compat_shims(runtime, ensure_mpi_cxx_compat);
+        therock_library_path_entries_for_launch(runtime, compat_shim)
+    })
+}
+
+/// [`apply_therock_env`] for a caller that only reads: the same environment, but
+/// the compat-shim step (which writes a `libmpi_cxx` stub and removes a stale
+/// numa symlink) is not run, and the loader path is derived without it.
+fn apply_therock_env_read_only(command: &mut ProcessCommand, runtime: &VllmRuntime) -> Result<()> {
+    apply_therock_env_using(command, runtime, therock_library_path_entries)
+}
+
+fn apply_therock_env_using(
+    command: &mut ProcessCommand,
+    runtime: &VllmRuntime,
+    library_path_entries: impl FnOnce(&VllmRuntime) -> Vec<PathBuf>,
 ) -> Result<()> {
     command.env("VLLM_TARGET_DEVICE", "rocm");
     if runtime_has_discover_build(runtime) {
@@ -422,35 +636,160 @@ fn apply_therock_env_with(
     let Some(root) = runtime.sdk_root.as_ref() else {
         return Ok(());
     };
-    let bin = runtime.sdk_bin.as_ref();
     command
         .env("ROCM_SDK_ROOT", root)
         .env("ROCM_PATH", root)
         .env("ROCM_HOME", root)
         .env("HIP_PATH", root)
         .env("ROCM_CLI_THEROCK_RUNTIME_ID", &runtime.runtime_id);
-    if let Some(bin) = bin {
-        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin).env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
-    } else if !runtime.sdk_bin_paths.is_empty() {
-        command.env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
+    if let Some(bin) = runtime.sdk_bin.as_ref() {
+        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin);
     }
-    if !cfg!(windows) {
-        let compat_shim = ensure_therock_compat_shims(runtime, ensure_mpi_cxx_compat);
-        command.env(
-            "LD_LIBRARY_PATH",
-            prepend_path_entries(
-                &therock_library_path_entries_for_launch(runtime, compat_shim),
-                std::env::var_os("LD_LIBRARY_PATH"),
-            )?,
-        );
+    for (name, value) in rocm_core::runtime_search_path_vars(
+        &runtime_bin_paths(runtime),
+        &library_path_entries(runtime),
+        std::env::var_os("PATH"),
+        std::env::var_os("LD_LIBRARY_PATH"),
+    )? {
+        command.env(name, value);
     }
     Ok(())
+}
+/// Imports vLLM's compiled extensions the way the server will (after torch, and
+/// in the serve gate in the server's own environment, see [`ProbeEnv`]).
+///
+/// `import torch` first: the extensions link against libtorch and fail to load
+/// without it, which would blame vLLM for a missing import order. A torch that
+/// does not import is a different failure with its own checks, so it reports
+/// nothing here instead of being charged to the extensions.
+const VLLM_EXTENSION_PROBE_SCRIPT: &str = r#"import importlib, json
+failures = []
+try:
+    import torch  # noqa: F401
+except Exception:
+    print(json.dumps({"failures": []}))
+    raise SystemExit(0)
+for name in ("vllm._C", "vllm._rocm_C", "vllm._C_stable_libtorch"):
+    try:
+        importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        # Only the extension itself being absent means it is not built into
+        # this wheel (`_rocm_C` on a non-ROCm build): vLLM carries on without
+        # it. A module the extension needs being missing is a broken install.
+        if error.name != name:
+            failures.append({"module": name, "error": str(error)[:400]})
+    except ImportError as error:
+        failures.append({"module": name, "error": str(error)[:400]})
+print(json.dumps({"failures": failures}))
+"#;
+/// How long the extension probe may run. Importing torch takes seconds on a warm
+/// cache and longer cold; a hang must not stall `rocm engines list` past this.
+const VLLM_EXTENSION_PROBE_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Why vLLM's compiled extensions cannot be imported in `runtime`, or `None`
+/// when they import or the check could not run.
+///
+/// A wheel built against a different torch than the one beside it installs and
+/// reports a version, yet its `_C`/`_rocm_C` fail with undefined `c10::hip`
+/// symbols; the server then dies deep in engine start-up with an unrelated
+/// `AttributeError`. This surfaces the cause up front. Best-effort: any trouble
+/// running the probe yields `None`, never a false alarm.
+///
+/// This is the read-only form `detect` uses (see [`ProbeEnv`]).
+pub(crate) fn vllm_extension_import_problem(runtime: &VllmRuntime) -> Option<String> {
+    extension_import_problem_within(runtime, VLLM_EXTENSION_PROBE_TIMEOUT, ProbeEnv::ReadOnly)
+}
+
+/// Which environment the extension probe runs in.
+#[derive(Clone, Copy)]
+enum ProbeEnv {
+    /// `detect`, which `rocm engines list` and the assistant's read-only
+    /// engines tool reach: nothing in the runtime is written. The loader path
+    /// comes from a listing of the compat directory, so `import torch` can fail
+    /// when a needed stub was not written yet, or when a stale `libnuma.so.1`
+    /// link is there. The probe reports a torch failure as nothing, so a listing
+    /// can read `ready` for a broken wheel until a launch has fixed the shims.
+    ReadOnly,
+    /// The serve gate: the probe gets `apply_therock_env`'s loader path and runs
+    /// the same shim step a successful launch runs (whether or not serve then goes
+    /// ahead), so it cannot pass on a torch that only imports once the shims exist.
+    Launch,
+}
+
+/// `rocm serve` refuses to launch a vLLM that cannot load its extensions.
+fn require_importable_extensions(runtime: &VllmRuntime) -> Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match extension_import_problem_within(runtime, VLLM_EXTENSION_PROBE_TIMEOUT, ProbeEnv::Launch) {
+        Some(problem) => bail!("{problem}"),
+        None => Ok(()),
+    }
+}
+
+fn extension_import_problem_within(
+    runtime: &VllmRuntime,
+    timeout: Duration,
+    env: ProbeEnv,
+) -> Option<String> {
+    let python = absolute_probe_python(runtime.python_executable.as_ref()?);
+    let mut command = ProcessCommand::new(&python);
+    command.arg("-c").arg(VLLM_EXTENSION_PROBE_SCRIPT);
+    // `python -c` puts the working directory first on `sys.path`, which the
+    // `vllm serve` launcher does not: run from a vLLM source checkout, or any
+    // directory holding a `torch/` or `vllm/`, the probe would import that
+    // instead of the install. The interpreter's own directory holds no packages.
+    if let Some(dir) = python.parent().filter(|dir| dir.is_dir()) {
+        command.current_dir(dir);
+    }
+    // Python writes `__pycache__` for what it imports unless told not to.
+    command.env("PYTHONDONTWRITEBYTECODE", "1");
+    match env {
+        ProbeEnv::ReadOnly => apply_therock_env_read_only(&mut command, runtime),
+        ProbeEnv::Launch => apply_therock_env(&mut command, runtime),
+    }
+    .ok()?;
+    let output = rocm_core::process::run_with_timeout(command, timeout, "vLLM extension probe")
+        .ok()
+        .filter(|output| output.status.success())?;
+    extension_import_problem_from_probe(&String::from_utf8_lossy(&output.stdout), runtime)
+}
+
+/// The interpreter as an absolute path. The probe runs from the interpreter's
+/// directory, and a relative program path is resolved against the new working
+/// directory, so a relative `ROCM_CLI_VLLM_PYTHON` would otherwise fail to spawn
+/// and read as "the check could not run". Not canonicalized: a venv interpreter
+/// is a symlink whose own path is what finds the venv.
+fn absolute_probe_python(python: &Path) -> PathBuf {
+    std::path::absolute(python).unwrap_or_else(|_| python.to_path_buf())
+}
+
+/// Reads the probe's JSON into the guidance a user can act on.
+fn extension_import_problem_from_probe(output: &str, runtime: &VllmRuntime) -> Option<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(output.lines().rev().find(|line| !line.trim().is_empty())?).ok()?;
+    let failures = value.get("failures")?.as_array()?;
+    if failures.is_empty() {
+        return None;
+    }
+    let details = failures
+        .iter()
+        .filter_map(|failure| {
+            Some(format!(
+                "{}: {}",
+                failure.get("module")?.as_str()?,
+                failure.get("error")?.as_str()?
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "vLLM is installed in runtime `{}` but its compiled extensions do not import ({details}). \
+This usually means the vLLM wheel was built against a different torch than the one in this \
+runtime, so serving would fail during engine start-up. Install a vLLM build that matches the \
+runtime's torch (for example from source against it), or switch to a runtime vLLM supports.",
+        runtime.runtime_id
+    ))
 }
 /// The venv root a runtime's vLLM lives in, derived from its own python
 /// executable (`<venv>/bin/python` → `<venv>`) rather than the TheRock SDK
@@ -463,16 +802,12 @@ fn vllm_venv_root(runtime: &VllmRuntime) -> Result<PathBuf> {
             runtime.runtime_id
         )
     })?;
-    python
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            anyhow!(
-                "python executable `{}` is not inside a venv (bin/Scripts) layout",
-                python.display()
-            )
-        })
+    rocm_core::runtime_python_env_root_for_executable(python).ok_or_else(|| {
+        anyhow!(
+            "python executable `{}` is not inside a venv (bin/Scripts) layout",
+            python.display()
+        )
+    })
 }
 /// Finds `<venv>/lib/python3.*/site-packages`, the one location a venv keeps
 /// its packages under. Bails on anything other than exactly one `python3.*`
@@ -511,35 +846,40 @@ fn apply_vllm_rocm10_discover_env(
 ) -> Result<()> {
     let venv = vllm_venv_root(runtime)?;
     let site_packages = venv_site_packages_dir(&venv)?;
+    let amd_smi = site_packages
+        .join("_rocm_sdk_core")
+        .join("share")
+        .join("amd_smi");
     command.env(
         "PYTHONPATH",
-        prepend_path_entries(
-            &[site_packages
-                .join("_rocm_sdk_core")
-                .join("share")
-                .join("amd_smi")],
-            std::env::var_os("PYTHONPATH"),
-        )?,
+        rocm_core::prepend_runtime_path(&amd_smi, std::env::var_os("PYTHONPATH").as_deref())?,
     );
     command.env("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE");
     Ok(())
 }
-/// Full argument vector for `vllm serve`, as spawned by [`spawn_vllm_server`].
+/// Full argument vector for `vllm serve`, as built into the launch command by
+/// [`vllm_server_command`].
 ///
 /// Kept as a pure function so the exact argv can be asserted in tests: memory
 /// and graph-mode flags materially change how much VRAM vLLM claims, and a
 /// wiring mistake there is invisible until a live GPU launch.
 ///
-/// Notably absent: `--gpu-memory-utilization`. rocm-cli deliberately does not
-/// supply a default — vLLM's own default applies unless the user asks for a
-/// specific fraction via `rocm serve --gpu-memory-utilization`, which arrives
-/// here through the engine recipe's `required_flags`.
+/// Notably absent: `--gpu-memory-utilization`. This function supplies none:
+/// vLLM's own default applies unless `rocm serve` put the flag in the engine
+/// recipe's `required_flags`, which it does for an explicit
+/// `--gpu-memory-utilization`, for a catalog recipe's own value, and for a GPU
+/// that shares system memory (`engine_recipe_with_shared_memory_default` in the
+/// `rocm` binary's `serve_recipe.rs`).
+///
+/// `require_api_key` adds the `--middleware` that enforces the endpoint key on
+/// every route (see [`crate::endpoint_auth`]).
 fn vllm_serve_args(
     model_ref: &str,
     host: &str,
     port: u16,
     enforce_eager: bool,
     engine_recipe: Option<&EngineRecipeHint>,
+    require_api_key: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "serve".to_owned(),
@@ -557,6 +897,9 @@ fn vllm_serve_args(
         args.push("--enforce-eager".to_owned());
     }
     args.extend(engine_recipe_launch_args(engine_recipe));
+    if require_api_key {
+        args.extend(rocm_engine_protocol::endpoint_auth::middleware_args());
+    }
     args
 }
 /// Whether to launch vLLM with `--enforce-eager` (CUDA graphs disabled).
@@ -591,218 +934,13 @@ fn resolve_vllm_ready_timeout(override_value: Option<String>) -> Duration {
         .map_or(DEFAULT_VLLM_READY_TIMEOUT, Duration::from_secs)
 }
 
-fn prepend_path_entries(entries: &[PathBuf], current: Option<OsString>) -> Result<OsString> {
-    let mut parts = Vec::new();
-    for entry in entries {
-        if !entry.as_os_str().is_empty() && !parts.iter().any(|part: &PathBuf| part == entry) {
-            parts.push(entry.clone());
-        }
-    }
-    if let Some(current) = current {
-        for entry in std::env::split_paths(&current) {
-            if !entry.as_os_str().is_empty() && !parts.iter().any(|part| part == &entry) {
-                parts.push(entry);
-            }
-        }
-    }
-    std::env::join_paths(parts).context("failed to compose runtime path")
-}
-/// Builds a human-readable summary of the tail of the startup log, if available.
-/// Returns an empty string when no log is present or it cannot be read.
-///
-/// The tail is sanitized before it is embedded. It is untrusted subprocess
-/// output and this whole string is `bail!`-ed to the user's terminal, so
-/// stripping control bytes out of the one echoed line further down while
-/// printing the raw tail a few lines above would have left the escapes a clear
-/// path to the terminal inside the same message. Stripping is per line so the
-/// tail keeps its shape; `oom_utilization_hint` and `import_failure_hint` still
-/// read the *raw* tail, because what they select from it is quoted into a
-/// command and has its own, stricter admissibility test.
-fn startup_log_context(log_path: Option<&Path>) -> String {
-    let summary = log_path
-        .and_then(|p| summarize_startup_log_tail(p, STARTUP_FAILURE_LOG_TAIL_LINES).ok())
-        .unwrap_or_default();
-    if summary.is_empty() {
-        return String::new();
-    }
-    let hint = format!(
-        "{}{}",
-        oom_utilization_hint(&summary),
-        import_failure_hint(&summary)
-    );
-    let summary = summary
-        .lines()
-        .map(strip_terminal_control_sequences)
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("\n\nLast {STARTUP_FAILURE_LOG_TAIL_LINES} lines of startup log:\n{summary}{hint}")
-}
-
-/// Appends [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`] when the startup-log
-/// tail shows an out-of-memory failure, and nothing otherwise so healthy
-/// failures are not cluttered with an irrelevant memory hint. Shares its wording
-/// with the `rocm` CLI's pre-launch low-VRAM note so both surfaces point the
-/// user at the same fix rather than drifting into different phrasing.
-fn oom_utilization_hint(log_tail: &str) -> String {
-    if !log_tail_shows_oom(log_tail) {
-        return String::new();
-    }
-    // Route the user's *actual* failing line into the `--symptom` example when
-    // the diagnose checker would actually score it *and* it can be rendered as
-    // one intact single-quoted argument; otherwise fall back to the canonical
-    // symptom so the printed command always reports a cause. The detector here
-    // is a coarse substring scan that accepts lines the scorer rates
-    // sub-threshold (e.g. a bare "... out of memory"), so without this fallback
-    // the diagnose command could report nothing -- which reads as "the tool
-    // checked and there's no known cause", worse than not printing it.
-    // `.rev()` is deliberate, not incidental: when several lines of the tail
-    // mention running out of memory, the *last* one is the proximate failure —
-    // the point where the process actually gave up — and the earlier ones are
-    // usually the allocator's own retry chatter leading up to it. The cost is
-    // real and worth stating: on a tail like "torch.OutOfMemoryError: ... Tried
-    // to allocate 7.21 GiB. GPU 0 has a total capacity of 24.00 GiB." followed
-    // by a bare "RuntimeError: ... killed: out of memory", the vaguer line wins
-    // even though the first carries the allocation size and the capacity. Both
-    // are diagnosable, so this picks which line is quoted, never whether one is.
-    // The user still sees every line: the log tail is printed above this hint.
-    let raw_line = log_tail
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && log_tail_shows_oom(line))
-        .unwrap_or("out of memory");
-    // The line is subprocess output, so it is echoed only after the terminal
-    // control bytes vLLM's colourised logger emits are removed.
-    let symptom_line = strip_terminal_control_sequences(raw_line);
-    let candidate = format!("vllm: {raw_line}");
-    let symptom = if quotable_in_single_quotes(&candidate)
-        && rocm_core::vllm_oom_symptom_is_diagnosable(&candidate)
-    {
-        candidate
-    } else {
-        rocm_core::VLLM_OOM_CANONICAL_SYMPTOM.to_owned()
-    };
-    format!(
-        "\n\nDetected an out-of-memory failure ({symptom_line}). {}\n\
-         For conditional remediation, run `rocm diagnose --symptom '{symptom}'`.",
-        rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT
-    )
-}
-
-/// Whether `symptom` can be placed inside a `'...'` shell word verbatim.
-///
-/// The value is untrusted subprocess output (the vLLM startup log tail) and the
-/// message it lands in invites the user to paste the command into a shell, so a
-/// bare `'` would close the quote and let text nobody vetted become shell
-/// syntax. An apostrophe is routine in Python error text (`can't allocate`,
-/// `model 'foo'`), and a line only has to mention running out of memory to be
-/// selected, so this is an ordinary case rather than an exotic one.
-///
-/// Rejecting instead of escaping (`'` -> `'\''`) is deliberate. Escaping keeps
-/// the exact bytes but yields a command a reader cannot check by eye, and a
-/// wrong escape is *runnable* and misleading rather than obviously broken;
-/// control bytes would still reach the terminal. The canonical fallback is the
-/// branch that already exists for "this line cannot be used", and it is
-/// guaranteed to report a cause. The user's own line stays visible in the
-/// human-readable sentence above the command (and in the log tail printed with
-/// it), so nothing is lost but the copy-paste convenience.
-///
-/// The character test is [`is_control_or_format`] together with
-/// [`is_control_or_line_separator`], because each covers scalars the other does
-/// not and `symptom` is the *raw* log line, not the stripped one: a `Cf` bidi
-/// override reordered how the printed command renders, and a `Zl` line
-/// separator broke it across two rows.
-fn quotable_in_single_quotes(symptom: &str) -> bool {
-    !symptom.contains('\'')
-        && !symptom
-            .chars()
-            .any(|c| is_control_or_format(c) || is_control_or_line_separator(c))
-}
-
-/// Case-insensitive scan for the out-of-memory signatures vLLM/PyTorch emit on a
-/// HIP allocation failure (e.g. `torch.OutOfMemoryError: HIP out of memory`).
-fn log_tail_shows_oom(log_tail: &str) -> bool {
-    let lower = log_tail.to_ascii_lowercase();
-    lower.contains("out of memory") || lower.contains("outofmemory")
-}
-
-/// Points at `rocm diagnose` when the startup-log tail shows the engine import
-/// failure (`OSError: libtorch_cuda.so: cannot open shared object file`), and
-/// prints nothing otherwise. It is the sibling of [`oom_utilization_hint`]:
-/// without it, reaching the catalog entry for this failure meant already knowing
-/// to paste the error into `rocm diagnose`.
-///
-/// The message says only what was detected. The catalog entry carries the
-/// conditions under which its remediation applies, so this does not advise a
-/// reinstall itself.
-///
-/// The quoted symptom follows the same rule as the out-of-memory hint: the
-/// user's own line when the checker scores it and it renders as one intact
-/// single-quoted argument, the canonical symptom otherwise, so the printed
-/// command always reports a cause.
-fn import_failure_hint(log_tail: &str) -> String {
-    let Some(raw_line) = import_failure_line(log_tail) else {
-        return String::new();
-    };
-    // The line is subprocess output, so it is echoed only after the terminal
-    // control bytes the engine's colourised logger emits are removed.
-    let symptom_line = strip_terminal_control_sequences(raw_line);
-    let symptom = if quotable_in_single_quotes(raw_line)
-        && rocm_core::vllm_import_symptom_is_diagnosable(raw_line)
-    {
-        raw_line
-    } else {
-        rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM
-    };
-    format!(
-        "\n\nDetected an engine import failure ({symptom_line}).\n\
-         For conditional remediation, run `rocm diagnose --symptom '{symptom}'`."
-    )
-}
-
-/// The line of the tail that names the import failure, if there is one.
-///
-/// The line that names the missing library is the proximate failure, so it wins
-/// and the last one is taken. It must also contain `OSError:` or
-/// `ImportError:`. That is a substring match and not a prefix match, because
-/// the real line begins with a process prefix such as `(EngineCore pid=412) `.
-/// A non-fatal warning that quotes the exception in its repr form, such as
-/// `Failed to import from vllm._C with ImportError('libtorch_cuda.so ...')`,
-/// names the library too, but it is not the failure, and it is excluded. A
-/// warning written with a colon is not excluded. The traceback frame of the
-/// extension's loader (`File "...", line N` naming `_optional_torch_c_dlpack`)
-/// is the fallback.
-/// `torch_c_dlpack_ext` alone is deliberately not a signature: it also appears
-/// in healthy package listings. A bare mention of the shim module is not one
-/// either, because a `warnings.warn` from that module prints
-/// `.../_optional_torch_c_dlpack.py:NN: UserWarning: ...` on a healthy start.
-/// A hint on an unrelated failure is worse than none.
-fn import_failure_line(log_tail: &str) -> Option<&str> {
-    let lines = || {
-        log_tail
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-    };
-    lines()
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("libtorch_cuda.so")
-                && (lower.contains("oserror:") || lower.contains("importerror:"))
-        })
-        .or_else(|| {
-            lines().find(|line| {
-                let lower = line.to_ascii_lowercase();
-                lower.contains("file \"") && lower.contains("_optional_torch_c_dlpack")
-            })
-        })
-}
-
 /// Polls the vLLM endpoint until it reports the model is loaded, or times out.
 /// Uses a monotonic clock (`Instant`) so wall-clock adjustments cannot corrupt the
 /// timeout, and surfaces an early process exit immediately instead of waiting out
-/// the full readiness window.
+/// the full readiness window. The child exiting is not the only way a startup
+/// fails: the API server outlives a dead engine core, so the startup log is
+/// followed too and a fatal line in it (see [`FatalLogWatch`]) ends the wait at
+/// once, with the line named.
 fn wait_for_vllm_ready(
     child: &mut std::process::Child,
     host: &str,
@@ -810,10 +948,12 @@ fn wait_for_vllm_ready(
     model_ref: &str,
     timeout: Duration,
     log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Result<()> {
     let start = Instant::now();
     let endpoint = format!("http://{host}:{port}");
     let poll_interval = Duration::from_millis(500);
+    let mut fatal_watch = FatalLogWatch::new(log_path);
 
     loop {
         // Surface an early process exit (bad model ref, missing deps, etc.)
@@ -822,14 +962,25 @@ fn wait_for_vllm_ready(
             .try_wait()
             .context("failed to poll vLLM server process status")?
         {
-            let log_context = startup_log_context(log_path);
             bail!(
-                "vLLM server process exited before becoming ready (status: {status}){log_context}"
+                "{}",
+                crate::startup_diagnostics::exited_before_ready_message(
+                    &status.to_string(),
+                    log_path,
+                    reservation
+                )
+            );
+        }
+
+        if let Some(fatal_line) = fatal_watch.poll() {
+            bail!(
+                "{}",
+                fatal_startup_message(&fatal_line, log_path, reservation)
             );
         }
 
         if start.elapsed() > timeout {
-            let log_context = startup_log_context(log_path);
+            let log_context = startup_log_context(log_path, reservation);
             bail!(
                 "vLLM server at {host}:{port} failed to become ready within {} seconds{log_context}",
                 timeout.as_secs()
@@ -850,22 +1001,11 @@ fn wait_for_vllm_ready(
         }
     }
 }
-/// Reads the last N lines from a log file and returns them as a formatted string.
-/// Delegates the seek/tail logic to `rocm_core::tail_lines`.
-fn summarize_startup_log_tail(log_path: &Path, limit: usize) -> Result<String> {
-    let lines = rocm_core::tail_lines(log_path, limit, crate::state::MAX_TAIL_READ)?;
-    if lines.is_empty() {
-        return Ok(String::new());
-    }
-    Ok(lines.join("\n"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ENGINE_NAME;
     use crate::runtime::VllmRuntime;
-    use crate::state::current_unix_millis;
 
     /// A throwaway directory for the shebang cases. Scoped per test and per
     /// thread so the suite can keep running these concurrently.
@@ -944,6 +1084,7 @@ mod tests {
             engine: engine.to_owned(),
             required_flags: vec!["--enable-auto-tool-choice".to_owned()],
             parser_settings: std::collections::BTreeMap::default(),
+            extra_env: std::collections::BTreeMap::default(),
             preferred_endpoint: None,
             unsupported_combinations: Vec::new(),
             notes: vec!["test recipe".to_owned()],
@@ -964,7 +1105,9 @@ mod tests {
     fn gpu_required_launch_rejects_no_usable_device() {
         let error = resolve_gpu_indices_against(&[], Some(Vec::new()))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
     #[test]
     fn gpu_required_launch_selects_and_validates_visible_devices() {
@@ -1022,601 +1165,10 @@ mod tests {
         );
         Ok(())
     }
-    #[test]
-    fn oom_utilization_hint_fires_on_out_of_memory_log_tails() {
-        // The exact PyTorch/HIP signature from the field report.
-        let torch = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
-        assert!(log_tail_shows_oom(torch));
-        let hint = oom_utilization_hint(torch);
-        assert!(
-            hint.contains("--gpu-memory-utilization"),
-            "an OOM tail must surface the utilization workaround: {hint}"
-        );
-        assert!(hint.contains("--gpu <index>"));
-        assert!(
-            hint.contains("rocm diagnose --symptom"),
-            "an OOM tail must route the user to the conditional catalog entry: {hint}"
-        );
-        assert!(
-            hint.contains(
-                "vllm: torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB."
-            ),
-            "the user's real failing line must be routed into --symptom, not a canned string: {hint}"
-        );
-
-        // Detection is case-insensitive and also matches the spaced phrasing.
-        assert!(log_tail_shows_oom("HIP OUT OF MEMORY"));
-        assert!(log_tail_shows_oom("RuntimeError: CUDA out of memory"));
-    }
-
-    #[test]
-    fn every_emitted_oom_symptom_is_diagnosable_and_names_the_branch_that_produced_it() {
-        // Closes the loop between the two layers: the engine prints
-        // `rocm diagnose --symptom '<symptom>'`, so whatever it emits must
-        // actually score for the diagnose checker -- including for lines the
-        // coarse substring detector accepts but the scorer rates sub-threshold
-        // on their own (those fall back to the canonical symptom).
-        //
-        // Each case pins the *exact* symptom, not just that one is diagnosable.
-        // Diagnosability alone cannot fail for the defect this test is named
-        // for: the canonical symptom is diagnosable by construction, so a
-        // mutant that deletes the "route the user's real failing line" feature
-        // entirely and always returns VLLM_OOM_CANONICAL_SYMPTOM satisfies
-        // every such assertion. Naming the expected symptom per line is what
-        // makes the routing branch and the fallback branch separately
-        // falsifiable -- and it is why the table below deliberately mixes the
-        // two: three lines score on their own and must be quoted verbatim,
-        // three do not and must fall back.
-        let accepted_lines = [
-            (
-                "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
-                "vllm: torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
-            ),
-            (
-                "RuntimeError: hipErrorOutOfMemory",
-                "vllm: RuntimeError: hipErrorOutOfMemory",
-            ),
-            ("CUDA out of memory", "vllm: CUDA out of memory"),
-            // Sub-threshold on their own: the class name with no allocator
-            // message, the allocator message with no class name, and a bare
-            // kill notice. These must reach the canonical fallback.
-            (
-                "torch.cuda.OutOfMemoryError",
-                rocm_core::VLLM_OOM_CANONICAL_SYMPTOM,
-            ),
-            (
-                "HIP error: out of memory",
-                rocm_core::VLLM_OOM_CANONICAL_SYMPTOM,
-            ),
-            (
-                "the process was killed: out of memory",
-                rocm_core::VLLM_OOM_CANONICAL_SYMPTOM,
-            ),
-        ];
-        let mut routed_verbatim = 0;
-        for (line, expected) in accepted_lines {
-            assert!(log_tail_shows_oom(line), "detector must accept: {line}");
-            let hint = oom_utilization_hint(line);
-            let symptom = quoted_symptom_argument(&hint);
-            assert_eq!(
-                symptom, expected,
-                "wrong branch for {line:?}: the engine must quote the user's own line when \
-                 the checker scores it and fall back to the canonical symptom only when it \
-                 does not"
-            );
-            assert!(
-                rocm_core::vllm_oom_symptom_is_diagnosable(symptom),
-                "emitted symptom must be diagnosable, got {symptom:?} for line {line:?}"
-            );
-            if symptom != rocm_core::VLLM_OOM_CANONICAL_SYMPTOM {
-                routed_verbatim += 1;
-            }
-        }
-        assert_eq!(
-            routed_verbatim, 3,
-            "the table must keep exercising both branches; if a scoring change moved a line \
-             across the threshold, re-pick the fixture rather than relaxing the expectation"
-        );
-    }
-
-    /// The `--symptom` value the hint actually hands the user, read back out of
-    /// the rendered text exactly the way a shell would: everything between the
-    /// opening quote that follows `--symptom ` and the next `'`.
-    fn quoted_symptom_argument(hint: &str) -> &str {
-        hint.split("--symptom '")
-            .nth(1)
-            .and_then(|rest| rest.split('\'').next())
-            .expect("hint must carry a --symptom value")
-    }
-
-    #[test]
-    fn an_apostrophe_in_the_failing_line_cannot_break_out_of_the_printed_command() {
-        // A realistic vLLM/PyTorch failing line: apostrophes are routine in
-        // Python error text, and this one scores well above MIN_SCORE_FOR_MATCH
-        // (torch.OutOfMemoryError + HIP out of memory), so the "route the user's
-        // real line" branch selects it.
-        let log_tail = concat!(
-            "ERROR 09-14 12:00:01 engine.py:389] torch.OutOfMemoryError: HIP out of memory. ",
-            "Tried to allocate 7.21 GiB. GPU 0 can't allocate the model's weights."
-        );
-        assert!(log_tail_shows_oom(log_tail));
-        let hint = oom_utilization_hint(log_tail);
-
-        // The rendered command must be one intact single-quoted argument: no
-        // user-controlled byte may close the quote, so nothing the subprocess
-        // printed can land outside it in a command the user is told to paste.
-        let command = hint
-            .split("run `")
-            .nth(1)
-            .and_then(|rest| rest.split('`').next())
-            .expect("hint must print a runnable command");
-        assert_eq!(
-            command.matches('\'').count(),
-            2,
-            "the --symptom argument must stay a single balanced quoted word: {command}"
-        );
-        let symptom = quoted_symptom_argument(&hint);
-        // Pin which branch ran, not just that no apostrophe survived: "contains
-        // no `'`" also holds if the apostrophes were silently deleted from the
-        // user's line, which is the escaping-style behaviour the fallback exists
-        // to avoid. Rejection means the canonical symptom, exactly.
-        assert_eq!(
-            symptom,
-            rocm_core::VLLM_OOM_CANONICAL_SYMPTOM,
-            "a quote-bearing line must be rejected in favour of the canonical symptom, \
-             not silently rewritten: {symptom:?}"
-        );
-        // ...and the command it does print must still report a cause.
-        assert!(
-            rocm_core::vllm_oom_symptom_is_diagnosable(symptom),
-            "the fallback symptom must still be diagnosable: {symptom:?}"
-        );
-    }
-
-    #[test]
-    fn control_bytes_from_the_log_are_stripped_from_the_echoed_line() {
-        // vLLM's logger colourises; an ANSI-coloured OOM line must not repaint
-        // the user's terminal from inside rocm-cli's own error message.
-        let log_tail = "\u{1b}[31mRuntimeError: HIP out of memory\u{1b}[0m\u{7}";
-        let hint = oom_utilization_hint(log_tail);
-        assert!(
-            !hint.chars().any(|c| c.is_control() && c != '\n'),
-            "no control byte may survive into the printed hint: {hint:?}"
-        );
-        // Pin the exact rendering rather than the absence of a few fragments.
-        // Absence checks cannot fail for the defect they name: a stripper that
-        // drops the escape byte and the `[` it introduces and nothing further
-        // leaves `31m`/`0m` behind, which contains neither `[31m` nor `[0m` and
-        // carries no control byte, so every absence check still passes.
-        assert_eq!(
-            strip_terminal_control_sequences(log_tail),
-            "RuntimeError: HIP out of memory",
-            "the ANSI sequence must be removed whole, not just its escape byte"
-        );
-        // The colourised line is not quotable (control bytes), so the command
-        // falls back to the canonical symptom while the echoed sentence keeps
-        // the user's own line, stripped.
-        assert_eq!(
-            hint,
-            format!(
-                "\n\nDetected an out-of-memory failure (RuntimeError: HIP out of memory). {}\n\
-                 For conditional remediation, run `rocm diagnose --symptom '{}'`.",
-                rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT,
-                rocm_core::VLLM_OOM_CANONICAL_SYMPTOM
-            ),
-            "the echoed line must render exactly, with the whole escape sequence gone"
-        );
-    }
-
-    #[test]
-    fn the_stripper_follows_the_escape_grammar_not_just_the_colour_case() {
-        // The `'m'`-terminated SGR case above is the *easy* one, and on its own
-        // it pins almost nothing: narrowing the CSI final-byte range from
-        // `0x40..=0x7E` to just `'m'` leaves it green. These cases pin the
-        // range, the parameter/intermediate classes, and the introducers.
-        //
-        // They are not academic. This input is a *killed* process's output, so
-        // truncated and interleaved sequences are the normal case on this code
-        // path, and every one of them used to corrupt the message the user
-        // reads -- the failures are quoted per case below.
-        for (raw, expected, defect) in [
-            // Non-`m` CSI finals: `K` (erase-in-line) and `A` (cursor-up) are
-            // ordinary logger output, and narrowing the final-byte range to
-            // `'m'` leaves them in the message verbatim.
-            (
-                "\u{1b}[2KRuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a non-`m` CSI final must terminate the sequence",
-            ),
-            (
-                "\u{1b}[1ARuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a non-`m` CSI final must terminate the sequence",
-            ),
-            // Truncated CSI immediately followed by a well-formed one: the old
-            // scan consumed the second sequence's `ESC [` as the first one's
-            // parameters and stopped at `0`, yielding "0mKilled: out of memory".
-            (
-                "\u{1b}[1;2\u{1b}[0mKilled: out of memory",
-                "Killed: out of memory",
-                "a truncated CSI must not swallow the next sequence's introducer",
-            ),
-            // A multi-byte scalar can never be in `0x40..=0x7E`, so the old scan
-            // ran past it and ate to the next byte that happened to land in
-            // range -- this yielded "ut of memory", losing the `o`.
-            (
-                "\u{1b}[12\u{e9} out of memory",
-                "\u{e9} out of memory",
-                "an invalid CSI byte must end the sequence, not be scanned past",
-            ),
-            // `ESC ESC`: the old code dropped the second `ESC` as the first
-            // one's argument, then emitted `[0m` as literal text.
-            (
-                "\u{1b}\u{1b}[0mRuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a stray ESC must not consume the next sequence's introducer",
-            ),
-            // OSC: the old code took the `else` branch on `]`, so the window
-            // title leaked into the message as "0;titleRuntimeError: ...".
-            (
-                "\u{1b}]0;title\u{7}RuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "an OSC body must not be emitted as text",
-            ),
-            // ...and with the ST terminator (`ESC \`) rather than BEL.
-            (
-                "\u{1b}]0;title\u{1b}\\RuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "an OSC terminated by ST must be consumed whole",
-            ),
-            // A two-character escape with no CSI at all.
-            (
-                "\u{1b}7RuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a simple escape must consume exactly its final byte",
-            ),
-            // Cf format characters: `char::is_control` is category Cc only, so
-            // U+202E survived and reversed how the rest of the line renders.
-            (
-                "RuntimeError: \u{202e}HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a bidi override must not survive into the message",
-            ),
-            // The `Zl`/`Zp` pair that `is_control_or_line_separator` adds to
-            // `char::is_control`: drop it from that predicate and both of these
-            // go red, as do the quoting assertions below.
-            (
-                "RuntimeError: HIP\u{2028}out of memory",
-                "RuntimeError: HIPout of memory",
-                "a line separator must not survive into the message",
-            ),
-            (
-                "RuntimeError: HIP\u{2029}out of memory",
-                "RuntimeError: HIPout of memory",
-                "a paragraph separator must not survive into the message",
-            ),
-            // The text-only control: nothing is removed from a clean line.
-            (
-                "RuntimeError: HIP out of memory",
-                "RuntimeError: HIP out of memory",
-                "a clean line must pass through untouched",
-            ),
-        ] {
-            assert_eq!(
-                strip_terminal_control_sequences(raw),
-                expected,
-                "{defect}: {raw:?}"
-            );
-        }
-
-        // Every one of those scalars must also be inadmissible in the quoted
-        // command, not merely stripped from the echoed sentence: the candidate
-        // the guard sees is built from the raw line, not the stripped one, so
-        // the second call site needs its own pins.
-        assert!(
-            !quotable_in_single_quotes("vllm: \u{202e}HIP out of memory"),
-            "a bidi override must make a line unquotable, not ride into the command"
-        );
-        assert!(
-            !quotable_in_single_quotes("vllm: HIP\u{2028}out of memory"),
-            "a line separator must make a line unquotable, not ride into the command"
-        );
-        assert!(
-            !quotable_in_single_quotes("vllm: HIP\u{2029}out of memory"),
-            "a paragraph separator must make a line unquotable, not ride into the command"
-        );
-        assert!(
-            quotable_in_single_quotes("vllm: HIP out of memory"),
-            "the rejection must not be so broad that ordinary lines stop qualifying"
-        );
-    }
-
-    #[test]
-    fn the_printed_log_tail_is_sanitized_not_just_the_echoed_line() -> Result<()> {
-        // The stripper's contract is that nothing in this message can repaint
-        // the user's terminal. The log tail is printed a few lines above the
-        // echoed line in the same `bail!`-ed string, and it used to go out raw,
-        // so the escapes removed from one had a clear path to the terminal via
-        // the other.
-        let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-sanitize-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
-        ));
-        fs::write(
-            &path,
-            "\u{1b}[31mINFO starting\u{1b}[0m\n\u{1b}]0;pwned\u{7}RuntimeError: HIP out of memory\n",
-        )?;
-        let context = startup_log_context(Some(path.as_path()));
-        fs::remove_file(&path).ok();
-
-        assert!(
-            !context.chars().any(|c| c.is_control() && c != '\n'),
-            "no control byte may survive into the printed failure message: {context:?}"
-        );
-        assert!(
-            !context.contains("pwned"),
-            "an OSC body in the tail must not be emitted as text: {context:?}"
-        );
-        assert_eq!(
-            context
-                .split("startup log:\n")
-                .nth(1)
-                .and_then(|rest| rest.split("\n\nDetected").next()),
-            Some("INFO starting\nRuntimeError: HIP out of memory"),
-            "the tail must keep its text and its line structure, minus the escapes: {context:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn oom_utilization_hint_stays_quiet_for_unrelated_failures() {
-        let unrelated = "ValueError: model architecture 'FooForCausalLM' is not supported";
-        assert!(!log_tail_shows_oom(unrelated));
-        assert!(
-            oom_utilization_hint(unrelated).is_empty(),
-            "non-OOM failures must not carry a memory hint"
-        );
-    }
-
-    // ── The engine import failure: a pointer at `rocm diagnose` ──────────────
-
-    /// A startup-log tail as the engine writes it when the extension loads its
-    /// CUDA variant on a ROCm build of torch.
-    const IMPORT_TRACEBACK: &str = "\
-(EngineCore pid=412) Traceback (most recent call last):
-(EngineCore pid=412)   File \"/opt/venv/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py\", line 98, in load_torch_c_dlpack_extension
-(EngineCore pid=412)     lib = ctypes.CDLL(str(lib_path))
-(EngineCore pid=412) OSError: libtorch_cuda.so: cannot open shared object file: No such file or directory";
-
-    #[test]
-    fn import_failure_hint_names_the_failing_line_and_the_diagnose_command() {
-        let hint = import_failure_hint(IMPORT_TRACEBACK);
-        let line = "(EngineCore pid=412) OSError: libtorch_cuda.so: cannot open shared object file: No such file or directory";
-        assert_eq!(
-            hint,
-            format!(
-                "\n\nDetected an engine import failure ({line}).\n\
-                 For conditional remediation, run `rocm diagnose --symptom '{line}'`."
-            ),
-            "the line that names the missing library is the one to quote, verbatim"
-        );
-        assert!(
-            rocm_core::vllm_import_symptom_is_diagnosable(quoted_symptom_argument(&hint)),
-            "the command the hint prints must report a cause: {hint}"
-        );
-    }
-
-    #[test]
-    fn import_failure_hint_is_part_of_the_startup_failure_message() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log = dir.path().join("vllm.log");
-        std::fs::write(&log, IMPORT_TRACEBACK).expect("write log");
-        let context = startup_log_context(Some(&log));
-        assert!(
-            context.contains("Last 80 lines of startup log:"),
-            "{context}"
-        );
-        assert!(
-            context.contains(
-                "rocm diagnose --symptom '(EngineCore pid=412) OSError: libtorch_cuda.so"
-            ),
-            "the user must be pointed at the diagnosis from the failure message: {context}"
-        );
-        assert!(
-            !context.contains("--gpu-memory-utilization"),
-            "an import failure must not carry the memory hint: {context}"
-        );
-    }
-
-    #[test]
-    fn every_emitted_import_symptom_is_diagnosable_and_names_the_branch_that_produced_it() {
-        // The same loop-closing check as the out-of-memory sweep, and for the
-        // same reason: the engine prints `rocm diagnose --symptom '<symptom>'`,
-        // so whatever it emits has to score. Each case pins the exact symptom, so
-        // the routing branch and the fallback branch are separately falsifiable
-        // (a mutant that always returns the canonical symptom would otherwise
-        // satisfy every diagnosability assertion).
-        let cases = [
-            // The library line scores on its own and is quoted verbatim. (Not the
-            // canonical string itself, which would make the two branches
-            // indistinguishable here.)
-            (
-                "ImportError: libtorch_cuda.so: cannot open shared object file",
-                "ImportError: libtorch_cuda.so: cannot open shared object file",
-            ),
-            (
-                "(EngineCore pid=1) OSError: libtorch_cuda.so: cannot open shared object file: No such file or directory",
-                "(EngineCore pid=1) OSError: libtorch_cuda.so: cannot open shared object file: No such file or directory",
-            ),
-            // A frame that names only the shim's module is worth 35, below the
-            // threshold, so it falls back. (The same frame with the loader
-            // function's name adds a second signal and scores on its own.)
-            (
-                "File \"tvm_ffi/_optional_torch_c_dlpack.py\", line 98, in <module>",
-                rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM,
-            ),
-            // An apostrophe cannot be quoted safely, so it falls back too.
-            (
-                "OSError: libtorch_cuda.so: can't open shared object file",
-                rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM,
-            ),
-        ];
-        for (line, expected) in cases {
-            let hint = import_failure_hint(line);
-            let symptom = quoted_symptom_argument(&hint);
-            assert_eq!(
-                symptom, expected,
-                "wrong branch for {line:?}: quote the user's own line when the checker scores \
-                 it and it is safe to quote, and fall back to the canonical symptom otherwise"
-            );
-            assert!(
-                rocm_core::vllm_import_symptom_is_diagnosable(symptom),
-                "emitted symptom must be diagnosable, got {symptom:?} for line {line:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn control_bytes_from_the_log_are_stripped_from_the_echoed_import_line() {
-        let log_tail =
-            "\u{1b}[31mOSError: libtorch_cuda.so: cannot open shared object file\u{1b}[0m\u{7}";
-        let hint = import_failure_hint(log_tail);
-        assert!(
-            !hint.chars().any(|c| c.is_control() && c != '\n'),
-            "no control byte may survive into the printed hint: {hint:?}"
-        );
-        assert_eq!(
-            hint,
-            format!(
-                "\n\nDetected an engine import failure (OSError: libtorch_cuda.so: cannot open shared object file).\n\
-                 For conditional remediation, run `rocm diagnose --symptom '{}'`.",
-                rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM
-            ),
-            "the colourised line is not quotable, so the command falls back while the sentence \
-             keeps the user's own line, stripped"
-        );
-    }
-
-    #[test]
-    fn import_failure_hint_stays_quiet_for_unrelated_failures() {
-        for unrelated in [
-            "ValueError: model architecture 'FooForCausalLM' is not supported",
-            "torch.OutOfMemoryError: HIP out of memory",
-            // An `OSError:` or `ImportError:` line that does not name the
-            // library is not this failure. Without the library-name condition
-            // in the primary match, every such line would raise the hint.
-            "(EngineCore pid=412) OSError: [Errno 98] Address already in use",
-            "ImportError: cannot import name 'FooForCausalLM' from 'vllm.model_executor'",
-            // The extension named in a healthy package listing is not a failure.
-            "INFO torch-c-dlpack-ext 0.2.1 installed; torch_c_dlpack_ext loaded",
-            // A `warnings.warn` from the shim module on a healthy start names
-            // the module on a line of its own. It is not a traceback frame.
-            "/opt/venv/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:98: UserWarning: falling back to the JIT path",
-            "(EngineCore pid=412) /opt/venv/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:98: UserWarning: falling back to the JIT path",
-            "",
-        ] {
-            assert!(
-                import_failure_hint(unrelated).is_empty(),
-                "must stay quiet for {unrelated:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn import_failure_hint_stays_quiet_for_an_unrelated_traceback() {
-        // A traceback frame that does not name the shim module is not an import
-        // failure. Without the `_optional_torch_c_dlpack` condition in the
-        // fallback, any `File "` frame in the tail would match.
-        let tail = "\
-(EngineCore pid=412) Traceback (most recent call last):
-(EngineCore pid=412)   File \"/opt/venv/lib/python3.12/site-packages/vllm/engine/llm_engine.py\", line 12, in <module>
-(EngineCore pid=412)     validate(config)
-(EngineCore pid=412) ValueError: model architecture 'FooForCausalLM' is not supported";
-        assert!(import_failure_hint(tail).is_empty());
-        assert!(startup_log_context_for(tail).contains("ValueError"));
-        assert!(!startup_log_context_for(tail).contains("rocm diagnose"));
-    }
-
-    #[test]
-    fn a_non_fatal_warning_that_names_the_library_is_not_an_import_failure() {
-        // Pinned: the primary match needs `OSError:` or `ImportError:` in the
-        // line, so a warning that quotes the exception in its repr form as
-        // `ImportError('...')` does not raise the hint when the real failure is
-        // something else. A warning written with a colon would, which is a
-        // known limit that `docs/vllm.md` states.
-        let tail = "\
-WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot open shared object file')
-(EngineCore pid=1) ValueError: model architecture 'FooForCausalLM' is not supported";
-        assert!(import_failure_hint(tail).is_empty());
-    }
-
-    /// Runs `startup_log_context` over a log file holding `tail`.
-    fn startup_log_context_for(tail: &str) -> String {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log = dir.path().join("vllm.log");
-        std::fs::write(&log, tail).expect("write log");
-        startup_log_context(Some(&log))
-    }
-
-    #[test]
-    fn startup_log_context_carries_the_memory_hint_for_an_out_of_memory_tail() {
-        let context = startup_log_context_for("torch.OutOfMemoryError: HIP out of memory");
-        assert!(
-            context.contains("--gpu-memory-utilization"),
-            "an out-of-memory failure must carry the memory hint: {context}"
-        );
-        assert!(
-            !context.contains("Detected an engine import failure"),
-            "{context}"
-        );
-    }
-
-    #[test]
-    fn startup_log_context_carries_both_hints_in_order_when_both_fire() {
-        let tail = format!("torch.OutOfMemoryError: HIP out of memory\n{IMPORT_TRACEBACK}");
-        let context = startup_log_context_for(&tail);
-        let memory = context.find("--gpu-memory-utilization");
-        let import = context.find("Detected an engine import failure");
-        assert!(
-            memory.is_some() && import.is_some(),
-            "both paragraphs must be present: {context}"
-        );
-        assert!(
-            memory < import,
-            "the memory paragraph comes first, then the import paragraph: {context}"
-        );
-    }
-
-    #[test]
-    fn import_failure_hint_quotes_the_last_line_that_names_the_library() {
-        // Two lines name the library, as when a failure is retried or chained.
-        // The later one is the proximate failure, so it is the one quoted.
-        let tail = "\
-(EngineCore pid=1) OSError: libtorch_cuda.so: cannot open shared object file: first
-(EngineCore pid=1) During handling of the above exception, another exception occurred:
-(EngineCore pid=1) OSError: libtorch_cuda.so: cannot open shared object file: second";
-        let hint = import_failure_hint(tail);
-        assert!(hint.contains(": second"), "{hint}");
-        assert!(!hint.contains(": first"), "{hint}");
-    }
-
-    #[test]
-    fn a_loader_traceback_frame_is_the_fallback_when_no_line_names_the_library() {
-        let frame = "File \"/opt/venv/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py\", line 98, in <module>";
-        let hint = import_failure_hint(frame);
-        assert!(hint.contains("Detected an engine import failure"), "{hint}");
-        // The frame alone is below the threshold, so the command quotes the
-        // canonical symptom rather than a line that would find nothing.
-        assert_eq!(
-            quoted_symptom_argument(&hint),
-            rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM
-        );
-    }
 
     #[test]
     fn vllm_serve_args_omit_gpu_memory_utilization_without_override() {
-        let args = vllm_serve_args("facebook/opt-125m", "127.0.0.1", 8000, false, None);
+        let args = vllm_serve_args("facebook/opt-125m", "127.0.0.1", 8000, false, None, false);
 
         assert_eq!(
             args,
@@ -1643,7 +1195,14 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             ..EngineRecipeHint::default()
         };
 
-        let args = vllm_serve_args("facebook/opt-125m", "127.0.0.1", 8000, true, Some(&hint));
+        let args = vllm_serve_args(
+            "facebook/opt-125m",
+            "127.0.0.1",
+            8000,
+            true,
+            Some(&hint),
+            false,
+        );
 
         let position = args
             .iter()
@@ -1651,6 +1210,178 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             .expect("explicit utilization must reach the spawned argv");
         assert_eq!(args.get(position + 1).map(String::as_str), Some("0.35"));
         assert!(args.contains(&"--enforce-eager".to_owned()));
+    }
+    #[test]
+    fn vllm_serve_args_install_the_auth_middleware_when_a_key_is_required() {
+        let args = vllm_serve_args("facebook/opt-125m", "0.0.0.0", 8000, false, None, true);
+
+        let position = args
+            .iter()
+            .position(|arg| arg == "--middleware")
+            .expect("a keyed endpoint must be launched with the auth middleware");
+        assert_eq!(
+            args.get(position + 1).map(String::as_str),
+            Some(rocm_engine_protocol::endpoint_auth::MIDDLEWARE_IMPORT_PATH)
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains("api-key")),
+            "the key itself must never reach argv: {args:?}"
+        );
+    }
+    #[test]
+    fn vllm_serve_args_omit_the_auth_middleware_without_a_key() {
+        let args = vllm_serve_args("facebook/opt-125m", "127.0.0.1", 8000, false, None, false);
+        assert!(
+            !args.iter().any(|arg| arg == "--middleware"),
+            "an unkeyed endpoint must not load the middleware, which refuses to construct \
+             without a key: {args:?}"
+        );
+    }
+    fn keyed_launch_request() -> ServeHttpRequest {
+        ServeHttpRequest {
+            service_id: "svc-vllm".to_owned(),
+            model_ref: "facebook/opt-125m".to_owned(),
+            host: "0.0.0.0".to_owned(),
+            port: 8000,
+            device_policy: DevicePolicy::GpuRequired,
+            gpu_indices: vec![1],
+            runtime_id: None,
+            env_id: None,
+            state_path: PathBuf::from("state.json"),
+            log_path: None,
+            engine_recipe: None,
+        }
+    }
+    #[test]
+    fn keyed_vllm_server_command_installs_middleware_key_and_pythonpath_together() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let module_dir = temp.path().join("python");
+        // A ROCm 10 discover runtime, whose TheRock environment sets its own
+        // `PYTHONPATH` entry (`amd_smi` in the venv). The middleware directory
+        // has to be prepended after that, or the TheRock value replaces it.
+        let venv = temp.path().join("venv");
+        let site_packages = venv.join("lib").join("python3.12").join("site-packages");
+        fs::create_dir_all(&site_packages)?;
+        let runtime = test_vllm_runtime(
+            Some(venv.join("bin").join("python")),
+            Some("10.0.0".to_owned()),
+        );
+        let command = vllm_server_command(
+            &keyed_launch_request(),
+            &runtime,
+            Some("secret-key"),
+            || Ok(module_dir.clone()),
+            false,
+        )?;
+
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let position = args
+            .iter()
+            .position(|arg| arg == "--middleware")
+            .expect("a keyed launch must pass the auth middleware to vllm serve");
+        assert_eq!(
+            args.get(position + 1).map(String::as_str),
+            Some(rocm_engine_protocol::endpoint_auth::MIDDLEWARE_IMPORT_PATH)
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains("secret-key")),
+            "the key must never reach argv: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--enforce-eager"),
+            "enforce_eager was false: {args:?}"
+        );
+        assert_eq!(
+            crate::endpoint_auth::env_of(&command, "VLLM_API_KEY"),
+            Some("secret-key".into()),
+            "the middleware and vLLM's own check both read the key from VLLM_API_KEY"
+        );
+        let pythonpath = crate::endpoint_auth::env_of(&command, "PYTHONPATH")
+            .expect("a keyed launch must put the middleware directory on PYTHONPATH");
+        let entries: Vec<PathBuf> = std::env::split_paths(&pythonpath).collect();
+        let amd_smi = site_packages
+            .join("_rocm_sdk_core")
+            .join("share")
+            .join("amd_smi");
+        assert_eq!(
+            entries.get(..2),
+            Some(&[module_dir.clone(), amd_smi][..]),
+            "vLLM imports the middleware by module name, so its directory goes first, \
+             ahead of the runtime's own entry, which is kept: {entries:?}"
+        );
+        assert_eq!(
+            crate::endpoint_auth::env_of(&command, "HIP_VISIBLE_DEVICES"),
+            Some("1".into()),
+            "the GPU the request selected must still be applied to a keyed launch"
+        );
+        assert!(
+            module_dir.join("rocm_cli_vllm_auth.py").is_file(),
+            "the middleware module must be written where PYTHONPATH points"
+        );
+        Ok(())
+    }
+    #[test]
+    fn vllm_server_command_forwards_enforce_eager() -> Result<()> {
+        let command = vllm_server_command(
+            &keyed_launch_request(),
+            &VllmRuntime::for_test(),
+            None,
+            || panic!("an unkeyed launch must not need the middleware directory"),
+            true,
+        )?;
+        assert!(
+            command.get_args().any(|arg| arg == "--enforce-eager"),
+            "enforce_eager was true: {:?}",
+            command.get_args().collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+    #[test]
+    fn unkeyed_vllm_server_command_carries_no_key_protection() -> Result<()> {
+        // The same TheRock runtime as the keyed test, so `PYTHONPATH` has a value
+        // of its own that a stray middleware entry would be prepended to.
+        let temp = tempfile::tempdir()?;
+        let venv = temp.path().join("venv");
+        let site_packages = venv.join("lib").join("python3.12").join("site-packages");
+        fs::create_dir_all(&site_packages)?;
+        let runtime = test_vllm_runtime(
+            Some(venv.join("bin").join("python")),
+            Some("10.0.0".to_owned()),
+        );
+        let command = vllm_server_command(
+            &keyed_launch_request(),
+            &runtime,
+            None,
+            || panic!("an unkeyed launch must not need the middleware directory"),
+            false,
+        )?;
+        assert!(
+            !command.get_args().any(|arg| arg == "--middleware"),
+            "an unkeyed launch must not load the middleware, which refuses to start without a key"
+        );
+        assert_eq!(crate::endpoint_auth::env_of(&command, "VLLM_API_KEY"), None);
+        let pythonpath = crate::endpoint_auth::env_of(&command, "PYTHONPATH")
+            .expect("the TheRock runtime sets its own PYTHONPATH entry");
+        let entries: Vec<PathBuf> = std::env::split_paths(&pythonpath).collect();
+        let amd_smi = site_packages
+            .join("_rocm_sdk_core")
+            .join("share")
+            .join("amd_smi");
+        // The runtime's own value: its entry ahead of whatever PYTHONPATH this
+        // process inherited.
+        let expected: Vec<PathBuf> = std::env::split_paths(&rocm_core::prepend_runtime_path(
+            &amd_smi,
+            std::env::var_os("PYTHONPATH").as_deref(),
+        )?)
+        .collect();
+        assert_eq!(
+            entries, expected,
+            "an unkeyed launch keeps the runtime's PYTHONPATH exactly, with no middleware directory"
+        );
+        Ok(())
     }
     #[test]
     fn resolve_model_echoes_matching_engine_recipe() -> Result<()> {
@@ -1695,6 +1426,170 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
 
         assert!(error.to_string().contains("unsupported"));
     }
+    /// The engine core dies and the API server stays up and silent (the
+    /// reported failure): the stand-in writes the fatal line, then sleeps far
+    /// past the readiness timeout. The wait must end on the line, within a poll
+    /// or two, naming it and carrying the log tail, not at the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_fatal_engine_error_ends_the_readiness_wait_at_once() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo 'INFO loading weights'; \
+                 echo '(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception'; \
+                 echo '(EngineCore pid=7) ERROR EngineCore failed to start.'; \
+                 exec sleep 60",
+            ])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let started = Instant::now();
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_mins(1),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        let waited = started.elapsed();
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("a fatal engine error must fail the wait")
+        );
+        assert!(
+            waited < Duration::from_secs(20),
+            "the wait ran {waited:?}, far past the fatal line: {message}"
+        );
+        assert!(
+            message.contains("HSA_STATUS_ERROR_EXCEPTION: hardware exception"),
+            "the first fatal line is the cause the message names: {message}"
+        );
+        assert!(message.contains("Startup log, last"), "{message}");
+        assert!(message.contains("INFO loading weights"), "{message}");
+        assert!(
+            !message.contains("failed to become ready within"),
+            "this is not the timeout path: {message}"
+        );
+    }
+
+    /// A fault raised as a Python exception: vLLM's `logger.exception` writes
+    /// the `EngineCore failed to start.` wrapper first and the traceback with
+    /// the cause after it. The wait must name the cause, not the wrapper that
+    /// precedes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_traceback_after_the_wrapper_names_the_cause_not_the_wrapper() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' 'INFO loading weights' \
+                    '(EngineCore pid=7) ERROR EngineCore failed to start.' \
+                    'Traceback (most recent call last):' \
+                    'RuntimeError: HIP error: hipErrorIllegalAddress'; \
+                 exec sleep 60",
+            ])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let started = Instant::now();
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_mins(1),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        let waited = started.elapsed();
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("a fatal engine error must fail the wait")
+        );
+        assert!(waited < Duration::from_secs(20), "{waited:?}: {message}");
+        assert!(
+            message.starts_with(&format!(
+                "{}RuntimeError: HIP error: hipErrorIllegalAddress)",
+                rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+            )),
+            "the cause under the wrapper is the line named: {message}"
+        );
+    }
+
+    /// The same child with no fatal line is still waited on: the early exit is
+    /// driven by the line, not by the log having content. A non-regression pin
+    /// (the wait ran to its timeout before the log was followed at all): it
+    /// fails if following the log ever ends the wait on a healthy one.
+    #[cfg(unix)]
+    #[test]
+    fn a_healthy_log_does_not_end_the_readiness_wait() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo 'INFO loading weights: 40%'; exec sleep 60"])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_secs(2),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!("{:#}", outcome.expect_err("never ready"));
+        assert!(
+            message.contains("failed to become ready within 2 seconds"),
+            "a healthy log runs the wait to its timeout: {message}"
+        );
+    }
+    #[test]
+    fn a_launch_reports_the_reservation_its_command_line_carries() {
+        let recipe = EngineRecipeHint {
+            required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+            ..EngineRecipeHint::default()
+        };
+        assert_eq!(
+            launch_reservation(Some(&recipe)),
+            rocm_core::VllmMemoryReservation::Chosen(0.3)
+        );
+        // The argv the engine is started with is where it comes from.
+        let args = vllm_serve_args("m", "127.0.0.1", 8000, false, Some(&recipe), false);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--gpu-memory-utilization", "0.3"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            launch_reservation(None),
+            rocm_core::VllmMemoryReservation::VllmDefault
+        );
+    }
+
     #[test]
     fn vllm_ready_timeout_uses_default_without_override() {
         assert_eq!(resolve_vllm_ready_timeout(None), DEFAULT_VLLM_READY_TIMEOUT);
@@ -1719,19 +1614,7 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
     }
     #[test]
     fn launch_env_sets_vllm_rocm_target_device() -> Result<()> {
-        let runtime = VllmRuntime {
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            env_id: "external-vllm-therock".to_owned(),
-            command: PathBuf::from("vllm"),
-            python_executable: None,
-            version: None,
-            source: "managed_runtime_manifest:test".to_owned(),
-            sdk_root: None,
-            sdk_bin: None,
-            sdk_bin_paths: Vec::new(),
-            sdk_library_paths: Vec::new(),
-            rocm_sdk_version: None,
-        };
+        let runtime = VllmRuntime::for_test();
         let mut command = ProcessCommand::new("vllm");
 
         apply_therock_env(&mut command, &runtime)?;
@@ -1744,8 +1627,457 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         Ok(())
     }
     #[test]
+    fn extension_probe_with_no_failures_reports_no_problem() {
+        let runtime = test_vllm_runtime(None, None);
+        assert_eq!(
+            extension_import_problem_from_probe(r#"{"failures": []}"#, &runtime),
+            None
+        );
+        assert_eq!(
+            extension_import_problem_from_probe("not json", &runtime),
+            None
+        );
+    }
+    #[test]
+    fn extension_probe_failures_name_the_module_symbol_and_runtime() {
+        let runtime = test_vllm_runtime(None, None);
+        let problem = extension_import_problem_from_probe(
+            r#"{"failures": [{"module": "vllm._C", "error": "undefined symbol: _ZN3c103hip19getCurrentHIPStreamEa"}]}"#,
+            &runtime,
+        )
+        .expect("a failing extension is a problem");
+        assert!(problem.contains("vllm._C"), "{problem}");
+        assert!(problem.contains("getCurrentHIPStreamEa"), "{problem}");
+        assert!(problem.contains("`test`"), "{problem}");
+        assert!(problem.contains("different torch"), "{problem}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn extension_check_runs_the_probe_with_the_runtimes_python() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Stands in for the interpreter: answers only to `-c <probe script>` (see
+        // `stand_in_python`) and prints a failing probe.
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo '{"failures": [{"module": "vllm._rocm_C", "error": "undefined symbol: x"}]}'"#,
+        )?;
+        let runtime = test_vllm_runtime(Some(python), None);
+        let problem = vllm_extension_import_problem(&runtime).expect("the probe failure surfaces");
+        assert!(problem.contains("vllm._rocm_C"), "{problem}");
+        Ok(())
+    }
+    #[cfg(unix)]
+    fn stand_in_python(dir: &Path, body: &str) -> Result<PathBuf> {
+        // Never `fs::write` then run: another test thread's fork can hold the
+        // write fd open and the first run fails with `Text file busy`, which the
+        // best-effort probe turns into a silent `None`.
+        let python = dir.join("python");
+        // The stand-in answers only when invoked the way the probe invokes an
+        // interpreter (`-c <the probe script>`), so mangling that argv fails
+        // the tests that go through the production command.
+        let argv_guard = "[ \"$1\" = \"-c\" ] || exit 97\ncase \"$2\" in *vllm._C_stable_libtorch*) ;; *) exit 97 ;; esac";
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            format!("#!/bin/sh\n{argv_guard}\n{body}\n"),
+        )?;
+        Ok(python)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_a_vllm_whose_extensions_do_not_import() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo '{"failures": [{"module": "vllm._C", "error": "undefined symbol: x"}]}'"#,
+        )?;
+        let request = ServeHttpRequest {
+            service_id: "svc-vllm".to_owned(),
+            model_ref: "facebook/opt-125m".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 11439,
+            device_policy: DevicePolicy::GpuRequired,
+            gpu_indices: Vec::new(),
+            runtime_id: None,
+            env_id: None,
+            state_path: dir.path().join("state.json"),
+            log_path: None,
+            engine_recipe: None,
+        };
+        // Through the launch path itself, so removing the gate from it fails here
+        // rather than only the helper's own test.
+        let error = spawn_vllm_server(&request, &test_vllm_runtime(Some(python), None), None)
+            .expect_err("a failing extension blocks serve")
+            .to_string();
+        assert!(error.contains("vllm._C"), "{error}");
+        assert!(error.contains("do not import"), "{error}");
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_extension_probe_does_not_block_serve() -> Result<()> {
+        let clean = tempfile::tempdir()?;
+        // The marker proves the stand-in passed its argv guard and really ran:
+        // without it a probe that never started would read as a clean one.
+        let marker = clean.path().join("ran");
+        let python = stand_in_python(
+            clean.path(),
+            &format!(r#"touch '{}'; echo '{{"failures": []}}'"#, marker.display()),
+        )?;
+        require_importable_extensions(&test_vllm_runtime(Some(python), None))?;
+        assert!(marker.exists(), "the probe interpreter was never run");
+        Ok(())
+    }
+    #[test]
+    fn a_relative_interpreter_path_is_made_absolute_for_the_probe() {
+        let relative = Path::new("venv/bin/python");
+        let absolute = absolute_probe_python(relative);
+        assert!(absolute.is_absolute(), "{}", absolute.display());
+        assert!(absolute.ends_with(relative), "{}", absolute.display());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_runs_from_the_interpreters_directory_not_the_callers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Reports where it ran, so the failure text shows the working directory.
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo "{\"failures\": [{\"module\": \"vllm._C\", \"error\": \"cwd=$(pwd -P)\"}]}""#,
+        )?;
+        let problem = vllm_extension_import_problem(&test_vllm_runtime(Some(python.clone()), None))
+            .expect("the stand-in reports a failure");
+        let ran_in = python.parent().expect("parent").canonicalize()?;
+        assert!(
+            problem.contains(&format!("cwd={}", ran_in.display())),
+            "{problem}"
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_probe_exit_reports_nothing_even_with_failures_on_stdout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo '{"failures": [{"module": "vllm._C", "error": "x"}]}'; exit 1"#,
+        )?;
+        assert_eq!(
+            extension_import_problem_within(
+                &test_vllm_runtime(Some(python), None),
+                Duration::from_secs(20),
+                ProbeEnv::Launch
+            ),
+            None
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_result_is_the_last_non_empty_line_of_its_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo 'import-time log line'; echo '{"failures": [{"module": "vllm._C", "error": "x"}]}'; echo; echo"#,
+        )?;
+        let problem = extension_import_problem_within(
+            &test_vllm_runtime(Some(python), None),
+            Duration::from_secs(20),
+            ProbeEnv::Launch,
+        )
+        .expect("trailing blank lines do not hide the result");
+        assert!(problem.contains("vllm._C: x"), "{problem}");
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_long_probe_error_is_cut_to_what_fits_in_guidance() -> Result<()> {
+        let out = run_probe_script("", &[("_C", "raise ImportError('y' * 5000)")])?;
+        let problem = extension_import_problem_from_probe(&out, &test_vllm_runtime(None, None))
+            .expect("a failing _C is a problem");
+        // Exactly the first 400 characters of the error survive.
+        assert!(problem.contains(&"y".repeat(400)), "{problem}");
+        assert!(!problem.contains(&"y".repeat(401)), "{problem}");
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn extension_check_gives_up_on_a_hung_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = stand_in_python(dir.path(), "exec sleep 30")?;
+        let started = Instant::now();
+        let problem = extension_import_problem_within(
+            &test_vllm_runtime(Some(python), None),
+            Duration::from_millis(200),
+            ProbeEnv::Launch,
+        );
+        assert_eq!(problem, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the probe was not stopped at its deadline"
+        );
+        Ok(())
+    }
+    /// Runs the probe script under `python3` against stub `torch` and `vllm`
+    /// modules, returning its stdout. Panics when there is no `python3`: these
+    /// are the only tests of the script itself, so they must not pass unrun.
+    #[cfg(unix)]
+    fn run_probe_script(torch: &str, extensions: &[(&str, &str)]) -> Result<String> {
+        let dir = tempfile::tempdir()?;
+        let vllm = dir.path().join("vllm");
+        fs::create_dir(&vllm)?;
+        fs::write(dir.path().join("torch.py"), torch)?;
+        fs::write(vllm.join("__init__.py"), "")?;
+        for (module, body) in extensions {
+            fs::write(vllm.join(format!("{module}.py")), body)?;
+        }
+        let output = ProcessCommand::new("python3")
+            .arg("-c")
+            .arg(VLLM_EXTENSION_PROBE_SCRIPT)
+            .env("PYTHONPATH", dir.path())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("python3 is required to run the probe-script tests: {error}")
+            });
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn extension_probe_script_reports_each_extension_that_fails_to_load() -> Result<()> {
+        let runtime = test_vllm_runtime(None, None);
+        let fails = "raise ImportError('undefined symbol: boom')";
+        // `_C` fails to load; a `_rocm_C` that is merely absent is not a mismatch.
+        let out = run_probe_script("", &[("_C", fails)])?;
+        let problem =
+            extension_import_problem_from_probe(&out, &runtime).expect("a failing _C is a problem");
+        assert!(
+            problem.contains("vllm._C: undefined symbol: boom"),
+            "{problem}"
+        );
+        assert!(!problem.contains("_rocm_C"), "{problem}");
+        // The ROCm extension, which the issue is about, is probed on its own.
+        let out = run_probe_script("", &[("_C", ""), ("_rocm_C", fails)])?;
+        let problem = extension_import_problem_from_probe(&out, &runtime)
+            .expect("a failing _rocm_C is a problem");
+        assert!(
+            problem.contains("vllm._rocm_C: undefined symbol: boom"),
+            "{problem}"
+        );
+        // So is the stable-libtorch extension: dropping it from the probe would
+        // let a wheel that only that one breaks read as healthy.
+        let out = run_probe_script("", &[("_C", ""), ("_C_stable_libtorch", fails)])?;
+        let problem = extension_import_problem_from_probe(&out, &runtime)
+            .expect("a failing _C_stable_libtorch is a problem");
+        assert!(
+            problem.contains("vllm._C_stable_libtorch: undefined symbol: boom"),
+            "{problem}"
+        );
+        // A dependency's missing-module error is cut like any other error.
+        let out = run_probe_script("", &[("_C", "__import__('m' * 5000)")])?;
+        let problem = extension_import_problem_from_probe(&out, &runtime)
+            .expect("a missing dependency of _C is a problem");
+        assert!(problem.contains(&"m".repeat(380)), "{problem}");
+        assert!(!problem.contains(&"m".repeat(400)), "{problem}");
+        // Two failing extensions are both named, joined by `; `.
+        let out = run_probe_script("", &[("_C", fails), ("_rocm_C", fails)])?;
+        let problem = extension_import_problem_from_probe(&out, &runtime)
+            .expect("two failing extensions are a problem");
+        assert!(
+            problem
+                .contains("vllm._C: undefined symbol: boom; vllm._rocm_C: undefined symbol: boom"),
+            "{problem}"
+        );
+        // An extension that is present but needs a module that is missing is a
+        // broken install, not an extension absent from the wheel.
+        let out = run_probe_script("", &[("_C", "import a_module_vllm_needs_but_lacks")])?;
+        let problem = extension_import_problem_from_probe(&out, &runtime)
+            .expect("a missing dependency of _C is a problem");
+        assert!(
+            problem.contains("a_module_vllm_needs_but_lacks"),
+            "{problem}"
+        );
+        // Everything loads.
+        let out = run_probe_script("", &[("_C", ""), ("_rocm_C", "")])?;
+        assert_eq!(extension_import_problem_from_probe(&out, &runtime), None);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn extension_probe_script_stops_at_a_torch_that_does_not_import() -> Result<()> {
+        let fails = "raise ImportError('undefined symbol: boom')";
+        let out = run_probe_script("raise ImportError('no torch')", &[("_C", fails)])?;
+        // Exactly the empty report: the extensions are not tried (and so not blamed).
+        assert_eq!(out.trim(), r#"{"failures": []}"#);
+        // Whatever torch raises on import, not only an `ImportError`: an
+        // unrelated torch failure is never charged to the extensions.
+        let out = run_probe_script("raise RuntimeError('torch is broken')", &[("_C", fails)])?;
+        assert_eq!(out.trim(), r#"{"failures": []}"#);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn extension_probe_runs_with_the_runtimes_sdk_environment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Reports a failure only when the TheRock environment reached the interpreter.
+        let python = stand_in_python(
+            dir.path(),
+            r#"if [ -n "$ROCM_CLI_THEROCK_RUNTIME_ID" ]; then echo '{"failures": [{"module": "vllm._C", "error": "x"}]}'; else echo '{"failures": []}'; fi"#,
+        )?;
+        let mut runtime = test_vllm_runtime(Some(python), None);
+        runtime.sdk_root = Some(dir.path().to_path_buf());
+        assert!(vllm_extension_import_problem(&runtime).is_some());
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_read_only_extension_probe_leaves_the_compat_dir_alone() -> Result<()> {
+        // `rocm engines list` and the assistant's read-only engines tool reach the
+        // probe, so it must not run the compat-shim step, which removes a stale
+        // numa symlink and may write a `libmpi_cxx` stub in the runtime.
+        let (_guard, runtime, compat_dir, stale_shim) = probe_runtime_with_stale_shim(
+            |_stale_shim, sdk| {
+                // Fails only when `<sdk>/lib` is on `LD_LIBRARY_PATH`.
+                format!(
+                    r#"case "$LD_LIBRARY_PATH" in *"{}"*) echo '{{"failures": [{{"module": "vllm._C", "error": "x"}}]}}';; *) echo '{{"failures": []}}';; esac"#,
+                    sdk.join("lib").display()
+                )
+            },
+        )?;
+        let before = dir_names(&compat_dir)?;
+        let problem = vllm_extension_import_problem(&runtime);
+        // The stand-in fails only when the SDK's lib dir reached `LD_LIBRARY_PATH`,
+        // so a probe that never ran, or ran without that path, reads as `None`.
+        assert!(problem.is_some(), "the probe saw no SDK library path");
+        assert!(
+            stale_shim.symlink_metadata().is_ok(),
+            "the probe ran the compat-shim step"
+        );
+        assert_eq!(dir_names(&compat_dir)?, before);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_serve_gate_probes_after_the_launch_environment_ran_the_shim_step() -> Result<()> {
+        // The stand-in reports a failure only once the stale numa link is gone, so
+        // the gate refuses only when the shim step ran before the probe started.
+        // (The gate's loader path is `apply_therock_env`'s, which its own tests pin.)
+        let (_guard, runtime, _compat_dir, _stale_shim) = probe_runtime_with_stale_shim(
+            |stale_shim, _sdk| {
+                format!(
+                    r#"if [ -L '{}' ]; then echo '{{"failures": []}}'; else echo '{{"failures": [{{"module": "vllm._C", "error": "launch-env"}}]}}'; fi"#,
+                    stale_shim.display()
+                )
+            },
+        )?;
+        let error = require_importable_extensions(&runtime).expect_err("the gate refuses");
+        assert!(error.to_string().contains("launch-env"), "{error}");
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_does_not_let_python_write_bytecode_into_the_runtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = stand_in_python(
+            dir.path(),
+            r#"echo "{\"failures\": [{\"module\": \"vllm._C\", \"error\": \"pydwb=$PYTHONDONTWRITEBYTECODE\"}]}""#,
+        )?;
+        let runtime = test_vllm_runtime(Some(python), None);
+        let listed = vllm_extension_import_problem(&runtime).expect("the stand-in fails");
+        assert!(listed.contains("pydwb=1"), "{listed}");
+        let gate = require_importable_extensions(&runtime).expect_err("the gate refuses");
+        assert!(gate.to_string().contains("pydwb=1"), "{gate}");
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn dir_names(dir: &Path) -> Result<Vec<String>> {
+        let mut names = fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+    /// A runtime whose compat dir holds a stale `libnuma.so.1` symlink, and whose
+    /// stand-in interpreter runs the body `body(stale_shim, sdk_root)` returns.
+    #[cfg(target_os = "linux")]
+    fn probe_runtime_with_stale_shim(
+        body: impl FnOnce(&Path, &Path) -> String,
+    ) -> Result<(tempfile::TempDir, VllmRuntime, PathBuf, PathBuf)> {
+        let guard = tempfile::tempdir()?;
+        let env = guard.path().to_path_buf();
+        let bin = env.join("bin");
+        fs::create_dir_all(&bin)?;
+        let sdk = env.join("sdk");
+        // A real SDK has its `lib`; the loader path leaves out a directory that is not there.
+        fs::create_dir_all(sdk.join("lib"))?;
+        let compat_dir = env.join("rocm-cli-lib-compat");
+        fs::create_dir_all(&compat_dir)?;
+        let stale_shim = compat_dir.join("libnuma.so.1");
+        std::os::unix::fs::symlink("/does/not/exist", &stale_shim)?;
+        let python = stand_in_python(&bin, &body(&stale_shim, &sdk))?;
+        let runtime = VllmRuntime {
+            python_executable: Some(python),
+            sdk_root: Some(sdk),
+            ..VllmRuntime::for_test()
+        };
+        Ok((guard, runtime, compat_dir, stale_shim))
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_interpreter_path_still_runs_the_probe() -> Result<()> {
+        // Through `vllm_extension_import_problem` itself: the probe runs from the
+        // interpreter's directory, so a relative program path would not spawn and
+        // the check would silently report nothing.
+        let dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+        stand_in_python(
+            dir.path(),
+            r#"echo '{"failures": [{"module": "vllm._C", "error": "x"}]}'"#,
+        )?;
+        let relative = Path::new(dir.path().file_name().expect("tempdir name")).join("python");
+        assert!(relative.is_relative());
+        let problem = vllm_extension_import_problem(&test_vllm_runtime(Some(relative), None));
+        assert!(problem.is_some(), "a relative interpreter was never run");
+        Ok(())
+    }
+    #[test]
+    fn extension_check_is_silent_without_a_python_executable() {
+        assert_eq!(
+            vllm_extension_import_problem(&test_vllm_runtime(None, None)),
+            None
+        );
+    }
+    #[test]
     fn stop_scope_includes_vllm_workers() {
         assert_eq!(STOP_SCOPE, rocm_core::KillScope::Tree);
+    }
+    #[test]
+    fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
+        // These variables are what the nightly `serve-90` scenario reads back from
+        // the running server process (`vllm_server_env::check_managed_env`).
+        let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
+        let bin = root.join("bin");
+        let runtime = VllmRuntime {
+            sdk_root: Some(root.clone()),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+
+        apply_therock_env_read_only(&mut command, &runtime)?;
+
+        let env_of = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(PathBuf::from))
+        };
+        for name in ["ROCM_SDK_ROOT", "ROCM_PATH", "ROCM_HOME", "HIP_PATH"] {
+            assert_eq!(env_of(name), Some(root.clone()), "{name}");
+        }
+        assert_eq!(env_of("ROCM_CLI_THEROCK_SDK_BIN"), Some(bin));
+        assert_eq!(
+            env_of("ROCM_CLI_THEROCK_RUNTIME_ID"),
+            Some(PathBuf::from(&runtime.runtime_id))
+        );
+        Ok(())
     }
     #[test]
     #[cfg(target_os = "linux")]
@@ -1763,17 +2095,9 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         std::os::unix::fs::symlink("/does/not/exist", &stale_shim)?;
 
         let runtime = VllmRuntime {
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            env_id: "external-vllm-therock".to_owned(),
-            command: PathBuf::from("vllm"),
             python_executable: Some(env.path().join("bin").join("python")),
-            version: None,
-            source: "managed_runtime_manifest:test".to_owned(),
             sdk_root: Some(env.path().join("sdk")),
-            sdk_bin: None,
-            sdk_bin_paths: Vec::new(),
-            sdk_library_paths: Vec::new(),
-            rocm_sdk_version: None,
+            ..VllmRuntime::for_test()
         };
         let mut command = ProcessCommand::new("vllm");
 
@@ -1803,17 +2127,9 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
 
         let env = tempfile::tempdir()?;
         let runtime = VllmRuntime {
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            env_id: "external-vllm-therock".to_owned(),
-            command: PathBuf::from("vllm"),
             python_executable: Some(env.path().join("bin").join("python")),
-            version: None,
-            source: "managed_runtime_manifest:test".to_owned(),
             sdk_root: Some(env.path().join("sdk")),
-            sdk_bin: None,
-            sdk_bin_paths: Vec::new(),
-            sdk_library_paths: Vec::new(),
-            rocm_sdk_version: None,
+            ..VllmRuntime::for_test()
         };
         let mut command = ProcessCommand::new("vllm");
 
@@ -1838,6 +2154,44 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         );
         Ok(())
     }
+    /// The runtime's folders reach the server through the platform's own
+    /// variables, as `rocm_core::runtime_search_path_vars` decides for every
+    /// engine (its tests pin the rule for each platform on any host): `bin` on
+    /// `PATH` everywhere, the libraries on `LD_LIBRARY_PATH` on Linux and on
+    /// `PATH` on Windows.
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn the_server_environment_puts_the_runtimes_folders_where_the_platform_looks() -> Result<()> {
+        let env = tempfile::tempdir()?;
+        let sdk = env.path().join("sdk");
+        let bin = sdk.join("bin");
+        let lib = sdk.join("lib");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&lib)?;
+        let runtime = VllmRuntime {
+            sdk_root: Some(sdk),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+        apply_therock_env_read_only(&mut command, &runtime)?;
+        let entries = |name: &str| {
+            crate::endpoint_auth::env_of(&command, name)
+                .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        };
+
+        let path = entries("PATH").expect("PATH is set");
+        assert_eq!(path.first(), Some(&bin), "{path:?}");
+        if cfg!(windows) {
+            assert!(path.contains(&lib), "{path:?} should hold {lib:?}");
+            assert_eq!(entries("LD_LIBRARY_PATH"), None);
+        } else {
+            assert!(!path.contains(&lib), "{path:?} should not hold {lib:?}");
+            let loader = entries("LD_LIBRARY_PATH").expect("LD_LIBRARY_PATH is set");
+            assert!(loader.contains(&lib), "{loader:?} should hold {lib:?}");
+        }
+        Ok(())
+    }
     #[test]
     #[cfg(target_os = "linux")]
     fn apply_therock_env_excludes_a_leftover_stub_this_launch_does_not_need() -> Result<()> {
@@ -1850,17 +2204,9 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         // `compat_dir` must not keep that directory on the loader path.
         let env = tempfile::tempdir()?;
         let runtime = VllmRuntime {
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            env_id: "external-vllm-therock".to_owned(),
-            command: PathBuf::from("vllm"),
             python_executable: Some(env.path().join("bin").join("python")),
-            version: None,
-            source: "managed_runtime_manifest:test".to_owned(),
             sdk_root: Some(env.path().join("sdk")),
-            sdk_bin: None,
-            sdk_bin_paths: Vec::new(),
-            sdk_library_paths: Vec::new(),
-            rocm_sdk_version: None,
+            ..VllmRuntime::for_test()
         };
 
         // Plant the leftover directly, bypassing `ensure_mpi_cxx_compat`:
@@ -1894,15 +2240,10 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         VllmRuntime {
             runtime_id: "test".to_owned(),
             env_id: "test".to_owned(),
-            command: PathBuf::from("vllm"),
             python_executable,
-            version: None,
             source: "test".to_owned(),
-            sdk_root: None,
-            sdk_bin: None,
-            sdk_bin_paths: Vec::new(),
-            sdk_library_paths: Vec::new(),
             rocm_sdk_version,
+            ..VllmRuntime::for_test()
         }
     }
     #[test]
@@ -1920,6 +2261,31 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             vllm_venv_root(&runtime).unwrap(),
             PathBuf::from("/opt/venv")
         );
+    }
+    /// The runtime's venv is found by the rule every caller shares (see
+    /// `rocm_core::runtime_python_env_root_for_executable`): an interpreter in
+    /// an unrelated folder is refused, not mapped to that folder's parent,
+    /// which would send the site-packages lookup into a folder that is not a
+    /// venv.
+    #[test]
+    fn vllm_venv_root_needs_a_bin_or_scripts_folder() {
+        for (python, expected) in [
+            ("/opt/venv/bin/python", Some("/opt/venv")),
+            ("/opt/venv/Scripts/python.exe", Some("/opt/venv")),
+            ("/opt/venv/SCRIPTS/python.exe", Some("/opt/venv")),
+            ("/opt/venv/tools/python", None),
+            ("python", None),
+            ("/python", None),
+        ] {
+            let runtime = test_vllm_runtime(Some(PathBuf::from(python)), None);
+            let root = vllm_venv_root(&runtime);
+            if let Some(expected) = expected {
+                assert_eq!(root.unwrap(), PathBuf::from(expected), "{python}");
+            } else {
+                let error = root.expect_err(python).to_string();
+                assert!(error.contains("is not inside a venv"), "{python}: {error}");
+            }
+        }
     }
     #[test]
     fn venv_site_packages_dir_finds_the_single_python3_dir() -> Result<()> {
@@ -2021,5 +2387,491 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             .flatten();
         assert_eq!(flag, Some(std::ffi::OsStr::new("TRUE")));
         Ok(())
+    }
+
+    /// Spawn `sh -c script`, which prints one line once it is ready, and return
+    /// the child with that line.
+    #[cfg(target_os = "linux")]
+    fn spawn_ready(script: &str) -> (std::process::Child, String) {
+        use std::io::BufRead;
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn test child");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut line)
+            .expect("read readiness line");
+        (child, line.trim().to_owned())
+    }
+
+    /// `SIGKILL` `identity` if it is still that process, so a failing test does
+    /// not leave a stray process behind.
+    #[cfg(target_os = "linux")]
+    fn kill_if_running(identity: &rocm_core::ProcessIdentity) {
+        if rocm_core::identity_state(identity) == rocm_core::IdentityState::Matches {
+            let _ = ProcessCommand::new("kill")
+                .args(["-KILL", &identity.pid.to_string()])
+                .status();
+        }
+    }
+
+    /// The `sh` script for a server that ignores `SIGTERM` and has a worker that
+    /// ignores it too (`SIG_IGN` survives `exec`). The inner shell prints its
+    /// PID once it runs, which is after the outer trap is set.
+    #[cfg(target_os = "linux")]
+    const TRAPPING_TREE: &str = r#"trap '' TERM; sh -c "echo \$\$; exec sleep 300" & wait"#;
+
+    /// Run `teardown` on a fresh [`TRAPPING_TREE`] in a thread, bounded so a
+    /// teardown that hangs fails the test instead, and return the reaped server's
+    /// exit status, whether the worker is gone, and how long the teardown took.
+    #[cfg(target_os = "linux")]
+    fn tear_down_trapping_tree(
+        bound: Duration,
+        teardown: impl FnOnce(&mut std::process::Child) + Send + 'static,
+    ) -> (std::process::ExitStatus, bool, Duration) {
+        let (mut child, worker_pid) = spawn_ready(TRAPPING_TREE);
+        let worker = rocm_core::ProcessIdentity::capture(worker_pid.parse().expect("worker pid"));
+        let server = rocm_core::ProcessIdentity::capture(child.id());
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            teardown(&mut child);
+            let _ = done.send(started.elapsed());
+            child
+        });
+        let elapsed = finished.recv_timeout(bound);
+        if elapsed.is_err() {
+            // Unblock the teardown's `wait` so the test fails rather than hangs.
+            kill_if_running(&worker);
+            kill_if_running(&server);
+        }
+        let mut child = thread.join().expect("teardown thread");
+        let worker_gone = matches!(
+            rocm_core::identity_state(&worker),
+            rocm_core::IdentityState::Gone | rocm_core::IdentityState::Recycled
+        );
+        kill_if_running(&worker);
+        let elapsed =
+            elapsed.unwrap_or_else(|_| panic!("the teardown did not return within {bound:?}"));
+        let status = child
+            .try_wait()
+            .expect("try_wait")
+            .expect("the teardown reaps the server");
+        (status, worker_gone, elapsed)
+    }
+
+    /// The server's output reaches the log through [`attach_service_log`], and a
+    /// line appended meanwhile, as a stop does, is still there after the
+    /// server's next write: its handle appends rather than keeping its own
+    /// offset.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_appended_beside_the_servers_log_handle_survives_its_next_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        let go = dir.path().join("go");
+        fs::write(&log, "an earlier run\n").expect("plant an old log");
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                r#"echo serving; while [ ! -e "$1" ]; do sleep 0.05; done; echo shutting down"#,
+                "sh",
+            ])
+            .arg(&go);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+        // Wait until the server has written its first line.
+        let started = Instant::now();
+        while fs::read_to_string(&log).expect("read log").is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        rocm_core::append_to_service_log(&log, "rocm: a stop was requested");
+        fs::write(&go, "").expect("let the server go on");
+        child.wait().expect("wait");
+
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            "serving\nrocm: a stop was requested\nshutting down\n",
+            "the log starts over for the run, and the note survives"
+        );
+    }
+
+    /// `serve_http`'s part after readiness, with a real server that is killed
+    /// from outside: the log ends with how it ended and the state reads `failed`.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_killed_from_outside_is_noted_in_the_log_and_recorded_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (log, state) = (dir.path().join("svc.log"), dir.path().join("state.json"));
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; kill -KILL $$"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status =
+            wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait for it");
+
+        assert_eq!(status.signal(), Some(9), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ")
+                && lines[1].ends_with("signal: 9 (SIGKILL)"),
+            "{text}"
+        );
+        let state = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// A clean exit is recorded `stopped`, and a server without a log path still
+    /// has its end recorded: the note is bookkeeping and never the record.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_that_exits_cleanly_is_recorded_stopped_with_or_without_a_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state.json");
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, None).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+
+        let log = dir.path().join("svc.log");
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; exit 0"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ") && lines[1].ends_with("exit status: 0"),
+            "{text}"
+        );
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+    }
+
+    /// The exit status of a real process that runs `script` under `sh`.
+    #[cfg(unix)]
+    fn exit_status_of(script: &str) -> std::process::ExitStatus {
+        ProcessCommand::new("sh")
+            .args(["-c", script])
+            .status()
+            .expect("run sh")
+    }
+
+    /// A server killed from outside, as the out-of-memory killer does, is named
+    /// by its signal; one that exits on its own is named by its code. The two
+    /// are what the service log could not tell apart before.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_names_the_signal_of_a_killed_server_and_the_code_of_one_that_exited() {
+        let killed = ready_server_exit_note(
+            4242,
+            Duration::from_millis(12_900),
+            exit_status_of("kill -KILL $$"),
+        );
+        assert_eq!(
+            killed,
+            "rocm: vLLM server (pid 4242) ended 12s after it reported ready: signal: 9 (SIGKILL)"
+        );
+
+        let exited = ready_server_exit_note(7, Duration::ZERO, exit_status_of("exit 3"));
+        assert_eq!(
+            exited,
+            "rocm: vLLM server (pid 7) ended 0s after it reported ready: exit status: 3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_appended_after_what_the_server_printed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "INFO Application startup complete.\n").expect("write log");
+
+        note_ready_server_exit(
+            Some(&log),
+            4242,
+            Duration::from_secs(5),
+            exit_status_of("kill -TERM $$"),
+        );
+
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"INFO Application startup complete."));
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].ends_with("signal: 15 (SIGTERM)"), "{text}");
+    }
+
+    /// A service without a log, or whose log cannot be opened, ends the same way
+    /// it always did: the note is bookkeeping and never an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_skipped_without_a_writable_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        note_ready_server_exit(None, 1, Duration::ZERO, exit_status_of("exit 0"));
+        // A directory where the log should be: opening it for append fails.
+        note_ready_server_exit(
+            Some(dir.path()),
+            1,
+            Duration::ZERO,
+            exit_status_of("exit 0"),
+        );
+        assert!(
+            fs::read_dir(dir.path()).expect("read dir").next().is_none(),
+            "nothing was written"
+        );
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "").expect("plant a log");
+        note_ready_server_exit(Some(&log), 1, Duration::ZERO, exit_status_of("exit 0"));
+        let text = fs::read_to_string(&log).expect("read log");
+        assert!(
+            text.starts_with("rocm: vLLM server (pid 1) ended 0s") && text.ends_with('\n'),
+            "{text:?}"
+        );
+    }
+
+    /// The readiness-failure teardown with a real stop and a short grace: a
+    /// server that ignores `SIGTERM`, and its worker, are killed, the teardown
+    /// returns within about twice the grace period, and the service is recorded
+    /// as failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fail_unready_server_kills_a_tree_that_ignores_sigterm_and_records_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let grace = Duration::from_millis(500);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let thread_state_path = state_path.clone();
+
+        let (status, worker_gone, _) =
+            // The margin is wide: the bound only turns a hang into a failure, and a
+            // loaded host can be slow to run the stop.
+            tear_down_trapping_tree(grace * 2 + Duration::from_secs(10), move |child| {
+                fail_unready_server_with(child, &thread_state_path, |pid| {
+                    stop_spawned_server(pid, grace)
+                });
+            });
+
+        assert_eq!(status.signal(), Some(9), "{status}");
+        assert!(
+            worker_gone,
+            "the worker under the server must be stopped too"
+        );
+        let state = crate::state::read_service_state(&state_path).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// `fail_unready_server` itself, as `serve_http` calls it: the production
+    /// grace passes before the escalation, then the tree is killed and the
+    /// service recorded as failed. Takes about [`STOP_GRACE`].
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fail_unready_server_escalates_after_the_stop_grace() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let thread_state_path = state_path.clone();
+
+        let (status, worker_gone, elapsed) =
+            tear_down_trapping_tree(STOP_GRACE * 2 + Duration::from_secs(5), move |child| {
+                fail_unready_server(child, &thread_state_path);
+            });
+
+        assert!(
+            elapsed >= STOP_GRACE,
+            "the server must get the whole stop grace before SIGKILL: {elapsed:?}"
+        );
+        assert_eq!(status.signal(), Some(9), "{status}");
+        assert!(
+            worker_gone,
+            "the worker under the server must be stopped too"
+        );
+        let state = crate::state::read_service_state(&state_path).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// A server the readiness poll already reaped is not signalled: its PID may
+    /// belong to another process by now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fail_unready_server_does_not_signal_a_server_the_readiness_poll_reaped() {
+        let mut child = ProcessCommand::new("true")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn test child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(Instant::now() < deadline, "the child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let mut signalled = Vec::new();
+
+        fail_unready_server_with(&mut child, &state_path, |pid| {
+            signalled.push(pid);
+            rocm_core::TerminationOutcome::Forced
+        });
+
+        assert!(
+            signalled.is_empty(),
+            "a reaped server's PID must not be signalled: {signalled:?}"
+        );
+        let state = crate::state::read_service_state(&state_path).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// What `fail_unready_server` writes to stderr, read from the real stderr of
+    /// a process running it, together with the state it describes. The test
+    /// re-runs itself in a child process (selected by an environment variable),
+    /// because a warning on this process's stderr cannot be read back here.
+    ///
+    /// - A stop that sends nothing and reports `Unverified` is warned about, and
+    ///   the server is then killed and reaped rather than waited on.
+    /// - A state file that cannot be written is warned about, and the teardown
+    ///   still completes.
+    /// - A confirmed stop is not warned about and is not followed by a kill, and
+    ///   the server is reaped before the teardown returns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fail_unready_server_reports_on_stderr_and_kills_a_server_it_could_not_confirm_stopped() {
+        use std::os::unix::process::ExitStatusExt;
+        const ARM: &str = "ROCM_TEST_VLLM_UNREADY_TEARDOWN_ARM";
+        if let Some(dir) = std::env::var_os(ARM) {
+            let dir = std::path::PathBuf::from(dir);
+            // Bounded, so a teardown that fails to kill it ends within 30 s
+            // instead of hanging the parent.
+            let (mut child, _) = spawn_ready("echo ready; exec sleep 30");
+            let pid = child.id();
+            let state_path = dir.join("state.json");
+            fail_unready_server_with(&mut child, &state_path, |_| {
+                rocm_core::TerminationOutcome::Unverified
+            });
+            let signal = child
+                .try_wait()
+                .expect("try_wait")
+                .and_then(|status| status.signal());
+            // On lines of their own: the harness has already printed the test's
+            // name without a line break.
+            println!("\nunverified={pid} signal={signal:?}");
+
+            // A state path that is a directory cannot be written as a file.
+            let (mut child, _) = spawn_ready("echo ready; exec sleep 30");
+            let unwritable = dir.join("unwritable");
+            std::fs::create_dir(&unwritable).expect("create the unwritable path");
+            fail_unready_server_with(&mut child, &unwritable, |pid| {
+                stop_spawned_server(pid, Duration::from_millis(500))
+            });
+            println!(
+                "\nunwritable reaped={}",
+                child.try_wait().expect("try_wait").is_some()
+            );
+
+            // A confirmed stop that leaves the server to exit by itself, with a
+            // status only that exit produces: a kill would end it with signal 9,
+            // and a teardown that did not wait would return while it still runs.
+            let (mut child, _) = spawn_ready("echo ready; sleep 1; exit 7");
+            let pid = child.id();
+            fail_unready_server_with(&mut child, &dir.join("confirmed.json"), |_| {
+                rocm_core::TerminationOutcome::Graceful
+            });
+            let status = child
+                .try_wait()
+                .expect("try_wait")
+                .map(|status| (status.code(), status.signal()));
+            println!("\nconfirmed={pid} status={status:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = ProcessCommand::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "process::tests::fail_unready_server_reports_on_stderr_and_kills_a_server_it_could_not_confirm_stopped",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ARM, dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("re-run the test arm in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        let pid: u32 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("unverified="))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no unverified= line in: {stdout}"));
+
+        assert!(
+            stdout.contains(&format!("unverified={pid} signal=Some(9)")),
+            "a server whose stop was not confirmed is killed: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "Warning: process {pid} was not confirmed stopped: its identity could not be \
+                 confirmed, so it was not signalled. Killing it; processes under it are not \
+                 reached by that kill."
+            )),
+            "{stderr}"
+        );
+        let state =
+            crate::state::read_service_state(&dir.path().join("state.json")).expect("state");
+        assert_eq!(state["status"], "failed");
+
+        let confirmed: u32 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("confirmed="))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no confirmed= line in: {stdout}"));
+        assert!(
+            stdout.contains(&format!(
+                "confirmed={confirmed} status=Some((Some(7), None))"
+            )),
+            "a confirmed stop is neither followed by a kill nor left unreaped: {stdout}"
+        );
+        assert!(
+            !stderr.contains(&format!("process {confirmed} was not confirmed stopped")),
+            "a confirmed stop must not warn: {stderr}"
+        );
+        let state =
+            crate::state::read_service_state(&dir.path().join("confirmed.json")).expect("state");
+        assert_eq!(state["status"], "failed");
+
+        assert!(stdout.contains("unwritable reaped=true"), "{stdout}");
+        assert!(
+            stderr.contains(&format!(
+                "Warning: could not record the vLLM service as failed in {}",
+                dir.path().join("unwritable").display()
+            )),
+            "{stderr}"
+        );
     }
 }

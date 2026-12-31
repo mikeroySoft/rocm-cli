@@ -2,192 +2,411 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
-use std::fs;
-use std::path::{Path, PathBuf};
+//! The shared library of the workspace.
+
+use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The text of [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`], as a macro so the static
+/// `fix-16` recipe rationale (`fix/catalog.rs`) can `concat!` the same literal
+/// into its own text: a `const` cannot be spliced into one, and a sentence typed
+/// twice drifts. Defined here, ahead of the modules that use it, because
+/// `macro_rules!` is textually scoped. The `0.3` is tied to
+/// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`] by
+/// `the_caveat_names_the_fraction_rocm_serve_applies`.
+macro_rules! shared_memory_default_caveat {
+    () => {
+        "On a GPU that shares system memory (an APU), `rocm serve` already reserves 0.3 unless \
+         you chose a value, so there the ~90% above does not apply: lower the reservation \
+         below 0.3, or free memory that other applications hold."
+    };
+}
+
+pub mod amd_smi;
+pub mod anthropic_endpoint;
 #[cfg(all(test, unix))]
 mod archive_props;
+pub mod atomic_write;
 pub mod automation;
 pub mod binary_paths;
 pub mod browser;
+pub mod codex_bridge;
+pub mod command_capture;
 pub mod config;
+pub mod confirm;
 pub mod crypto;
 pub mod diagnose;
 pub mod disk_space;
+mod distro_sdk;
+mod download;
+pub mod endpoint_key;
+mod endpoint_readiness;
 pub mod examine;
+pub mod exit_code;
 pub mod fake_executable;
 pub mod fix;
+mod gfx_target;
+pub mod gguf;
+pub mod gguf_fit;
+pub mod gguf_repo_fit;
+pub mod gguf_source;
 pub mod hardware_root;
 pub mod host_gpu;
+pub mod http_proxy;
+pub mod human_format;
+mod jsonl_store;
 pub mod log_tail;
+pub mod managed_child;
 pub mod managed_runtime;
 pub mod model_catalog;
 pub mod model_readiness;
 pub mod net;
 pub mod openmpi;
 pub mod os_release;
+pub mod owner_only_file;
+mod package_plan;
 pub mod paths;
+pub mod placeholder;
+mod probe_exec;
 pub mod proc_lifecycle;
 pub mod process;
+pub mod quoting;
+pub mod recovery_hint;
 pub mod report;
 pub mod report_delivery;
+pub mod report_rollup;
+pub mod report_trend;
+mod rocm_capture;
 pub mod rocm_install;
 pub mod runtime;
+pub mod runtime_rocdxg;
+pub mod service_hints;
+pub mod service_identity;
 pub mod service_record;
+mod sigpipe;
+pub mod step_progress;
 mod system_sdk;
 pub mod terminal;
+pub mod torch_stack;
+pub mod trust_key;
 pub mod user_path;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod directory_link;
+#[cfg(any(test, feature = "test-support"))]
+pub mod foreign_temp_probe;
+pub mod tensorizer_override;
 #[cfg(test)]
 mod test_env;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
+pub mod untrusted_certificate;
 pub mod uv;
+pub mod vllm_fatal;
+pub mod vllm_oom;
+pub mod windows_driver;
+pub use amd_smi::{
+    amd_smi_json, amd_smi_preflight_passes, resolve_amd_smi_binary, wsl_gpu_reachable,
+};
+pub use anthropic_endpoint::{
+    ANTHROPIC_ENDPOINT_MODE_STATE_KEY, ANTHROPIC_ENDPOINT_URL_STATE_KEY, AnthropicEndpointMode,
+    anthropic_endpoint_ready, publish_anthropic_endpoint, wait_for_published_anthropic_endpoint,
+};
 pub use automation::{
     AuditEventRecord, AutomationEventRecord, AutomationProposalRecord, AutomationRuntimeState,
-    AutomationTriggerEvent, BuiltinWatcherSpec, WatcherRuntimeSnapshot, append_audit_event,
-    append_automation_event, append_automation_proposal, builtin_watcher, builtin_watchers,
-    find_automation_proposal, generate_proposal_id, load_automation_proposals,
-    load_recent_audit_events, load_recent_automation_events, load_recent_automation_proposals,
+    AutomationTriggerEvent, EVENT_LOG_ROTATE_BYTES, EVENT_LOG_ROTATED_GENERATIONS,
+    REVIEWED_PROPOSALS_RETAINED, WatcherRuntimeSnapshot, append_audit_event,
+    append_automation_event, append_automation_proposal, find_automation_proposal,
+    generate_proposal_id, load_automation_proposals, load_recent_audit_events,
+    load_recent_automation_events, load_recent_automation_proposals,
     update_automation_proposal_status,
 };
-pub use binary_paths::{daemon_binary_path, engine_binary_path, sibling_binary_path};
+pub use binary_paths::{
+    daemon_binary_path, engine_binary_path, sibling_binary_path, sibling_binary_path_from,
+};
+pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
+pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
-    AutomationsConfig, DashboardConfig, DashboardDaemonConfig, DashboardTuiConfig,
-    EngineUserConfig, ManagedToolConfig, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS,
-    PermissionsConfig, ProviderUserConfig, RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL,
-    TELEMETRY_MODE_OFF, TelemetryConfig, WatcherMode, WatcherUserConfig,
+    BuiltinWatcherSpec, ConfigLock, DashboardDaemonConfig, EngineUserConfig, ManagedToolConfig,
+    RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig,
+    WatcherMode, builtin_watcher, builtin_watchers,
+};
+pub use confirm::{
+    interactive_terminal, require_yes_or_interactive, require_yes_or_interactive_with,
 };
 pub use crypto::{
     generate_rsa_signing_keypair, sign_rsa_pkcs1_sha256_signature,
     verify_rsa_pkcs1_sha256_signature,
 };
 pub use diagnose::{
-    DiagnoseReport, Diagnosis, Fix, Route, VLLM_IMPORT_CANONICAL_SYMPTOM,
-    VLLM_OOM_CANONICAL_SYMPTOM, diagnose as run_diagnose,
-    render_report_text as render_diagnose_text, vllm_import_symptom_is_diagnosable,
+    DiagnoseReport, Diagnosis, Fix, PythonEnvironment, Route, SymptomEngine, SymptomProvenance,
+    VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM, VLLM_IMPORT_CANONICAL_SYMPTOM,
+    VLLM_OOM_CANONICAL_SYMPTOM, ascii_for_display, diagnose as run_diagnose,
+    diagnose_with_engine as run_diagnose_with_engine, hip_library_is_in_python_packages,
+    render_report_json as render_diagnose_json, render_report_text as render_diagnose_text,
+    vllm_extension_load_symptom_is_diagnosable, vllm_import_symptom_is_diagnosable,
     vllm_oom_symptom_is_diagnosable,
 };
 pub use disk_space::{
     SpaceCheck, available_space_for_path, check_space_for_path, ensure_space_for,
-    estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
-    mount_for_path, on_same_mount, warn_if_low_space, with_margin,
+    estimated_extracted_size, insufficient_space_message, map_write_error, mount_for_path,
+    on_same_mount, warn_if_low_space, with_margin,
+};
+pub use distro_sdk::DistroSdk;
+pub use download::{
+    Backoff, DOWNLOAD_CHUNK_BYTES, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome, DownloadRequest,
+    download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
+    download_file_to_path_with_progress,
+};
+pub use endpoint_key::{
+    ServiceStart, endpoint_api_key_has_forbidden_chars, ensure_public_service_has_endpoint_key,
+    generate_endpoint_api_key, is_public_bind_host,
+};
+pub use endpoint_readiness::{
+    EndpointReadiness, EndpointReadinessOutcome, INFERENCE_PROBE_TIMEOUT,
+    JSON_STATE_LOCK_FILE_NAME, JsonStateFileRefused, JsonStateRefusal, SERVE_SILENT_LOAD_LIMIT,
+    SERVE_STARTUP_DEADLINE, engine_state_inference_verified, json_state_lock_path,
+    managed_service_endpoint_model_ready, managed_service_endpoint_readiness,
+    merge_json_state_file, openai_chat_completion_probe, openai_chat_completion_status,
+    openai_models_endpoint_has_model, write_json_state_file,
 };
 pub use examine::{
     Examination, FrameworkProbe, WSL_PLATFORM_NOTE, gfx_is_apu_family, probe_wsl_distro_from_host,
 };
 pub use fix::{
-    CATALOG_CONTRACT_VERSION, CatalogManifest, FixOptions, ManifestEntry, ManifestPlatform,
-    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit,
+    CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
+    LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, fix_plan_text, fix_preview_text,
     list_recipes as list_fix_recipes,
 };
+pub use gfx_target::{
+    GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
+    VULKAN_UNCONFIRMED_NEXT_STEP, VULKAN_UNCONFIRMED_NEXT_STEP_WITH_DISPLAY_DRIVER,
+    gpu_support_level, gpu_support_level_for_examine, gpu_support_level_for_host_gpu,
+};
+pub use gfx_target::{
+    extract_first_gfx_token, gfx_target_has_no_rocm_build, known_therock_families,
+    normalize_therock_family,
+};
 pub use hardware_root::host_path;
+pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DriverSummary, ExamineSummary, HostGpuSummary, WslHostDriverProbe, WslSummary,
-    default_engine_for_host, default_engine_for_platform, detect_gpu_driver_version,
-    detect_host_gfx_target, detect_host_gpu_diagnostics, detect_host_gpu_summary,
-    detect_system_ram_gib, extract_first_gfx_token, gfx_target_has_no_rocm_build,
-    has_usable_amd_gpu, interactive_terminal, is_amdgpu_device, is_wsl_host,
-    known_therock_families, normalize_therock_family, preferred_serve_engine_for_host_gpu_summary,
-    usable_amd_gpu_indices,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, Readiness,
+    SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus, VulkanSupport,
+    WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY, WindowsGpuListing,
+    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
+    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
+    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
+    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
+    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
+    usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
 use host_gpu::{
-    collect_sdk_library_paths, detect_linux_sysfs_gfx_target, detect_local_windows_host_driver,
-    detect_wsl_host_driver, detect_wsl_summary, is_wsl1_kernel, ldconfig_cache,
-    ldconfig_lists_librocdxg, managed_therock_sdk_probe_candidates,
+    detect_linux_sysfs_gfx_target, detect_local_windows_host_driver, detect_wsl_host_driver,
+    detect_wsl_summary, is_wsl1_kernel, ldconfig_lists_librocdxg,
 };
-pub use log_tail::tail_lines;
+pub use human_format::format_bytes;
+pub use jsonl_store::jsonl_lock_path;
+pub use log_tail::{
+    LOG_VIEW_MAX_TAIL_READ, LogDecode, LogTail, newest_line_exceeds_bound_notice,
+    service_log_tool_summary, strip_ansi_sequences, tail_lines, tail_lines_decoded,
+    tail_log_decoded,
+};
+pub use managed_child::ManagedChildLiveness;
 pub use managed_runtime::{
-    FrameworkInterpreter, ManagedRuntimeEnvironment, RuntimeEnvironment,
+    FrameworkInterpreter, InterpreterOrigin, ManagedRuntimeEnvironment, RUNTIME_COMPAT_DIR_NAME,
     active_managed_framework_interpreter, active_managed_therock_channel,
     active_managed_therock_environment, active_managed_therock_version, active_runtime_environment,
-    detect_managed_therock_family, prepend_runtime_paths,
+    amd_smi_link_missing, detect_managed_therock_family, ensure_amd_smi_compat,
+    newest_install_first_key, prepend_runtime_paths, remove_stale_numa_shim,
+    runtime_loader_path_entries, runtime_loader_path_entries_read_only, runtime_search_path_vars,
 };
-use managed_runtime::{
-    TheRockFamilyManifest, managed_sdk_tool_path, managed_therock_environment_records,
-    sort_records_newest_install_first,
-};
+use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
-    ModelArtifactCacheStatus, ModelCatalogPlatform, ModelRecipeArtifactRecord,
-    ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord, ModelRecipeEngineRecord,
-    ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
-    ModelRecipeUnsupportedCombinationRecord, builtin_model_recipe_registry, builtin_model_recipes,
-    load_model_recipe_index, load_model_recipe_registry, load_signed_model_recipe_index,
-    model_artifact_cache_marker_path, model_artifact_cache_status, model_catalog_platforms,
-    model_recipe_featured, model_recipe_index_signature_path, model_recipe_target_platform_label,
-    normalize_model_ref, platform_matches_gfx_family, resolve_builtin_model_recipe,
-    resolve_model_recipe, resolve_model_recipe_artifact, verify_model_recipe_index_signature,
+    GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelCatalogPlatform,
+    ModelRecipeArtifactRecord, ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord,
+    ModelRecipeEngineRecord, ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry,
+    ModelRecipeRegistrySource, ModelRecipeUnsupportedCombinationRecord,
+    builtin_model_recipe_registry, builtin_model_recipes, engine_recipe_gfx_support,
+    load_model_recipe_registry, model_artifact_cache_status, model_catalog_platforms,
+    model_recipe_featured, model_recipe_staleness_warning, model_recipe_target_platform_label,
+    model_recipe_targets_platform, platform_matches_gfx_family, resolve_builtin_model_recipe,
+    resolve_model_recipe, resolve_model_recipe_artifact,
 };
 pub use net::{
-    Backoff, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome,
-    DownloadRequest, EndpointReadiness, EndpointReadinessOutcome, HttpResponseParts,
-    INFERENCE_PROBE_ATTEMPTED_STATE_KEY, INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_PROBE_TIMEOUT,
-    INFERENCE_VERIFIED_STATE_KEY, connect_tcp_stream, download_file_streaming,
-    download_file_streaming_with_progress, download_file_to_path,
-    download_file_to_path_with_progress, engine_state_inference_verified, format_host_for_url,
-    format_host_port, format_http_base_url, http_get_text, http_get_text_with_auth,
-    http_post_json_with_auth, managed_service_endpoint_model_ready,
-    managed_service_endpoint_readiness, merge_json_state_file, openai_chat_completion_probe,
-    openai_chat_completion_status, openai_models_endpoint_has_model, parse_http_endpoint,
-    read_http_response_bounded, write_all_tcp_stream,
+    AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
+    SERVE_PORT_RANGE_ENV, connect_tcp_stream, format_host_for_url, format_host_port,
+    format_http_base_url, http_get_text, http_get_text_with_auth, http_get_with_auth,
+    http_post_json_with_auth, parse_http_endpoint, read_http_response_bounded,
+    read_http_response_bounded_bytes, write_all_tcp_stream,
 };
-pub use paths::{AppPaths, engine_plugin_dirs};
+pub use paths::{
+    APP_PATH_SOURCES_ENV, AppPathSource, AppPathSources, AppPaths, CACHE_DIR_ENV, CONFIG_DIR_ENV,
+    DATA_DIR_ENV, ENGINE_ENVS_ROOT_ENV, ForwardedAppPathSources, PinnedAppPathSource,
+    engine_plugin_dirs,
+};
+pub use probe_exec::which_in;
 pub use proc_lifecycle::{
-    IdentityState, KillScope, ProcessIdentity, TerminationOutcome, identity_state,
-    process_start_ticks, terminate_verified,
-};
-pub use process::{
-    FileLock, detach_command_session, process_is_running, terminate_process, terminate_process_tree,
+    IdentityState, KillScope, MANAGED_STOP_GRACE, ProcessIdentity, RecordedPidOutcome,
+    RecordedPidStop, TerminationOutcome, identity_state, process_start_ticks,
+    terminate_recorded_pid, terminate_recorded_pid_within, terminate_recorded_service_pids,
+    terminate_verified,
 };
 #[cfg(windows)]
 pub use process::{
-    spawn_detached_no_inherit, spawn_hidden_console_no_inherit, spawn_hidden_console_with_log,
-    wait_for_process_exit,
+    DetachedSpawn, spawn_detached_no_inherit, spawn_detached_no_inherit_watching_startup,
+    spawn_detached_with_log_watching_startup, spawn_hidden_console_no_inherit,
+    spawn_hidden_console_with_log, wait_for_process_exit,
 };
+pub use process::{
+    FileLock, LINGERING_SOCKET_WAIT, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe,
+    detach_command_session, is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
+    lease_loopback_port_or_bind_error, probe_process, process_is_running, terminate_process,
+    terminate_process_tree, wait_for_lingering_socket, windows_system_tool,
+};
+pub use quoting::{posix_shell_quote, powershell_quote};
 pub use report::{
-    APPROVED_ARCHITECTURES, APPROVED_ARCHITECTURES_SOURCE, REPORT_SCHEMA_VERSION, ReadOutcome,
-    Refusal as ReportRefusal, Report, is_rocm_supported, prepare_report, read_report,
+    APPROVED_ARCHITECTURES, APPROVED_ARCHITECTURES_SOURCE, GROUP_AXES, REPORT_SCHEMA_VERSION,
+    ReadOutcome, Refusal as ReportRefusal, Report, is_rocm_supported, prepare_report, read_report,
     refusal_envelope,
 };
-#[cfg(test)]
-pub(crate) use rocm_install::discover_rocm_installs_in;
-pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
+pub use report_rollup::{Group as ReportGroup, Rollup as ReportRollup};
+pub use report_trend::{
+    RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
+    Week as ReportWeek,
+};
+pub use rocm_capture::{run_program_capture_with_env, run_rocm_capture_with_env};
+pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{
-    RUNTIME_LIBRARY_PATH_ENV, RuntimeHost, RuntimePlatform, current_executable_path,
-    default_cache_dir, default_config_dir, default_data_dir, default_interactive_shell_program,
-    managed_logs_dir, managed_pip_cache_dir, managed_runtime_cache_dir, managed_runtime_data_root,
-    managed_tools_dir, managed_uv_cache_dir, normalize_runtime_path_for_host,
+    ProtectedLocation, ROCM_CLI_ROOT_MARKER, RUNTIME_LIBRARY_PATH_ENV, RuntimeHost,
+    RuntimePlatform, UninstallRootVerdict, canonicalize_for_compare, create_marked_root,
+    current_executable_path, default_cache_dir, default_config_dir, default_data_dir,
+    default_interactive_shell_program, install_root_has_payload, managed_logs_dir,
+    managed_pip_cache_dir, managed_runtime_cache_dir, managed_runtime_data_root, managed_tools_dir,
+    managed_uv_cache_dir, mark_root, normalize_runtime_path_for_host,
     normalize_runtime_path_for_storage, normalize_runtime_path_text_for_host,
     normalize_runtime_path_text_for_platform, normalize_runtime_path_text_for_storage,
     platform_binary_name, prepend_runtime_path, resolve_path_through_symlinks, runtime_config_dir,
     runtime_directory_label, runtime_drive_root_for_key, runtime_drive_roots, runtime_exe_suffix,
-    runtime_home_dir, runtime_install_root_is_protected, runtime_is_linux, runtime_is_windows,
-    runtime_os_name, runtime_path_for_child, runtime_path_for_windows_child,
-    runtime_path_is_same_or_inside, runtime_path_list_join, runtime_path_list_split,
-    runtime_path_sort_key, runtime_path_text_is_absolute_for_host,
-    runtime_path_text_is_absolute_for_platform, runtime_paths_equivalent,
+    runtime_home_dir, runtime_is_linux, runtime_is_windows, runtime_os_name,
+    runtime_path_for_child, runtime_path_for_windows_child, runtime_path_is_same_or_inside,
+    runtime_path_list_join, runtime_path_list_split, runtime_path_sort_key,
+    runtime_path_text_is_absolute_for_host, runtime_path_text_is_absolute_for_platform,
+    runtime_paths_equivalent, runtime_protected_location, runtime_protected_location_for_home,
     runtime_python_activation_hint, runtime_python_activation_script, runtime_python_bin_dir_name,
-    runtime_python_env_bin_dir, runtime_python_executable_in_env, runtime_python_executable_name,
-    runtime_rocm_library_filename, shell_command_for_host, user_runtime_dir,
+    runtime_python_env_bin_dir, runtime_python_env_root_for_executable,
+    runtime_python_executable_in_env, runtime_python_executable_name,
+    runtime_rocm_library_filename, shell_command_for_host, uninstall_root_verdict,
+    uninstall_root_verdict_on, uninstall_system_roots, uninstall_system_roots_on, user_runtime_dir,
+    windows_system_drive,
 };
-pub use service_record::ManagedServiceRecord;
+pub use service_identity::{ServiceId, generate_service_id};
+pub use service_record::{
+    BACKEND_ROCM_VERSION_STATE_KEY, INFERENCE_PROBE_ATTEMPTED_STATE_KEY,
+    INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound,
+    ManagedServiceRecord, SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN, append_to_service_log,
+    engine_stop_decides_confirmation, start_service_log,
+};
+pub use sigpipe::with_sigpipe_ignored;
 pub use system_sdk::{
     SystemSdkProbe, detect_system_rocm_root, probe_system_rocm_sdk, validate_system_sdk_probe,
 };
-pub use uv::{
-    DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
-    UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, split_local_version,
-    uv_binary_name, uv_cache_source, uv_command_env, uv_http_timeout_secs, uv_pip_check_args,
-    uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject, violations_requiring,
+pub use tensorizer_override::{
+    TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
 };
+pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
+pub use trust_key::{
+    TrustKeyRequest, TrustKeySlots, TrustKeySource, TrustKeys, resolve_trust_keys,
+};
+pub use untrusted_certificate::{
+    CertificateClient, advise_on_untrusted_issuer, carries_untrusted_certificate_guidance,
+    reports_untrusted_certificate, untrusted_certificate_guidance,
+    with_untrusted_certificate_guidance,
+};
+pub use uv::{
+    DEFAULT_UV_TIMEOUT_SECS, DEFAULT_UV_VERSION, DependencyViolation, UV_CACHE_DIR_ENV,
+    UV_CACHE_DIR_OVERRIDE_ENV, UvCacheSource, ViolationSubject, check_dependencies,
+    ensure_uv_binary, find_uv_binary, split_local_version, uv_binary_name, uv_cache_source,
+    uv_command_env, uv_http_timeout_secs, uv_pip_check_args, uv_pip_freeze_args,
+    uv_pip_install_base, uv_venv_args, violation_subject, violations_requiring,
+};
+pub use vllm_fatal::{
+    FatalStartupFinding, VLLM_FATAL_STARTUP_DETECTED_PREFIX, vllm_fatal_startup_finding,
+    vllm_fatal_startup_line,
+};
+pub use vllm_oom::{
+    VLLM_OOM_DETECTED_PREFIX, VLLM_OOM_DIAGNOSE_COMMAND, vllm_oom_diagnose_symptom,
+    vllm_oom_display_line,
+};
+
+/// E2E-only switch that makes `rocm serve`'s managed engine die during startup.
+///
+/// Honoured only by a `rocm` binary built with the `e2e-test-hooks` feature; a
+/// release build has no code that reads it. Defined here, rather than in the
+/// binary that reads it, because the E2E suite sets it from another crate: one
+/// constant both sides name cannot drift the way two copies of the string could.
+pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGINE_STARTUP_FAILURE";
+
+/// Names the directory tests make their scratch roots in, in place of the
+/// system temp dir.
+///
+/// Read by the tests' `test_scratch::TestRoot` and set by `cargo xtask
+/// pre-push-check test`, which points it at a fresh directory and fails when
+/// the tests leave anything in it. Defined here, outside the `test-support`
+/// gate, so the two sides name one constant and parse it with one function,
+/// [`test_work_dir_from`]. It sits outside the gate because `xtask/Cargo.toml` depends on
+/// `rocm-core` without `test-support`, and enabling that feature there would, by Cargo's
+/// feature unification, compile the test support into `rocm` and `rocmd` in a build that
+/// includes xtask.
+pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
+
+/// The directory test scratch roots go in, for a value of
+/// [`TEST_WORK_DIR_ENV`]: that value when it is set and not empty, the system
+/// temp dir otherwise.
+///
+/// # Errors
+///
+/// When the directory, given or the system temp dir, would put test fixtures
+/// where they misbehave: a relative one, which each test binary would resolve
+/// against its own crate's directory (inside the checkout), and one inside a
+/// location [`runtime_protected_location`] protects
+/// (`/var/tmp`, say), where the tests of `rocm storage` prune and `rocm
+/// runtimes uninstall` refuse their own fixtures.
+pub fn test_work_dir_from(value: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let given = value.filter(|value| !value.is_empty());
+    let source = if given.is_some() {
+        TEST_WORK_DIR_ENV
+    } else if cfg!(windows) {
+        "the system temp dir (TMP or TEMP)"
+    } else {
+        "the system temp dir (TMPDIR)"
+    };
+    let dir = given.map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    if dir.is_relative() {
+        bail!(
+            "{source} must be an absolute path, not {}: each test binary runs in its own \
+             crate's directory, so a relative one names a different folder, inside the \
+             checkout, for each crate",
+            dir.display()
+        );
+    }
+    if let Some(location) = runtime_protected_location(&dir.join("rocm-test-root")) {
+        bail!(
+            "tests cannot make their scratch directories in {} ({source}), which is {}: the \
+             tests of `rocm storage` prune and `rocm runtimes uninstall` refuse fixtures there; \
+             set {TEST_WORK_DIR_ENV} to a directory outside system locations",
+            dir.display(),
+            location.describe()
+        );
+    }
+    Ok(dir)
+}
 
 /// The variable that opts a machine out of rocm-cli choosing its runtime's torch.
 pub const TORCH_ALIGNMENT_DISABLED_ENV: &str = "ROCM_CLI_DISABLE_TORCH_ALIGNMENT";
@@ -211,6 +430,17 @@ pub fn torch_alignment_disabled() -> bool {
     std::env::var_os(TORCH_ALIGNMENT_DISABLED_ENV).is_some()
 }
 
+/// The packages the SDK installs together with torch, in one transaction.
+///
+/// Under [`torch_alignment_disabled`] these are all treated as the user's: the SDK
+/// overwrites the lot, and vLLM pins an exact build of each, so sparing only torch
+/// leaves the others as defects whose repair reinstalls the engine's torch over the
+/// one the opt-out keeps. The CLI's dependency check and the engine's repair
+/// assessment both read this list, so they agree on which packages are spared. They
+/// still gate it differently: the engine spares them whenever the opt-out is set, the
+/// CLI only when the install settled on a torch divergence.
+pub const SDK_TORCH_STACK_PACKAGES: &[&str] = &["torch", "torchvision", "torchaudio", "triton"];
+
 pub fn require_nonempty(value: &str, field_name: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{field_name} must not be empty");
@@ -222,6 +452,27 @@ pub fn require_nonempty(value: &str, field_name: &str) -> Result<()> {
 /// captured output: stderr if non-blank after trimming, else stdout, else a
 /// literal "no output"; the result is trimmed.
 pub fn command_failure_detail(output: &std::process::Output) -> String {
+    command_failure_detail_or_else(output, || "no output".to_owned())
+}
+
+/// The stderr-then-stdout precedence behind [`command_failure_detail`], with the
+/// both-blank fallback left to the caller.
+///
+/// Exists so the precedence rule lives in exactly one place. [`amd_smi_json`]
+/// needs the same ordering but a different last resort — `exit status <code>`
+/// rather than `no output`, because a silent amd-smi's exit code is the only
+/// diagnostic left — and inlining the two `is_empty` checks there to get it put
+/// the same rule in two places. `fallback` is a closure because formatting an
+/// `ExitStatus` is wasted work on the overwhelmingly common non-blank path.
+///
+/// `pub(crate)`, not `pub`: the only caller outside this module is
+/// [`amd_smi_json`], also in this crate. External callers that want the
+/// precedence rule want [`command_failure_detail`], which is the public pair of
+/// this and carries the fallback they would otherwise have to supply.
+pub(crate) fn command_failure_detail_or_else(
+    output: &std::process::Output,
+    fallback: impl FnOnce() -> String,
+) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !stderr.is_empty() {
         return stderr;
@@ -230,101 +481,23 @@ pub fn command_failure_detail(output: &std::process::Output) -> String {
     if !stdout.is_empty() {
         return stdout;
     }
-    "no output".to_owned()
+    fallback()
 }
 
-/// Number of random alphanumeric characters in a generated endpoint API key.
-/// 48 chars from a 62-symbol alphabet is ~285 bits of entropy — far beyond what
-/// a bearer token guarding a network endpoint needs, with no padding characters
-/// that would complicate copy/paste into client configs or shell env vars.
-const ENDPOINT_API_KEY_LEN: usize = 48;
-
-/// Generate a fresh, cryptographically-random API key for a public endpoint.
+/// The `--gpu-memory-utilization` workaround for a shared/busy GPU, for a launch
+/// that ran with vLLM's own default reservation.
 ///
-/// The value is URL-safe alphanumeric (`[A-Za-z0-9]`) so it can be dropped
-/// verbatim into an `Authorization: Bearer` header, a client config file, or an
-/// environment variable without escaping.
-///
-/// Drawn from `rand::rng()`, a CSPRNG seeded from the operating system;
-/// deliberately *not* derived from `generate_service_id` (a timestamp-based,
-/// guessable identifier — unsuitable as a secret).
-pub fn generate_endpoint_api_key() -> String {
-    use rand::Rng;
-    use rand::distr::Alphanumeric;
-
-    rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(ENDPOINT_API_KEY_LEN)
-        .map(char::from)
-        .collect()
-}
-
-/// Return `true` if `key` contains a character that must never appear in an API
-/// key used verbatim in an `Authorization: Bearer` header.
-///
-/// The CLI and engine adapters build those header lines by raw string
-/// interpolation (`Authorization: Bearer {key}\r\n`), so an embedded CR or LF in
-/// the key would inject additional header lines (HTTP header injection). A
-/// control character has no legitimate place in a bearer token, so we reject the
-/// whole class rather than only CR/LF. Callers apply this at input validation
-/// (rejecting a supplied key) and defensively when reading the key file.
-pub fn endpoint_api_key_has_forbidden_chars(key: &str) -> bool {
-    key.chars().any(char::is_control)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexBridgeSnapshot {
-    pub protocol: String,
-    pub generated_at_unix_ms: u128,
-    pub examine: ExamineSummary,
-    pub gpu: CodexBridgeGpuSnapshot,
-    pub config: RocmCliConfig,
-    #[serde(default)]
-    pub automation_runtime: Option<AutomationRuntimeState>,
-    #[serde(default)]
-    pub recent_automation_events: Vec<AutomationEventRecord>,
-    #[serde(default)]
-    pub engines: Vec<CodexBridgeEngine>,
-    #[serde(default)]
-    pub services: Vec<ManagedServiceRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexBridgeGpuSnapshot {
-    pub amd_smi_available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub static_snapshot: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub monitor_snapshot: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexBridgeEngine {
-    pub id: String,
-    pub summary: String,
-    pub default_for_platform: bool,
-    pub installed_binary: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binary_path: Option<String>,
-}
-
-pub fn resolve_amd_smi_binary() -> OsString {
-    if let Some(path) = default_data_dir()
-        .map(|data_dir| data_dir.join("runtimes").join("registry"))
-        .and_then(|registry_dir| resolve_amd_smi_binary_in_registry(&registry_dir))
-    {
-        return path;
-    }
-    resolve_amd_smi_binary_in_home(runtime_home_dir().as_deref())
-}
-
-/// The `--gpu-memory-utilization` workaround for a shared/busy GPU.
-///
-/// Shared by the `rocm` CLI (pre-launch low-VRAM note), the vLLM engine adapter
-/// (post-failure OOM hint) and the `fix-16-vllm-oom` diagnosis summary, so those
-/// surfaces never drift into different wording for the same fix. The
+/// Shared so these surfaces never drift into different wording for the same fix:
+/// the `rocm` CLI's pre-launch low-VRAM note, which prints it as it is; the vLLM
+/// engine adapter and the CLI's post-failure summary, which know what the launch
+/// was given and ask [`VllmMemoryReservation::oom_hint`] (this text is its
+/// [`VllmMemoryReservation::VllmDefault`] case); and the `fix-16-vllm-oom`
+/// diagnosis summary, which cannot know (`rocm diagnose` reads a pasted error)
+/// and appends [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`] through
+/// [`vllm_oom_hint_without_launch_context`]. The pre-launch warning in
+/// `serve_cmd.rs` (and its copy in `collect_serve_notes`) runs before any launch
+/// exists, so it prints this flat hint; it is withheld on a single-GPU APU host
+/// (`vram_capacity_is_meaningful`), the host where the default applies. The
 /// `rocm fix fix-16-vllm-oom` catalog rationale is deliberately NOT this text —
 /// it frames the same fault for a different reader — but its worked value is
 /// pinned to this one (see below). vLLM reserves a fixed fraction of each
@@ -337,137 +510,128 @@ pub fn resolve_amd_smi_binary() -> OsString {
 /// weights of most models people actually serve, so it trades one startup
 /// failure for another. Pinned by
 /// `the_utilization_hint_example_matches_the_recipe_command`.
+///
+/// The stated bound must be the one `rocm serve` actually accepts:
+/// `parse_gpu_memory_utilization` rejects `<= 0` and accepts `1`, so the domain
+/// is `(0, 1]` and the older `<0-1>` wording wrongly advertised `0`. Pinned by
+/// `the_utilization_hint_states_the_bound_the_parser_accepts`, because this
+/// wording has already been reverted once by a merge that resolved the line from
+/// a pre-fix tree.
 pub const VLLM_GPU_MEMORY_UTILIZATION_HINT: &str = "vLLM reserves ~90% of the GPU's total VRAM by default; on a shared or busy GPU this can \
      collide with memory already in use. Lower the reservation with `--gpu-memory-utilization \
-     <0-1>` (e.g. 0.5 for a small model), or target a less-busy GPU with `--gpu <index>`.";
+     <fraction greater than 0 and at most 1>` (e.g. 0.5 for a small model), or target a less-busy \
+     GPU with `--gpu <index>`.";
 
-/// Locate `amd-smi` inside the bin directories of the newest managed ROCm SDK
-/// runtime recorded in the registry. The binary ships with the TheRock wheel
-/// (under the SDK `bin_path` and/or the venv `install_root/bin`) and is not on
-/// `PATH`, so the home-directory fallbacks below never find it.
-fn resolve_amd_smi_binary_in_registry(registry_dir: &Path) -> Option<OsString> {
-    let mut records = managed_therock_environment_records(registry_dir);
-    sort_records_newest_install_first(&mut records);
-    records.into_iter().find_map(|(_, record)| {
-        amd_smi_bin_dirs_for_record(&record)
-            .iter()
-            .find_map(|bin_dir| managed_sdk_tool_path(bin_dir, "amd-smi"))
-            .map(PathBuf::into_os_string)
-    })
+/// The share of device memory `rocm serve` asks vLLM to reserve on a GPU that
+/// draws on system memory, when the user and the recipe have both left it unset.
+///
+/// 0.3 is the one value reported to avoid the startup fault (a ~98 GiB KV cache
+/// on a Strix Halo under WSL2 crashed the engine; 0.3 served, ROCm/rocm-cli#1132).
+/// It is a workaround for that fault, not a tuned figure: the trigger is not
+/// proven to be the size, and no other fraction was measured. Here rather than
+/// beside the serve recipe transform that applies it because the out-of-memory
+/// advice below and the static `fix-16`/`fix-24` recipe text name the same value,
+/// and a number printed in three places is one that drifts.
+pub const VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION: f64 = 0.3;
+
+/// What a vLLM launch asked for as its memory reservation, which decides what
+/// advice on an out-of-memory failure is true.
+///
+/// [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] says vLLM reserves ~90% by default and to
+/// lower it. That is false advice for a launch that already carries a reservation:
+/// the default is not what it ran with, and on a GPU that shares system memory it
+/// would point the user at a value (`0.5`) above the one `rocm serve` applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VllmMemoryReservation {
+    /// No `--gpu-memory-utilization` reached the engine, so vLLM used its own
+    /// default (~90%).
+    VllmDefault,
+    /// The launch carried this fraction, whoever chose it (the user's flag or a
+    /// catalog recipe's own value).
+    Chosen(f64),
+    /// `rocm serve` applied this fraction itself because the GPU shares system
+    /// memory and nothing else chose one.
+    SharedMemoryDefault(f64),
 }
 
-fn amd_smi_bin_dirs_for_record(record: &TheRockFamilyManifest) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(sdk) = record.rocm_sdk.as_ref() {
-        if let Some(bin_path) = sdk.bin_path.as_ref() {
-            dirs.push(bin_path.clone());
-        }
-        for bin_path in &sdk.bin_paths {
-            if !dirs.contains(bin_path) {
-                dirs.push(bin_path.clone());
+impl VllmMemoryReservation {
+    /// The reservation `flags` (a recipe's `required_flags`, or the argv of a
+    /// launched engine) carry: [`Self::Chosen`] for the last
+    /// `--gpu-memory-utilization <value>` or `--gpu-memory-utilization=<value>`
+    /// whose value is a number, [`Self::VllmDefault`] when there is none. Never
+    /// [`Self::SharedMemoryDefault`], which a list of flags cannot tell from a
+    /// value somebody chose. A surface that only has the flags, such as the vLLM
+    /// engine reading its own argv, therefore cannot say `rocm-cli` applied the
+    /// fraction, and its advice (the [`Self::Chosen`] wording) states only that
+    /// the launch ran with it. Only a caller that applied the default itself
+    /// (`rocm serve`, from its launch report) can build the variant that says so.
+    #[must_use]
+    pub fn from_launch_flags<S: AsRef<str>>(flags: &[S]) -> Self {
+        const FLAG: &str = "--gpu-memory-utilization";
+        let mut found = None;
+        let mut iter = flags.iter().map(AsRef::as_ref);
+        while let Some(flag) = iter.next() {
+            let value = if flag == FLAG {
+                iter.next()
+            } else {
+                flag.strip_prefix(FLAG)
+                    .and_then(|rest| rest.strip_prefix('='))
+            };
+            if let Some(value) = value.and_then(|value| value.trim().parse::<f64>().ok()) {
+                found = Some(value);
             }
         }
-    }
-    if let Some(install_root) = record.install_root.as_ref() {
-        let install_bin = install_root.join("bin");
-        if !dirs.contains(&install_bin) {
-            dirs.push(install_bin);
-        }
-    }
-    dirs
-}
-
-fn resolve_amd_smi_binary_in_home(home_dir: Option<&Path>) -> OsString {
-    if let Some(home_dir) = home_dir {
-        let venv_bin = home_dir.join("rocm_venvs").join("default").join("bin");
-        if let Some(path) = managed_sdk_tool_path(&venv_bin, "amd-smi") {
-            return path.into_os_string();
-        }
-
-        let legacy_bin = home_dir.join(".rocm").join("bin");
-        if let Some(path) = managed_sdk_tool_path(&legacy_bin, "amd-smi") {
-            return path.into_os_string();
-        }
+        found.map_or(Self::VllmDefault, Self::Chosen)
     }
 
-    "amd-smi".into()
-}
-
-/// A validated managed-service identifier that is safe to use as a single
-/// filesystem path component.
-///
-/// Every managed-service path (e.g. the endpoint-key sidecar) is built as
-/// `services_dir().join(format!("{service_id}..."))`. A `ServiceId` can only be
-/// constructed through [`ServiceId::new`], which rejects path separators, `..`
-/// traversal, and control characters — so a value of this type can never make a
-/// join escape its intended directory. Prefer threading a `ServiceId` (or
-/// validating with it) over passing raw `&str` ids into path builders.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceId(String);
-
-impl ServiceId {
-    /// Validate an untrusted string as a service id.
-    ///
-    /// Rejects empty/whitespace-only input, path separators (`/` and `\`), `..`
-    /// traversal sequences, and control characters. Ids produced by
-    /// [`generate_service_id`] are always accepted.
-    ///
-    /// # Errors
-    /// Returns an error describing the first rule the input violates.
-    pub fn new(value: &str) -> Result<Self> {
-        if value.trim().is_empty() {
-            bail!("service id must not be empty");
-        }
-        if value.contains('/') || value.contains('\\') {
-            bail!("service id must not contain path separators");
-        }
-        if value.contains("..") {
-            bail!("service id must not contain `..`");
-        }
-        if value.chars().any(char::is_control) {
-            bail!("service id must not contain control characters");
-        }
-        Ok(Self(value.to_owned()))
-    }
-
+    /// The remediation sentence for an out-of-memory failure of a launch that ran
+    /// with this reservation: [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] verbatim for
+    /// [`Self::VllmDefault`], so every surface that prints it unconditionally
+    /// today keeps its wording, and a sentence about the fraction the launch
+    /// actually had otherwise: [`Self::Chosen`] states the fact without saying who
+    /// chose it, [`Self::SharedMemoryDefault`] says `rocm-cli` did. Neither variant with a fraction repeats the "~90%
+    /// by default" claim, which is not what that launch ran with.
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn oom_hint(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::VllmDefault => std::borrow::Cow::Borrowed(VLLM_GPU_MEMORY_UTILIZATION_HINT),
+            Self::Chosen(value) => std::borrow::Cow::Owned(format!(
+                "This launch ran vLLM with a {value} reservation \
+                 (`--gpu-memory-utilization {value}`). If it still ran out, lower the reservation \
+                 further with `--gpu-memory-utilization <fraction greater than 0 and below \
+                 {value}>`, free GPU memory that other processes hold, or target a less-busy GPU \
+                 with `--gpu <index>`."
+            )),
+            Self::SharedMemoryDefault(value) => std::borrow::Cow::Owned(format!(
+                "rocm-cli already limited vLLM to {value} of this GPU's memory \
+                 (`--gpu-memory-utilization {value}`) because the GPU shares system memory, so \
+                 vLLM's own ~90% default is not what ran out. Lower the reservation further with \
+                 `--gpu-memory-utilization <fraction greater than 0 and below {value}>`, or free \
+                 memory that other applications hold."
+            )),
+        }
     }
 }
 
-impl std::convert::TryFrom<&str> for ServiceId {
-    type Error = anyhow::Error;
-    fn try_from(value: &str) -> Result<Self> {
-        Self::new(value)
-    }
+/// The out-of-memory advice for a surface that cannot tell what the failed launch
+/// reserved.
+///
+/// `rocm diagnose` and `rocm fix` read a pasted error, not a launch.
+/// [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] followed by the one fact that changes it on
+/// the hosts where `rocm serve` chooses a reservation itself.
+#[must_use]
+pub fn vllm_oom_hint_without_launch_context() -> String {
+    format!("{VLLM_GPU_MEMORY_UTILIZATION_HINT} {VLLM_SHARED_MEMORY_DEFAULT_CAVEAT}")
 }
 
-impl std::fmt::Display for ServiceId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for ServiceId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-pub fn generate_service_id(engine: &str, model_ref: &str) -> String {
-    let model_slug = sanitize_component(model_ref)
-        .trim_matches('-')
-        .chars()
-        .take(24)
-        .collect::<String>();
-    format!(
-        "{}-{}-{}",
-        sanitize_component(engine),
-        model_slug,
-        unix_time_millis()
-    )
-}
+/// The sentence [`vllm_oom_hint_without_launch_context`] adds.
+///
+/// Built from the `shared_memory_default_caveat!` literal, which `fix-16`'s
+/// rationale in `fix/catalog.rs` splices in too (`the_fix_16_rationale_carries_the_shared_caveat`
+/// holds them together); the `fix-24` text repeats only its figure, which
+/// `the_static_recipes_name_the_fraction_rocm_serve_applies` ties to
+/// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`].
+pub const VLLM_SHARED_MEMORY_DEFAULT_CAVEAT: &str = shared_memory_default_caveat!();
 
 pub fn sanitize_component(value: &str) -> String {
     value
@@ -486,225 +650,9 @@ pub fn unix_time_millis() -> u128 {
         .as_millis()
 }
 
-/// Replace `path`'s content by writing a sibling temp file and renaming it
-/// over the destination: an interrupted write (full disk, crash, killed
-/// process) can never leave a truncated file in place, and a reader sees
-/// either the old content or the new content. The destination is NOT removed
-/// first: `fs::rename` replaces an existing file on both supported platforms
-/// (it is `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING` on Windows), and
-/// removing it would open a window with no file at all, which a concurrent
-/// reader could see as "file doesn't exist" instead of the old or new
-/// content. The temp file is removed if the write or the rename fails.
-///
-/// `tmp_ext` names the temp file's extension (e.g. `"json"`, `"jsonl"`).
-/// Both halves of the generated suffix matter: the timestamp keeps
-/// successive writes to the same path apart, and the pid keeps two
-/// processes writing in the same millisecond from clobbering each other's
-/// temp file and losing one of the two updates.
-///
-/// Not guaranteed:
-/// - Durability: the bytes are not fsynced before the rename, so a power
-///   loss can still surface the new name with unflushed contents.
-/// - Replacing a destination another process holds open without delete
-///   sharing: on Windows the rename then fails with a sharing violation,
-///   this returns that error, and the old destination stays in place.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<()> {
-    let tmp_path = path.with_extension(format!(
-        "{tmp_ext}.tmp-{}-{}",
-        unix_time_millis(),
-        std::process::id()
-    ));
-    fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed to write {}", tmp_path.display()))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp_path);
-        })?;
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to replace {}", path.display()))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp_path);
-        })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::fs;
-    use std::path::Path;
-
-    #[test]
-    fn service_id_accepts_generated_and_plain_ids() {
-        // A freshly generated id must always validate.
-        let generated = generate_service_id("vllm", "Qwen/Qwen3.5");
-        assert!(ServiceId::new(&generated).is_ok());
-        // Plain alphanumeric-with-dashes ids validate and round-trip verbatim.
-        let id = ServiceId::new("svc-vllm-qwen-1730000000000").expect("valid id");
-        assert_eq!(id.as_str(), "svc-vllm-qwen-1730000000000");
-        assert_eq!(id.to_string(), "svc-vllm-qwen-1730000000000");
-    }
-
-    #[test]
-    fn service_id_rejects_traversal_and_separators() {
-        // Anything that could make `services_dir().join(id)` escape the directory
-        // (or otherwise not resolve to a single child component) is rejected.
-        for bad in [
-            "",
-            "   ",
-            "../../etc/passwd",
-            "..",
-            "a/b",
-            "a\\b",
-            "/abs",
-            "svc\r\ninject",
-            "svc\0nul",
-        ] {
-            assert!(
-                ServiceId::new(bad).is_err(),
-                "expected {bad:?} to be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn generate_endpoint_api_key_is_random_and_alphanumeric() {
-        let key = generate_endpoint_api_key();
-        assert_eq!(key.len(), ENDPOINT_API_KEY_LEN);
-        assert!(
-            key.chars().all(|c| c.is_ascii_alphanumeric()),
-            "key must be URL-safe alphanumeric, got {key:?}"
-        );
-        // Two draws must differ — a constant key would be catastrophic for auth.
-        assert_ne!(generate_endpoint_api_key(), generate_endpoint_api_key());
-        // A freshly generated key must itself pass the header-safety predicate.
-        assert!(!endpoint_api_key_has_forbidden_chars(
-            &generate_endpoint_api_key()
-        ));
-    }
-
-    #[test]
-    fn endpoint_api_key_has_forbidden_chars_flags_control_chars() {
-        // Control characters (notably CR/LF) enable header injection when the key
-        // is interpolated into a raw `Authorization: Bearer` line.
-        for bad in ["key\r\ninject", "key\nother", "tab\there", "nul\0byte"] {
-            assert!(
-                endpoint_api_key_has_forbidden_chars(bad),
-                "should reject {bad:?}"
-            );
-        }
-        // Ordinary printable keys are accepted.
-        for good in ["my-key", "AbC123._~-", "sk-proj-abcDEF0123456789"] {
-            assert!(
-                !endpoint_api_key_has_forbidden_chars(good),
-                "should accept {good:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_amd_smi_binary_prefers_home_rocm_venv_path() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-amd-smi-{}", unix_time_millis()));
-        let bin_dir = temp_root.join("rocm_venvs").join("default").join("bin");
-        fs::create_dir_all(&bin_dir)?;
-        let amd_smi_path = bin_dir.join("amd-smi");
-        fs::write(&amd_smi_path, b"#!/bin/sh\nexit 0\n")?;
-
-        let resolved = resolve_amd_smi_binary_in_home(Some(Path::new(&temp_root)));
-
-        let _ = fs::remove_file(&amd_smi_path);
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert_eq!(resolved, amd_smi_path.into_os_string());
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_amd_smi_binary_in_registry_uses_newest_runtime_sdk_bin() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-amd-smi-registry-{}", unix_time_millis()));
-        let registry_dir = temp_root.join("runtimes/registry");
-        fs::create_dir_all(&registry_dir)?;
-
-        // Older runtime: amd-smi only under the venv install_root/bin.
-        let old_root = temp_root.join("release-wheel-gfx94x-dcgpu-7-13-0");
-        let old_bin = old_root.join("bin");
-        fs::create_dir_all(&old_bin)?;
-        fs::write(old_bin.join("amd-smi"), b"#!/bin/sh\nexit 0\n")?;
-        fs::write(
-            registry_dir.join("old.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "runtime_id": "therock-stable:gfx94X-dcgpu",
-                "install_root": old_root,
-                "installed_at_unix_ms": 1_000_u128,
-                "rocm_sdk": { "import_ok": true },
-            }))?,
-        )?;
-
-        // Newer runtime: amd-smi under the SDK devel bin_path.
-        let new_bin =
-            temp_root.join("release-wheel-gfx94x-dcgpu-7-14-0a20260611/_rocm_sdk_devel/bin");
-        fs::create_dir_all(&new_bin)?;
-        let new_amd_smi = new_bin.join("amd-smi");
-        fs::write(&new_amd_smi, b"#!/bin/sh\nexit 0\n")?;
-        fs::write(
-            registry_dir.join("new.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "runtime_id": "therock-stable:gfx94X-dcgpu",
-                "installed_at_unix_ms": 2_000_u128,
-                "rocm_sdk": { "import_ok": true, "bin_path": new_bin },
-            }))?,
-        )?;
-
-        let resolved = resolve_amd_smi_binary_in_registry(&registry_dir);
-
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert_eq!(resolved, Some(new_amd_smi.into_os_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_amd_smi_binary_in_registry_breaks_install_time_ties_on_the_runtime_key() -> Result<()>
-    {
-        // Same shape as the active-runtime fallback test: both pairings of file
-        // name and runtime key, so a read-order pick is wrong in one of them.
-        for (first_file_key, second_file_key) in [("aaa", "bbb"), ("bbb", "aaa")] {
-            let temp_root = std::env::temp_dir().join(format!(
-                "rocm-cli-amd-smi-tie-{first_file_key}-{}-{}",
-                std::process::id(),
-                unix_time_millis()
-            ));
-            let registry_dir = temp_root.join("runtimes/registry");
-            fs::create_dir_all(&registry_dir)?;
-            for (file, key) in [("first", first_file_key), ("second", second_file_key)] {
-                let bin = temp_root.join(key).join("bin");
-                fs::create_dir_all(&bin)?;
-                fs::write(bin.join("amd-smi"), b"#!/bin/sh\nexit 0\n")?;
-                fs::write(
-                    registry_dir.join(format!("{file}.json")),
-                    serde_json::to_vec(&serde_json::json!({
-                        "runtime_key": key,
-                        "runtime_id": "therock-stable:gfx94X-dcgpu",
-                        "installed_at_unix_ms": 2_000_u128,
-                        "rocm_sdk": { "import_ok": true, "bin_path": bin },
-                    }))?,
-                )?;
-            }
-
-            let resolved = resolve_amd_smi_binary_in_registry(&registry_dir);
-            let expected = temp_root.join("aaa").join("bin").join("amd-smi");
-            let _ = fs::remove_dir_all(&temp_root);
-
-            assert_eq!(
-                resolved,
-                Some(expected.into_os_string()),
-                "files first={first_file_key}, second={second_file_key}"
-            );
-        }
-        Ok(())
-    }
 
     fn test_exit_status() -> std::process::ExitStatus {
         std::process::ExitStatus::default()
@@ -716,6 +664,99 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn a_launch_is_read_for_the_reservation_it_carries() {
+        use VllmMemoryReservation::{Chosen, VllmDefault};
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags::<&str>(&[]),
+            VllmDefault
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--enable-auto-tool-choice"]),
+            VllmDefault
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization", "0.3"]),
+            Chosen(0.3)
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization=0.7"]),
+            Chosen(0.7)
+        );
+        // The last one wins, as vLLM's argument parser has it.
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&[
+                "--gpu-memory-utilization",
+                "0.8",
+                "--gpu-memory-utilization=0.4",
+            ]),
+            Chosen(0.4)
+        );
+        // A value that is not a number is no reservation to name.
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization", "lots"]),
+            VllmDefault
+        );
+    }
+
+    #[test]
+    fn the_default_reservation_keeps_the_shared_hint_verbatim() {
+        assert_eq!(
+            VllmMemoryReservation::VllmDefault.oom_hint(),
+            VLLM_GPU_MEMORY_UTILIZATION_HINT
+        );
+    }
+
+    #[test]
+    fn a_launch_that_carried_a_reservation_is_not_told_about_the_default_it_did_not_run_with() {
+        for (reservation, value) in [
+            (VllmMemoryReservation::Chosen(0.6), 0.6),
+            (
+                VllmMemoryReservation::SharedMemoryDefault(
+                    VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION,
+                ),
+                VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION,
+            ),
+        ] {
+            let hint = reservation.oom_hint();
+            assert!(
+                !hint.contains("reserves ~90%") && !hint.contains("e.g. 0.5"),
+                "a launch that reserved {value} was told about vLLM's default:\n{hint}"
+            );
+            assert!(
+                hint.contains(&format!("--gpu-memory-utilization {value}"))
+                    && hint.contains(&format!("below {value}")),
+                "the advice must name the fraction the launch had and point below it:\n{hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_shared_memory_default_says_rocm_cli_applied_it() {
+        let applied = VllmMemoryReservation::SharedMemoryDefault(0.3).oom_hint();
+        assert!(
+            applied.contains("rocm-cli already limited vLLM"),
+            "{applied}"
+        );
+        let chosen = VllmMemoryReservation::Chosen(0.3).oom_hint();
+        assert!(!chosen.contains("rocm-cli already"), "{chosen}");
+    }
+
+    #[test]
+    fn the_caveat_names_the_fraction_rocm_serve_applies() {
+        assert!(
+            VLLM_SHARED_MEMORY_DEFAULT_CAVEAT
+                .contains(&format!("{VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION}")),
+            "{VLLM_SHARED_MEMORY_DEFAULT_CAVEAT}"
+        );
+        let hint = vllm_oom_hint_without_launch_context();
+        assert!(
+            hint.starts_with(VLLM_GPU_MEMORY_UTILIZATION_HINT)
+                && hint.ends_with(VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -734,65 +775,5 @@ mod tests {
     fn command_failure_detail_reports_no_output_when_both_are_empty_or_whitespace() {
         let output = test_process_output("  \n", "   ");
         assert_eq!(command_failure_detail(&output), "no output");
-    }
-
-    #[test]
-    fn write_atomic_writes_bytes_and_leaves_no_temp_file() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-write-atomic-ok-{}", unix_time_millis()));
-        fs::create_dir_all(&temp_root)?;
-        let path = temp_root.join("store.jsonl");
-
-        write_atomic(&path, b"hello\n", "jsonl")?;
-
-        let written = fs::read(&path)?;
-        let leftovers: Vec<_> = fs::read_dir(&temp_root)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert_eq!(written, b"hello\n");
-        assert_eq!(
-            leftovers,
-            vec![OsString::from("store.jsonl")],
-            "a successful write must leave no `*.tmp-*` sibling behind"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn write_atomic_rename_failure_leaves_destination_and_dir_untouched() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-write-atomic-fail-{}", unix_time_millis()));
-        fs::create_dir_all(&temp_root)?;
-        let path = temp_root.join("store.jsonl");
-        // A file can't be renamed over an existing directory, so making the
-        // destination a directory forces `write_atomic`'s rename step to fail
-        // after the temp file has already been written.
-        fs::create_dir_all(&path)?;
-
-        let result = write_atomic(&path, b"hello\n", "jsonl");
-        let destination_is_still_a_dir = path.is_dir();
-        let leftovers: Vec<_> = fs::read_dir(&temp_root)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert!(
-            result.is_err(),
-            "renaming a file onto an existing directory must fail"
-        );
-        assert!(
-            destination_is_still_a_dir,
-            "a failed rename must leave the destination untouched"
-        );
-        assert_eq!(
-            leftovers,
-            vec![OsString::from("store.jsonl")],
-            "the temp file must be removed when the rename fails"
-        );
-        Ok(())
     }
 }

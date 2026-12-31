@@ -6,20 +6,25 @@
 //!
 //! The report groups its expectation grid by feature and orders rows by the
 //! `<feature-key>-<NN>` index in each scenario's name, so that convention is
-//! load-bearing, not cosmetic. It had already drifted once — indexes restarting
-//! at 1 in every file, `examine` numbered 1, 2, 5, 3, 4, a stray `6b` in
-//! `model_serving`, and no indexes at all in `install_lifecycle`.
+//! load-bearing, not cosmetic.
 //!
 //! This runs in the ordinary `cargo test` set (unlike the `e2e` target, which
 //! needs a real `rocm` binary), so a mis-numbered scenario is caught without a
 //! full suite run.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test crate: its helpers sit outside `#[test]` fns, and a failure must fail the test"
+)]
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The short key each feature file's scenarios and ids are prefixed with.
 /// Adding a `.feature` file means adding its key here — deliberately explicit,
-/// so a new file can't quietly opt out of the convention.
+/// so a new file can't quietly opt out of the convention. A file in a subfolder
+/// of `features/` is listed by its path below it (`folder/name.feature`).
 const FEATURE_KEYS: &[(&str, &str)] = &[
     ("agents.feature", "agents"),
     ("artifact_prefetch.feature", "artifact-prefetch"),
@@ -34,13 +39,18 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
     ("diagnose.feature", "diagnose"),
     ("download_progress_pty.feature", "download-progress"),
     ("driver_install.feature", "driver-install"),
+    ("engine_ipc.feature", "engine-ipc"),
     ("engine_shell.feature", "engine-shell"),
     ("examine.feature", "examine"),
     ("install_lifecycle.feature", "lifecycle"),
+    // Not `lemonade`: the file is about the copies Lemonade leaves on disk,
+    // not about serving with it, which `model_serving.feature` covers.
+    ("lemonade_installs.feature", "lemonade-installs"),
     // Not `records`: a key has to say what kind of record, and this file is
     // about the ones a managed `rocm serve` leaves behind.
     ("local_server_records.feature", "server-records"),
     ("logs.feature", "logs"),
+    ("model_catalog.feature", "model-catalog"),
     ("model_serving.feature", "serve"),
     ("networking.feature", "networking"),
     ("remote.feature", "remote"),
@@ -50,25 +60,26 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
     ("runtime_lifecycle.feature", "runtime-lifecycle"),
     ("runtime_setup.feature", "runtime"),
     ("service_record_cleanup.feature", "service-cleanup"),
+    ("service_record_unqueryable.feature", "service-unqueryable"),
     ("service_stop.feature", "service-stop"),
+    ("service_unknown_id.feature", "service-unknown"),
+    ("storage.feature", "storage"),
     ("therock_next_generation.feature", "therock-next"),
     ("uninstall.feature", "uninstall"),
     ("update.feature", "update"),
+    ("vllm_companion.feature", "vllm-companion"),
+    ("vllm_tensorizer.feature", "vllm-tensorizer"),
 ];
 
 fn features_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("features")
+    e2e_cucumber::feature_scan::features_dir()
 }
 
-/// Every `.feature` file actually present, by file name.
+/// Every `.feature` file actually present, as its path under `features/` with
+/// `/` separators: the bare file name for a file directly in it, which is what
+/// `FEATURE_KEYS` lists, and `folder/name.feature` for one in a subfolder.
 fn feature_files() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(features_dir())
-        .expect("features dir")
-        .map(|e| e.expect("dir entry").file_name().to_string_lossy().into())
-        .filter(|n: &String| n.ends_with(".feature"))
-        .collect();
-    names.sort();
-    names
+    e2e_cucumber::feature_scan::feature_names_under(&features_dir())
 }
 
 /// The `@id:` tags and scenario names in one feature file, paired in declaration

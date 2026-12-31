@@ -53,11 +53,11 @@
 //!
 //! * **Clap `--help` text** comes from `///` doc comments, which are comments
 //!   and so are skipped here. `every_help_text_in_the_command_tree_is_ascii`
-//!   (`apps/rocm/src/main.rs`) walks the whole clap command tree and asserts
+//!   (`apps/rocm/src/cli.rs`) walks the whole clap command tree and asserts
 //!   the *rendered* help is ASCII, which also covers `#[arg(help = ...)]`.
 //! * **Text assembled at runtime** from non-literal sources.
 //!   `every_message_the_diagnose_catalog_can_emit_is_ascii`
-//!   (`crates/rocm-core/src/diagnose.rs`) walks the `CHECKERS` catalog and
+//!   (`crates/rocm-core/src/diagnose/catalog.rs`) walks the `CHECKERS` catalog and
 //!   asserts the rendered report and the `--json` payload are ASCII.
 //!
 //! Source scan and rendered-output walk catch different mistakes; keep both.
@@ -101,13 +101,14 @@ mod tests {
             "crates/rocm-core/src/terminal.rs",
             "A classifier for untrusted terminal output, and the one file in the tree \
              whose job is to name non-ASCII characters rather than print them. Every \
-             literal here is a `Cf`/`Zl`/`Zp` code point in a `matches!` arm of \
-             `is_control_or_format`/`is_control_or_line_separator`, enumerated so it can \
-             be *removed* from a captured subprocess log before that log is quoted back \
-             at the user. The module emits no text of its own: both public functions \
-             return substrings of their input. Transliterating a code point here would \
-             not change any output, it would stop the stripper recognising the thing it \
-             exists to strip.",
+             non-ASCII literal outside its tests is a code point it compares a \
+             character against (a control, format, separator or other \
+             default-ignorable character), named so it can be removed from untrusted text, or refused in a \
+             value, before it is printed. The module prints nothing: the text its \
+             functions return is made of their input's characters, plus `\\n` where \
+             a line break is normalised. Transliterating a code point here would not \
+             change any output, it would stop the module recognising the thing it \
+             exists to remove.",
         ),
         (
             "apps/rocm/src/cli_progress.rs",
@@ -162,6 +163,12 @@ mod tests {
             "The `©` is in a `#` shell comment of the installer `rocm remote \
              provision` uploads. The shell never echoes a comment.",
         ),
+        (
+            "crates/rocm-engine-protocol/src/rocm_cli_vllm_auth.py",
+            "The `©` is in the `#` copyright comment of the auth middleware \
+             module `rocm serve` writes for vLLM, native or in an AIM \
+             container, to import. Python never prints a comment.",
+        ),
     ];
 
     /// Individual literals that are out of scope, as
@@ -173,28 +180,33 @@ mod tests {
     /// covering.
     const EXEMPT_LITERALS: &[(&str, &str, &str)] = &[
         (
-            "apps/rocm/src/comfyui.rs",
+            "apps/rocm/src/comfyui/install.rs",
             "Resolving and installing packages with uv…",
             SPINNER_LABEL,
         ),
         (
-            "apps/rocm/src/comfyui.rs",
+            "apps/rocm/src/comfyui/install.rs",
             "Fetching ComfyUI source archive…",
             SPINNER_LABEL,
         ),
         (
-            "apps/rocm/src/main.rs",
-            "Waiting for a launch already under way…",
+            "apps/rocm/src/serve_progress.rs",
+            "Starting {model} on {engine}…",
             SPINNER_LABEL,
         ),
         (
-            "apps/rocm/src/serve_cmd.rs",
-            "Starting {model} on {selected_engine}…",
+            "apps/rocm/src/serve_progress.rs",
+            "Waiting for {model} to serve…",
             SPINNER_LABEL,
         ),
         (
             "apps/rocm/src/serve_cmd.rs",
             "Running smoke test…",
+            SPINNER_LABEL,
+        ),
+        (
+            "apps/rocm/src/service_records.rs",
+            "Waiting for a launch already under way…",
             SPINNER_LABEL,
         ),
         ("apps/rocm/src/therock.rs", "Downloading {}…", SPINNER_LABEL),
@@ -203,11 +215,6 @@ mod tests {
         (
             "crates/rocm-core/src/crypto.rs",
             "\\u{feff}",
-            STRIPPED_FROM_INPUT,
-        ),
-        (
-            "crates/rocm-core/src/examine.rs",
-            "(\\u{2122})",
             STRIPPED_FROM_INPUT,
         ),
         ("crates/rocm-dash-core/src/state.rs", "⋯", JOB_GLYPH),
@@ -221,8 +228,7 @@ mod tests {
          reaches a console or nothing at all -- see the `cli_progress.rs` exemption.";
 
     const STRIPPED_FROM_INPUT: &str = "Matched so it can be taken *out* of text arriving from outside the process -- a \
-         BOM ahead of JSON (`strip_prefix`/`trim_start_matches`) or a `™` in a \
-         vendor marketing name (`replace`). The character is a needle, never \
+         BOM ahead of JSON (`strip_prefix`/`trim_start_matches`). The character is a needle, never \
          something this code writes; the only way it reaches a stream is if the input \
          already carried it, which no transliteration here would change.";
 
@@ -967,10 +973,10 @@ mod tests {
     /// decided by the *including file's path*, not by whether the
     /// `include_str!` sits in a `#[cfg(test)]` block. So a production file
     /// that embeds a fixture from inside its own test module is still walked
-    /// -- `crates/rocm-dash-tui/src/skills.rs:451` does exactly that, from
-    /// inside the `#[cfg(test)] mod tests` beginning at `:415`, and passes
-    /// only because that fixture is pure ASCII. A fixture carrying a real
-    /// non-ASCII character would be a false positive here.
+    /// -- `apps/rocm/src/remote/doctor.rs` does exactly that, embedding
+    /// `tests/remote-ssh/examination.json` from inside its `#[cfg(test)] mod
+    /// tests`, and passes only because that fixture is pure ASCII. A fixture
+    /// carrying a real non-ASCII character would be a false positive here.
     ///
     /// That is deliberate, not an oversight. Scoping by call site would mean
     /// asking the hand-rolled test-span tracker in [`non_ascii_literals`]

@@ -6,68 +6,66 @@
 //!
 //! The probes that decide what GPU, driver and platform the CLI is running on
 //! resolve their path through [`host_path`] instead of naming the absolute path
-//! directly. That is every one of these reads, and only these:
-//!
-//! - device nodes: `/dev/kfd`, the render nodes under `/dev/dri`, `/dev/dxg`;
-//! - `sysfs`: the KFD topology under `/sys/class/kfd/kfd/topology/nodes`, the
-//!   DRM cards under `/sys/class/drm`, `/sys/module/amdgpu` and
-//!   `/sys/module/amdgpu/version`;
-//! - `procfs`: `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`,
-//!   `/proc/cmdline`, `/proc/modules` (the fallback when `lsmod` cannot run)
-//!   and `/proc/1/cgroup`;
-//! - the `/etc/os-release` behind the distro fields and name `rocm examine`
-//!   reports, falling back to `/usr/lib/os-release` when the former is absent,
-//!   per `os-release(5)`;
-//! - the modprobe configuration directories `/etc/modprobe.d`,
-//!   `/usr/lib/modprobe.d` and `/run/modprobe.d`;
-//! - the WSL plumbing: the `/usr/lib/wsl/lib` directory check and
-//!   `/usr/lib/wsl/lib/libdxcore.so`;
-//! - the WSL ROCDXG check: `lib/librocdxg.so` and `share/rocdxg/dids.conf`,
-//!   looked for under `/opt/rocm` and under each discovered ROCm install;
-//! - the container markers `/.dockerenv` and `/run/.containerenv`.
+//! directly. The paths covered are device nodes (`/dev/kfd`, `/dev/dri`,
+//! `/dev/dxg`), `sysfs` (KFD, DRM and the `amdgpu` driver), `procfs`, the
+//! `/etc/os-release` behind the distro fields `rocm examine` reports (falling
+//! back to `/usr/lib/os-release`, per `os-release(5)`), the modprobe
+//! configuration directories, the WSL plumbing and the ROCDXG check, the
+//! container markers, the dpkg status file (`distro_sdk.rs`) and the
+//! package-manager repository marker files
+//! (`REPO_NATIVE_INSTALL_MARKERS` in `examine/rocm_install_probe.rs`).
 //!
 //! Deliberately NOT routed: anything a real process acts on rather than reads
-//! to describe the machine. ROCm install discovery itself — which installs
-//! exist under `/opt` and `/usr/local`, their paths and versions — reads the
-//! real host, because the CLI prints those paths and writes them into shell rc
-//! files; only the ROCDXG existence check above looks under them through the
-//! root. The `/usr/lib/wsl/lib` loader entry goes into a real engine's
-//! `LD_LIBRARY_PATH`; re-rooting it would put the simulated directory in front
-//! of a real loader. Programs the probes execute, such as `ldconfig`, stay on
-//! the real host too: a simulated root holds no binary to run. Every
-//! package-manager plan reads the real `/etc/os-release` (with the same
-//! `/usr/lib/os-release` fallback) — the OpenMPI, libatomic and libnuma install
-//! hints in `openmpi.rs`, and the driver, OpenMPI and runtime-library installs
-//! in the `rocm` binary — because the commands it builds run against the real
-//! machine. Process liveness under `/proc/<pid>` and `/dev/shm` sizing are
-//! about this process's environment, not the hardware.
+//! to describe the machine. ROCm install discovery reads the real host, because
+//! the CLI prints those paths and writes them into shell rc files. The
+//! `/usr/lib/wsl/lib` loader entry goes into a real engine's `LD_LIBRARY_PATH`;
+//! re-rooting it would put the simulated directory in front of a real loader.
+//! Programs the probes execute, such as `ldconfig`, stay on the real host too: a
+//! simulated root holds no binary to run, which is why the `rpm -q rocm-core`
+//! query behind the distribution-SDK check on an rpm host is not re-rooted (the
+//! e2e suite puts a stand-in `rpm` on `PATH`). A package-manager plan reads the
+//! real os-release through [`real_os_release`], because the commands it builds
+//! run against the real machine. Process liveness under `/proc/<pid>` and
+//! `/dev/shm` sizing are about this process's environment, not the hardware.
 //!
-//! Routed, but with the real device keeping a veto: the `rocm dash` `amd-smi`
-//! pre-flight. It decides whether a real `amd-smi` process may start, so
-//! `apps/rocm/src/dash.rs` passes `host_path("/dev/kfd")` to the dash daemon
-//! and the collector requires both that path and the real `/dev/kfd` to be
-//! readable. A simulated root can hide the GPU from the dashboard but cannot
-//! start `amd-smi` on a machine without one. The WSL reachability verdict
-//! still substitutes for the whole device check, as it always has, so the veto
-//! does not cover it.
+//! Routed, but with the real device keeping a veto: the `amd-smi` pre-flight,
+//! [`crate::amd_smi_preflight_passes`]. It decides whether a real `amd-smi`
+//! process may start, so it requires `host_path("/dev/kfd")` *and* the real
+//! `/dev/kfd` to be readable. A simulated root can hide the GPU from it, but
+//! cannot start `amd-smi` on a machine without one. There are two launch
+//! routes and both run that one rule: the `rocm dash` collector in
+//! `rocm-dash-collectors` (which depends on this crate, EAI-8457, so as to call
+//! the function rather than restate it) calls it directly, and
+//! `crate::amd_smi_json` (`serve`, `rocmd`) runs the same `kfd_readable` check
+//! on the same device before it spawns.
+//!
+//! The WSL reachability verdict still substitutes for the whole device check,
+//! so the veto does not cover it.
 //!
 //! In a normal build [`host_path`] is the identity: the path is returned as
-//! written and the probes read the real host. Only a build compiled with the
+//! written and the probes read the real host. A build compiled with the
 //! `e2e-test-hooks` Cargo feature honours [`TEST_HOST_ROOT_ENV`], which re-roots
 //! those absolute paths under a directory the E2E suite populated with a
 //! simulated host — a KFD topology for a GPU that is not there, a `/dev/dxg`
 //! that makes a bare-metal runner read as WSL. Without the feature the
-//! override logic does not exist, so a stray environment variable can never
-//! change what a release build believes about its hardware.
+//! override logic does not exist (`hardware_root`), so a stray environment
+//! variable cannot change what a release build believes about its hardware.
 //!
-//! Callers keep reporting the logical path (`/dev/kfd`), never the re-rooted
-//! one: the fake root decides what the probes *find*, not what the CLI *says*.
+//! The fake root decides what the probes *find*, not what the CLI *says*: report
+//! the logical path (`/dev/kfd`), not the re-rooted one.
 
 use std::path::{Path, PathBuf};
 
 /// Directory that stands in for `/` for every hardware probe, honoured only in
 /// builds with the `e2e-test-hooks` feature.
 pub const TEST_HOST_ROOT_ENV: &str = "ROCM_CLI_TEST_HOST_ROOT";
+
+/// Os-release file that stands in for the real host's in [`real_os_release`],
+/// honoured only in builds with the `e2e-test-hooks` feature. Separate from
+/// [`TEST_HOST_ROOT_ENV`]: it picks the package manager a plan is written for,
+/// which a simulated hardware root must not.
+#[cfg(feature = "e2e-test-hooks")]
+const TEST_OS_RELEASE_ENV: &str = "ROCM_CLI_OS_RELEASE_PATH";
 
 /// The path a hardware probe should read for the absolute host path `path`.
 ///
@@ -90,18 +88,36 @@ pub fn host_path_for_str(path: &str) -> PathBuf {
     host_path(path)
 }
 
-/// [`read_os_release`]'s `resolve` parameter for a caller that must always
-/// read the real machine.
+/// [`read_os_release`]'s `resolve` parameter for the real machine: the path
+/// as written. A bare `PathBuf::from` closure is rejected the same way a bare
+/// `host_path` is (see [`host_path_for_str`]), hence a named function.
 ///
-/// Never routed through [`host_path`], because it builds a package-manager
-/// plan or install hint that runs against the real host, so a simulated
-/// host root must not choose its distro (see each caller's own doc comment
-/// for why). A bare `PathBuf::from` is rejected the same way a bare
-/// `host_path` is (see [`host_path_for_str`]), so every such caller passes
-/// this instead of `|p| PathBuf::from(p)`.
-#[must_use]
-pub fn identity_path_for_str(path: &str) -> PathBuf {
+/// Private: the only reader that must always see the real machine is
+/// [`real_os_release`], and having one place that names this resolver is what
+/// keeps a second, diverging copy of that reader from appearing elsewhere.
+fn identity_path_for_str(path: &str) -> PathBuf {
     PathBuf::from(path)
+}
+
+/// The real host's `/etc/os-release`, falling back to `/usr/lib/os-release`
+/// when the former is absent (per `os-release(5)`).
+///
+/// The one reader for every caller that builds a package-manager plan or an
+/// install hint (`apt`, `dnf`, `zypper`, ...): those commands run against the
+/// real machine, so a simulated host root (see [`host_path`]) must not choose
+/// the distro they are written for. Deliberately not routed through
+/// [`host_path`] for that reason. The descriptive distro name and id that
+/// `examine` reports come from [`read_os_release`] with [`host_path_for_str`]
+/// instead, and do follow a simulated root.
+///
+/// Reads the same files on every platform; off Linux they are simply absent.
+#[must_use]
+pub fn real_os_release() -> OsRelease {
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(path) = std::env::var_os(TEST_OS_RELEASE_ENV).filter(|path| !path.is_empty()) {
+        return read_os_release(|_| PathBuf::from(&path));
+    }
+    read_os_release(identity_path_for_str)
 }
 
 #[cfg(feature = "e2e-test-hooks")]

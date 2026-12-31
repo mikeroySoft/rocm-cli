@@ -53,6 +53,9 @@ pub trait GpuCollector: Send + Sync {
 /// A discovered serving process or container.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveredService {
+    /// True only for discovery from a managed-service registry record.
+    /// External protocol and container discovery do not grant lifecycle control.
+    pub managed: bool,
     pub container_id: String,
     pub container_name: String,
     pub model_name: String,
@@ -65,6 +68,11 @@ pub struct DiscoveredService {
     /// quantization was passed (the closest signal vLLM exposes). `dtype`
     /// retains the `--dtype`-only value independently.
     pub quantization: Option<String>,
+    /// The ROCm version pinned for the instance's GPU backend, from the
+    /// managed-service record, when the engine reported one. Shown beside the
+    /// instance so a backend that fell back to another ROCm version than the
+    /// active runtime's is not read as the runtime.
+    pub backend_rocm_version: Option<String>,
     pub launch_args: Vec<String>,
     pub env_vars: std::collections::BTreeMap<String, String>,
     pub pid: u32,
@@ -99,12 +107,15 @@ pub struct InstanceSample {
     /// Cumulative vLLM `time_to_first_token_seconds_sum` / `_count` histogram
     /// readings at scrape time. The runner windows successive readings into
     /// `Instance.ttft_ms` (Δsum/Δcount × 1000), mirroring the `gen_tps` path;
-    /// these raw cumulative values are not stored on `Instance`. `None` for
-    /// engines that don't expose the histogram.
+    /// these raw cumulative values are not stored on `Instance`. Lemonade
+    /// `/api/v1/stats` holds only its last request, carried as one observation
+    /// (`_count` = 1) and never differenced. `None` for engines that don't expose
+    /// the figure.
     pub ttft_sum_s: Option<f64>,
     pub ttft_count: Option<f64>,
-    /// Cumulative vLLM `time_per_output_token_seconds_sum` / `_count` histogram
-    /// readings; windowed into `Instance.tpot_ms` the same way.
+    /// Cumulative vLLM `inter_token_latency_seconds_sum` / `_count` histogram
+    /// readings (the legacy `time_per_output_token_seconds` pair on older
+    /// vLLM); windowed into `Instance.tpot_ms` the same way.
     pub tpot_sum_s: Option<f64>,
     pub tpot_count: Option<f64>,
 }
@@ -136,6 +147,7 @@ pub fn merge_instance(
     vram_total_mb: u64,
 ) -> Instance {
     Instance {
+        managed: svc.managed,
         container_id: svc.container_id.clone(),
         container_name: svc.container_name.clone(),
         status: svc.status,
@@ -143,6 +155,7 @@ pub fn merge_instance(
         gpu_ids: svc.gpu_ids.clone(),
         partition_info: None,
         quantization: svc.quantization.clone(),
+        backend_rocm_version: svc.backend_rocm_version.clone(),
         tensor_parallel_size: svc.tensor_parallel_size,
         port: svc.port,
         vram_used_mb,
@@ -158,11 +171,15 @@ pub fn merge_instance(
         // Freshness provenance: unknown at merge time; set by the runner when
         // a counter-rate delta is computed.
         gen_tps_observation: None,
+        gen_tps_last_request: false,
         tokens_per_watt: None,
+        power_w: None,
         // Derived at the runner by windowing the sample's cumulative histogram
         // readings (mirrors gen_tps); left None at merge time.
         ttft_ms: None,
+        ttft_observation: None,
         tpot_ms: None,
+        tpot_observation: None,
         launch_args: svc.launch_args.clone(),
         env_vars: svc.env_vars.clone(),
         log_file: svc.log_file.clone(),
@@ -174,6 +191,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn merge_instance_preserves_explicit_ownership() {
+        assert!(!DiscoveredService::default().managed);
+        for managed in [false, true] {
+            let svc = DiscoveredService {
+                managed,
+                container_id: "lemonade-misleading-id".into(),
+                ..Default::default()
+            };
+            let inst = merge_instance(&svc, &InstanceSample::default(), 0, 0);
+            assert_eq!(inst.managed, managed);
+        }
+    }
+
+    #[test]
     fn merge_instance_propagates_quantization() {
         let svc = DiscoveredService {
             quantization: Some("fp8".into()),
@@ -181,6 +212,23 @@ mod tests {
         };
         let inst = merge_instance(&svc, &InstanceSample::default(), 0, 0);
         assert_eq!(inst.quantization.as_deref(), Some("fp8"));
+    }
+
+    #[test]
+    fn merge_instance_propagates_the_backend_rocm_version() {
+        let svc = DiscoveredService {
+            backend_rocm_version: Some("7.13.0".into()),
+            ..Default::default()
+        };
+        let inst = merge_instance(&svc, &InstanceSample::default(), 0, 0);
+        assert_eq!(inst.backend_rocm_version.as_deref(), Some("7.13.0"));
+        let none = merge_instance(
+            &DiscoveredService::default(),
+            &InstanceSample::default(),
+            0,
+            0,
+        );
+        assert_eq!(none.backend_rocm_version, None);
     }
 
     #[test]

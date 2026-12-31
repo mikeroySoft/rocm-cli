@@ -5,14 +5,20 @@
 //! Guard the first-party crate dependency graph against undeclared layering
 //! edges.
 //!
-//! `rocm-cli`'s workspace has three layering invariants that are otherwise
-//! enforced and documented nowhere else in the repo:
+//! `rocm-cli`'s workspace has three layering invariants, enforced here:
 //!
 //! 1. `rocmd` must never depend on `rocm` (the reverse holds: `rocm` depends
 //!    on `rocmd` for the in-process `rocm daemon` foreground path).
 //! 2. `rocm-dash-core` must have no first-party dependencies — it is a pure
 //!    leaf crate other subsystems build on.
 //! 3. `rocm-dash-tui` must not depend on `rocm-core`.
+//!
+//! Invariant 3 binds the presentation layer only. `rocm-dash-collectors` *does*
+//! depend on `rocm-core` (EAI-8457): it spawns `amd-smi` for the dashboard's
+//! GPU metrics and gates that spawn on `rocm_core::amd_smi_preflight_passes`
+//! rather than restating the `/dev/kfd` rule and its bounded open. A second
+//! copy of that rule would be free to drift from the gate it belongs to. The
+//! TUI keeps the stricter rule.
 //!
 //! A literal cycle check would be a no-op: Cargo's resolver already rejects
 //! dependency cycles among normal/build dependencies. The value here is
@@ -23,7 +29,7 @@
 //! [`ALLOWLIST`] fails, and so does an [`ALLOWLIST`] entry with no
 //! matching edge — a removed dependency must have its entry removed too,
 //! or it could be silently reintroduced later without the review this
-//! guard exists to force. This file is the only written record of these
+//! guard exists to force. This file is the source of truth for these
 //! rules; keep this comment and [`ALLOWLIST`] in sync with reality.
 //!
 //! Dev-dependencies are exempt: Cargo permits dev-dependency cycles (e.g.
@@ -47,6 +53,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("rocm", "rocm-dash-core"),
     ("rocm", "rocm-dash-daemon"),
     ("rocm", "rocm-dash-tui"),
+    ("rocm", "rocm-engine-aim"),
     ("rocm", "rocm-engine-lemonade"),
     ("rocm", "rocm-engine-protocol"),
     ("rocm", "rocmd"),
@@ -54,11 +61,14 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("rocmd", "rocm-core"),
     ("rocmd", "rocm-engine-protocol"),
     ("rocm-engine-protocol", "rocm-core"),
+    ("rocm-dash-collectors", "rocm-core"),
     ("rocm-dash-collectors", "rocm-dash-core"),
     ("rocm-dash-daemon", "rocm-dash-core"),
     ("rocm-dash-daemon", "rocm-dash-collectors"),
+    ("rocm-dash-tui", "rocm-dash-collectors"),
     ("rocm-dash-tui", "rocm-dash-core"),
-    ("rocm-dash-tui", "rocm-deps"),
+    ("rocm-engine-aim", "rocm-core"),
+    ("rocm-engine-aim", "rocm-engine-protocol"),
     ("rocm-engine-lemonade", "rocm-core"),
     ("rocm-engine-lemonade", "rocm-deps"),
     ("rocm-engine-lemonade", "rocm-engine-protocol"),
@@ -66,6 +76,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("rocm-engine-vllm", "rocm-engine-protocol"),
     ("xtask", "e2e-report"),
     ("xtask", "rocm-core"),
+    ("xtask", "rocm-deps"),
     ("e2e-cucumber", "e2e-report"),
 ];
 

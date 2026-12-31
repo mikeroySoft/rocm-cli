@@ -9,12 +9,12 @@
 //! resolve the latest version). The report's update-feed status block is
 //! host-invariant and is what pins the "distinguishes configured from
 //! not-configured feeds" behaviour. Contracts verified against the running Linux
-//! binary (EAI-8072). Mock lane.
+//! binary (EAI-8072).
 //!
-//! Timeout scenarios register a read-only runtime and redirect metadata
-//! connections to an isolated loopback blackhole. The version-ordering
-//! scenarios plant managed runtimes and serve the TheRock catalog from a
-//! loopback server, so all scenarios stay off the network.
+//! update-07 and update-08 do plant managed runtimes, and serve the TheRock
+//! catalog they resolve against from a loopback server, so they stay off the
+//! network too. update-12 and update-13 redirect metadata connections to an
+//! isolated loopback blackhole.
 
 use cucumber::{given, then, when};
 use e2e_cucumber::loopback_http::LoopbackServer;
@@ -145,25 +145,27 @@ async fn check_with_blackholed_metadata(world: &mut E2eWorld, command: String) {
     world.cli_rc = Some(rc);
 }
 
-// Covers the JSON envelope shape only (single line, `runtimes: []`).
+// Covers the JSON document shape only (the whole of stdout is one document,
+// `runtimes: []`).
 // Suppressing wheel-resolution progress output ahead of the JSON contract is
 // a separate concern with no managed runtimes here to trigger it — that's
 // covered by `render_update_json_installs_the_suppression_guard_around_resolution`
-// in `apps/rocm/src/therock.rs`, which exercises a real progress_line call
+// in `apps/rocm/src/therock/update.rs`, which exercises a real progress_line call
 // reachable during resolution.
 #[then("the machine-readable check reports no runtimes to update")]
 async fn json_reports_empty_runtimes(world: &mut E2eWorld) {
     let out = ok_output(world);
-    let mut lines = out.lines();
-    let line = lines
-        .next()
-        .unwrap_or_else(|| panic!("expected a line of JSON on stdout, got empty output"));
+    // Parsing all of stdout as one document is what shows the JSON does not
+    // share stdout with other output.
+    // And the document is indented over several lines, as every other `--json`
+    // command prints it (`rocm update --json` printed one compact line before);
+    // the exact bytes are pinned in `apps/rocm/tests/json_output.rs`.
     assert!(
-        lines.next().is_none(),
-        "expected exactly one stdout line (JSON must not share stdout with other output), got:\n{out}"
+        out.starts_with("{\n  \"runtimes\"") && out.lines().count() > 1,
+        "expected indented JSON over several lines, got:\n{out}"
     );
-    let doc: serde_json::Value = serde_json::from_str(line)
-        .unwrap_or_else(|e| panic!("stdout line is not valid JSON: {e}\nline: {line}"));
+    let doc: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("stdout is not exactly one JSON document: {e}\nstdout: {out}"));
     let runtimes = doc
         .get("runtimes")
         .and_then(serde_json::Value::as_array)
@@ -280,7 +282,7 @@ async fn report_metadata_timeout(world: &mut E2eWorld) {
     );
 }
 
-// ── update-09: version ordering decides the verdict ────────────────
+// ── update-07: version ordering decides the verdict ────────────────
 
 /// The runtime that is a release *ahead* of what the catalog publishes.
 const AHEAD_RUNTIME_KEY: &str = "nightly-tarball-gfx120x-all-7-10-0";
@@ -430,7 +432,7 @@ async fn update_offered_for_behind_runtime(world: &mut E2eWorld) {
     );
 }
 
-// ── update-10: a catalog with nothing newer offers nothing ─────────
+// ── update-08: a catalog with nothing newer offers nothing ─────────
 
 /// Installed as `7.0.0-rc1`; the catalog publishes the normalised `7.0.0rc1`.
 const RESPELLED_RUNTIME_KEY: &str = "nightly-tarball-gfx120x-all-7-0-0-rc1";

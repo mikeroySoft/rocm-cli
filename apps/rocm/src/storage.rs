@@ -4,115 +4,45 @@
 
 //! `rocm storage` command handlers.
 //!
-//! Every SDK install that resolves a new version gets its own multi-gigabyte
-//! runtime folder (`runtime_key()` folds the version into the key), and nothing
-//! ever removed the old ones. This module adds the two missing halves: a
-//! read-only report of what is on disk, and a bounded, heavily guarded way to
-//! reclaim the space.
+//! An SDK install that resolves a new version gets its own multi-gigabyte
+//! runtime folder (`runtime_key()` folds the version into the key), so old ones
+//! accumulate. This module provides a read-only report of what is on disk and a
+//! bounded, heavily guarded way to reclaim the space.
 //!
-//! The removal path deliberately owns no deletion logic of its own. Runtime
-//! removal delegates to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
+//! Runtime removal deliberately owns no deletion logic of its own: it delegates
+//! to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
 //! config/marker cleanup stays in one place, and the guard that decides whether
 //! a folder may be touched at all is the existing
-//! [`crate::should_remove_runtime_install_root`]. What lives here is only the
-//! *selection* policy — which is exactly the part that needs to be conservative,
-//! because prune acts on a set the user never enumerated.
+//! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives
+//! here for runtimes is the *selection* policy, the part that needs to be
+//! conservative because prune acts on a set the user never enumerated.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, runtime_install_root_is_protected};
+use rocm_core::confirm::ask_yes_no;
+use rocm_core::{
+    AppPaths, RocmCliConfig, format_bytes, interactive_terminal, require_yes_or_interactive_with,
+};
 use serde::Serialize;
 
+use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
+use crate::disk_usage::{Measurement, measure_path};
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
-use crate::{
-    StorageCommand, UninstallPlan, UninstallPlanEntry, confirm_uninstall, format_bytes,
-    remove_path, therock,
-};
+use crate::service_hints::{self, PruneHint};
+use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, proceed_question, remove_path};
+use crate::{StorageCommand, therock};
 
 /// Recent installs kept per retention bucket by default (see
 /// [`retention_group`]): the one in use plus one rollback target. This is the
 /// natural floor rather than a tuned value — see the maintainer question in the
 /// pull request description.
 pub(crate) const DEFAULT_KEEP: usize = 2;
-
-// ---------------------------------------------------------------------------
-// Best-effort directory sizing
-// ---------------------------------------------------------------------------
-
-/// Result of walking one directory tree.
-///
-/// `complete` is false when any entry below the root could not be read. A
-/// partial or failed measurement is never an error: a user who is out of disk
-/// needs the rest of the report more than they need strictness (same tolerant
-/// posture as `prune_old_logs`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Measurement {
-    pub bytes: u64,
-    pub complete: bool,
-}
-
-/// Walk `path` and total the apparent size of every regular file below it.
-///
-/// Symlinks *below* the root are counted as their own (tiny) size and never
-/// followed, so a symlinked-in model folder is not attributed to the runtime
-/// that points at it. The root itself is resolved with `metadata` rather than
-/// `symlink_metadata`: relocating a cache to a bigger disk by symlinking it is
-/// normal, and measuring the link instead of its target reported a multi-gigabyte
-/// cache as a few bytes, marked complete. This also keeps sizing consistent with
-/// the `Path::exists` gates in [`PathUsage::measure`] and [`build_report`],
-/// which follow the link too.
-pub(crate) fn measure_path(path: &Path) -> Measurement {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Measurement {
-            bytes: 0,
-            complete: false,
-        };
-    };
-    if !metadata.is_dir() {
-        return Measurement {
-            bytes: metadata.len(),
-            complete: true,
-        };
-    }
-
-    let mut total = 0_u64;
-    let mut complete = true;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            complete = false;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let Ok(metadata) = entry
-                .metadata()
-                .or_else(|_| entry.path().symlink_metadata())
-            else {
-                complete = false;
-                continue;
-            };
-            if metadata.is_dir() && !metadata.is_symlink() {
-                stack.push(entry.path());
-            } else {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    Measurement {
-        bytes: total,
-        complete,
-    }
-}
 
 /// One measured location in the report.
 #[derive(Debug, Clone, Serialize)]
@@ -143,13 +73,28 @@ impl PathUsage {
         }
     }
 
+    /// `size_bytes` is `None` exactly when the path does not exist
+    /// (`PathUsage::measure`), so that is all a `None` can mean here.
     fn size_text(&self) -> String {
-        match self.size_bytes {
-            None if !self.exists => "not present".to_owned(),
-            None => "unknown size (unreadable)".to_owned(),
-            Some(bytes) if self.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        }
+        self.size_bytes.map_or_else(
+            || "not present".to_owned(),
+            |bytes| size_or_floor(bytes, self.size_complete, "unknown size (unreadable)"),
+        )
+    }
+}
+
+/// A size as a report words it: the total when it was read in full, a floor
+/// when part of the tree could not be, and `unread` when none of it could
+/// (`Measurement::nothing_read`), since "0 B or more" would claim a reading
+/// that never happened.
+fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
+    let measurement = Measurement { bytes, complete };
+    if measurement.nothing_read() {
+        unread.to_owned()
+    } else if complete {
+        format_bytes(bytes)
+    } else {
+        format!("{} or more (part unreadable)", format_bytes(bytes))
     }
 }
 
@@ -327,10 +272,8 @@ pub(crate) fn select_runtimes_to_remove(
     for candidates in groups.values_mut() {
         // Newest first; ties broken by key so the order is deterministic.
         candidates.sort_by(|left, right| {
-            right
-                .installed_at_unix_ms
-                .cmp(&left.installed_at_unix_ms)
-                .then_with(|| left.runtime_key.cmp(&right.runtime_key))
+            crate::runtime_registry::manifest_sort_key(left)
+                .cmp(&crate::runtime_registry::manifest_sort_key(right))
         });
         for (index, manifest) in candidates.iter().enumerate() {
             if index < keep {
@@ -369,10 +312,94 @@ pub(crate) struct RuntimeUsage {
     pub hold_reason: Option<HoldReason>,
 }
 
+/// Whether Lemonade's install record points at a tree.
+///
+/// `Unused` means unused right now: the record points at another tree that
+/// really holds an install. It says nothing about the future. Lemonade installs
+/// into the active ROCm install's folder, so a copy inside a registered ROCm
+/// install is reused the moment that install becomes active, and only the data
+/// folder's copy, which no ROCm install owns, is ever offered as reclaimable. A
+/// record that names a folder with nothing in it, or that cannot be read, leaves
+/// it unknown which copy works, so no tree is called unused. In every case the
+/// advice must not tell a user to delete a copy that a later serve would reuse,
+/// which would force a reinstall of roughly 25 GiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EngineInstallStatus {
+    /// The install record points here, and the install is there.
+    InUse,
+    /// The record points at another tree that holds an install, so nothing uses
+    /// this one.
+    Unused,
+    /// The record names a folder that holds no install, so no copy is in use.
+    RecordWithoutInstall,
+    /// A record exists but could not be read, so it is not known which copy is
+    /// in use.
+    RecordUnreadable,
+    /// Lemonade has no install record at all.
+    NotRecorded,
+}
+
+/// Decide a tree's status from the install record.
+fn classify_engine_install(
+    record: &rocm_engine_lemonade::InstallRecord,
+    tree: &Path,
+) -> EngineInstallStatus {
+    use rocm_engine_lemonade::InstallRecord;
+    match record {
+        InstallRecord::NotRecorded => EngineInstallStatus::NotRecorded,
+        InstallRecord::Unreadable(_) => EngineInstallStatus::RecordUnreadable,
+        InstallRecord::Recorded {
+            holds_install: false,
+            ..
+        } => EngineInstallStatus::RecordWithoutInstall,
+        InstallRecord::Recorded { runtime_dir, .. }
+            if rocm_core::runtime_path_is_same_or_inside(runtime_dir, tree) =>
+        {
+            EngineInstallStatus::InUse
+        }
+        InstallRecord::Recorded { .. } => EngineInstallStatus::Unused,
+    }
+}
+
+/// One Lemonade install tree found on disk.
+///
+/// A self-managed engine installs into the active ROCm runtime's own folder
+/// when one is active, and into the data folder otherwise, so the same host
+/// can carry a full copy in each. Before this row existed the only trace of a
+/// second copy was a larger runtime size and data-folder total.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct EngineInstallUsage {
+    pub engine: String,
+    pub path: PathBuf,
+    /// The runtime whose folder holds this tree, `None` for the data folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_key: Option<String>,
+    pub size_bytes: u64,
+    pub size_complete: bool,
+    pub status: EngineInstallStatus,
+    /// Whether the report offers this copy for deletion: unused right now and
+    /// not inside a registered ROCm install, where it would be reused when that
+    /// install becomes active.
+    pub reclaimable: bool,
+    /// Why the status could not be decided, for the two record-problem states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_note: Option<String>,
+    /// Whether `rocm runtimes uninstall` deletes this tree along with its
+    /// runtime. Decided by the same rule uninstall applies
+    /// (`should_remove_runtime_install_root`): an external or imported runtime
+    /// is only unregistered, so its Lemonade copy stays. `false` for the data
+    /// folder's tree, which belongs to no runtime.
+    pub removed_with_runtime: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StorageReport {
     pub runtimes: Vec<RuntimeUsage>,
     pub runtimes_total_bytes: u64,
+    /// Engine installs ROCm CLI made. A tree inside a runtime folder is also
+    /// part of that runtime's size above.
+    pub engines: Vec<EngineInstallUsage>,
     pub rocm_cli: Vec<PathUsage>,
     /// Caches ROCm CLI uses but does not own. Reported, never deleted.
     pub shared_with_other_tools: Vec<PathUsage>,
@@ -411,11 +438,96 @@ fn shared_uv_cache_dir() -> Option<PathBuf> {
 /// Best guess at the shared Hugging Face cache. Model weights are large, slow
 /// to refetch, sometimes gated, and often the user's own — reported only.
 fn shared_model_cache_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("HF_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(value).join("hub"));
-    }
-    let home = rocm_core::runtime_home_dir()?;
-    Some(home.join(".cache").join("huggingface"))
+    model_cache_dir_from(std::env::var_os("HF_HOME"), rocm_core::runtime_home_dir)
+}
+
+/// Hugging Face keeps downloaded models in the `hub` folder of its home, whether
+/// that home is `HF_HOME` or the default `~/.cache/huggingface`. The same layout
+/// as `rocm uninstall`'s cache lookup in `uninstall_plan.rs`.
+fn model_cache_dir_from(
+    hf_home: Option<std::ffi::OsString>,
+    home_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hf_home = match hf_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir()?.join(".cache").join("huggingface"),
+    };
+    Some(hf_home.join("hub"))
+}
+
+/// Every Lemonade tree ROCm CLI could have installed: the data folder's, and
+/// one per registered runtime (where it goes while that runtime is active).
+/// Only the install parts are measured (`install_tree_dirs`), not the record,
+/// logs and server state that share the data folder's tree.
+fn lemonade_install_usages(
+    paths: &AppPaths,
+    manifests: &[therock::InstalledRuntimeManifest],
+) -> Vec<EngineInstallUsage> {
+    let record = rocm_engine_lemonade::install_record(paths);
+    let record_note = match &record {
+        rocm_engine_lemonade::InstallRecord::Unreadable(error) => Some(format!(
+            "Lemonade's install record could not be read ({error}), so it is not known which copy is in use"
+        )),
+        rocm_engine_lemonade::InstallRecord::Recorded {
+            runtime_dir,
+            holds_install: false,
+        } => Some(format!(
+            "Lemonade's install record names {}, which holds no install, so no copy is in use",
+            runtime_dir.display()
+        )),
+        _ => None,
+    };
+    let candidates = std::iter::once((
+        None,
+        rocm_engine_lemonade::install_tree_root(paths, None),
+        false,
+    ))
+    .chain(manifests.iter().map(|manifest| {
+        (
+            Some(manifest.runtime_key.clone()),
+            rocm_engine_lemonade::install_tree_root(
+                paths,
+                Some(&manifest.install_root.join("engines")),
+            ),
+            should_remove_runtime_install_root(manifest)
+                .is_ok_and(InstallRootDecision::should_remove),
+        )
+    }));
+    candidates
+        .filter_map(|(runtime_key, path, removed_with_runtime)| {
+            let parts = rocm_engine_lemonade::install_tree_dirs(&path);
+            let present = parts
+                .iter()
+                .filter(|part| part.exists())
+                .collect::<Vec<_>>();
+            if present.is_empty() {
+                return None;
+            }
+            let (size_bytes, size_complete) =
+                present
+                    .iter()
+                    .fold((0_u64, true), |(bytes, complete), part| {
+                        let measured = measure_path(part);
+                        (
+                            bytes.saturating_add(measured.bytes),
+                            complete && measured.complete,
+                        )
+                    });
+            let status = classify_engine_install(&record, &path);
+            let reclaimable = status == EngineInstallStatus::Unused && runtime_key.is_none();
+            Some(EngineInstallUsage {
+                engine: "lemonade".to_owned(),
+                path,
+                runtime_key,
+                size_bytes,
+                size_complete,
+                status,
+                reclaimable,
+                record_note: record_note.clone(),
+                removed_with_runtime,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<StorageReport> {
@@ -483,7 +595,7 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         // `<service_id>.log` beside the manifest. `ManagedServiceRecord::new`
         // only *computes* that path (via `AppPaths::service_log_path`) - it
         // writes nothing. The file is created by the launch site,
-        // `spawn_managed_engine_child` (in `service_launch.rs`) for
+        // `spawn_managed_engine_child` (in `service_launch/spawn.rs`) for
         // `rocm serve --managed` and `supervise_service` in `rocmd` on the
         // supervised/recovery path. What *fills* it differs by platform, so the
         // redirect cannot be stated unqualified: `supervise_service` redirects
@@ -501,10 +613,11 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         PathUsage::measure(
             "local server records",
             paths.services_dir(),
-            Some(
-                "one record plus the engine log per local server launch, kept after it stops; list them with `rocm services list --all`, reclaim the space with `rocm services prune`"
-                    .to_owned(),
-            ),
+            Some(format!(
+                "one record plus the engine log per local server launch, kept after it stops; list them with `{}`, reclaim the space with `{}`",
+                service_hints::services_list_all_hint(),
+                service_hints::services_prune_hint(PruneHint::Plain)
+            )),
         ),
     ];
 
@@ -527,13 +640,19 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         shared_with_other_tools.push(PathUsage::measure(
             "Hugging Face model cache",
             path,
-            Some("shared with other tools; ROCm CLI never removes it".to_owned()),
+            Some(
+                "the hub folder of Hugging Face's home (HF_HOME if set, otherwise ~/.cache/huggingface); shared with other tools; ROCm CLI never removes it"
+                    .to_owned(),
+            ),
         ));
     }
+
+    let engines = lemonade_install_usages(paths, &manifests);
 
     Ok(StorageReport {
         runtimes,
         runtimes_total_bytes,
+        engines,
         rocm_cli,
         shared_with_other_tools,
     })
@@ -548,11 +667,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for runtime in &report.runtimes {
-        let size = match runtime.size_bytes {
-            None => "unknown size (folder missing or unreadable)".to_owned(),
-            Some(bytes) if runtime.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        };
+        let unread = "unknown size (folder missing or unreadable)";
+        let size = runtime.size_bytes.map_or_else(
+            || unread.to_owned(),
+            |bytes| size_or_floor(bytes, runtime.size_complete, unread),
+        );
         let _ = writeln!(
             output,
             "  - {} version={} {size}",
@@ -578,6 +697,63 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         "  total: {}",
         format_bytes(report.runtimes_total_bytes)
     );
+
+    let _ = writeln!(output);
+    let _ = writeln!(output, "Engine installs:");
+    if report.engines.is_empty() {
+        let _ = writeln!(output, "  none");
+    }
+    for usage in &report.engines {
+        let size = size_or_floor(
+            usage.size_bytes,
+            usage.size_complete,
+            "unknown size (unreadable)",
+        );
+        let location = usage.runtime_key.as_deref().map_or_else(
+            || "data folder".to_owned(),
+            |key| format!("inside ROCm install {key}"),
+        );
+        let _ = writeln!(
+            output,
+            "  - {} ({location}): {size} ({})",
+            usage.engine,
+            usage.path.display()
+        );
+        let status = match usage.status {
+            EngineInstallStatus::InUse => "in use",
+            EngineInstallStatus::Unused => "not used right now; Lemonade runs from another install",
+            EngineInstallStatus::RecordWithoutInstall => {
+                "not known to be used; the install record names a folder with no install"
+            }
+            EngineInstallStatus::RecordUnreadable => {
+                "not known to be used; the install record could not be read"
+            }
+            EngineInstallStatus::NotRecorded => "not recorded as installed",
+        };
+        let _ = writeln!(output, "      status: {status}");
+        if usage.reclaimable {
+            let _ = writeln!(
+                output,
+                "      note: reclaimable; Lemonade installs into the active ROCm install's folder, so this copy is only used while no ROCm install is active. Nothing removes it automatically: delete its runtime, downloads and extract folders, and the runtime.staging and runtime.previous folders if an interrupted reinstall left them, to free the space"
+            );
+        } else if usage.status == EngineInstallStatus::Unused {
+            let _ = writeln!(
+                output,
+                "      note: reused if this ROCm install becomes the active one; not marked reclaimable"
+            );
+        }
+        if let Some(note) = usage.record_note.as_deref() {
+            let _ = writeln!(output, "      note: {note}; not marked reclaimable");
+        }
+        if usage.runtime_key.is_some() {
+            let note = if usage.removed_with_runtime {
+                "also counted in that ROCm install's size above, and removed with it"
+            } else {
+                "also counted in that ROCm install's size above; ROCm CLI does not delete that install's folder (external or imported), so uninstalling it leaves this copy"
+            };
+            let _ = writeln!(output, "      note: {note}");
+        }
+    }
 
     let _ = writeln!(output);
     let _ = writeln!(output, "ROCm CLI folders:");
@@ -620,6 +796,12 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
     output
 }
 
+impl JsonOrText for StorageReport {
+    fn render_text(&self) -> String {
+        render_report(self)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prune plan
 // ---------------------------------------------------------------------------
@@ -631,6 +813,8 @@ pub(crate) struct PruneEntry {
     pub version: String,
     pub install_root: PathBuf,
     pub size_bytes: u64,
+    /// The ComfyUI inside the folder, which goes with it.
+    pub comfyui: Option<crate::comfyui::InstalledInside>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -666,15 +850,16 @@ pub(crate) fn build_prune_plan(
         // Belt and braces on top of `should_remove_runtime_install_root`: prune
         // acts on a set the user never typed out, so a runtime whose folder sits
         // in a protected system location is refused outright.
-        if runtime_install_root_is_protected(&manifest.install_root) {
+        if let Some(why) = rocm_core::runtime_protected_location(&manifest.install_root) {
             plan.skipped.push(format!(
-                "{runtime_key}: folder {} is in a protected system location",
-                manifest.install_root.display()
+                "{runtime_key}: folder {} is {}, so it is left in place",
+                manifest.install_root.display(),
+                why.describe()
             ));
             continue;
         }
 
-        // The single source of truth for "may ROCm CLI delete this folder?".
+        // The runtime-folder rule for "may ROCm CLI delete this folder?".
         // It refuses read-only and imported records and requires a matching
         // in-tree manifest, and it runs `ensure_runtime_install_root_is_safe_to_remove`.
         match should_remove_runtime_install_root(manifest) {
@@ -699,11 +884,36 @@ pub(crate) fn build_prune_plan(
             }
         }
 
+        // A run record that cannot be read leaves unknown whether the ComfyUI in
+        // the folder runs, and the removal refuses what it cannot tell, so the
+        // install is left out of the plan with the reason instead of failing
+        // the removal that follows the confirmation.
+        let comfyui = match crate::comfyui::installed_inside(paths, manifest) {
+            Ok(comfyui) => comfyui,
+            Err(error) => {
+                plan.skipped.push(format!(
+                    "{runtime_key}: cannot tell whether the ComfyUI in it is running ({error:#}), \
+                     so it is left in place"
+                ));
+                continue;
+            }
+        };
+        if let Some(note) = comfyui
+            .as_ref()
+            .and_then(crate::comfyui::InstalledInside::running_note)
+        {
+            plan.skipped.push(format!(
+                "{runtime_key}: {note}; the install is left in place until then"
+            ));
+            continue;
+        }
+
         plan.remove.push(PruneEntry {
             runtime_key: manifest.runtime_key.clone(),
             version: manifest.version.clone(),
             size_bytes: measure_path(&manifest.install_root).bytes,
             install_root: manifest.install_root.clone(),
+            comfyui,
         });
     }
 
@@ -743,6 +953,11 @@ pub(crate) fn render_prune_plan(plan: &PrunePlan, keep: usize, dry_run: bool) ->
                 format_bytes(entry.size_bytes),
                 entry.install_root.display()
             );
+            if let Some(comfyui) = entry.comfyui.as_ref() {
+                for line in comfyui.plan_lines() {
+                    let _ = writeln!(output, "      comfyui: {line}");
+                }
+            }
         }
     }
     if !plan.skipped.is_empty() {
@@ -817,7 +1032,11 @@ pub(crate) fn build_downloads_plan(paths: &AppPaths) -> UninstallPlan {
                     stack.push(path);
                 } else {
                     found = true;
-                    plan.actions.push(UninstallPlanEntry { kind, path });
+                    plan.actions.push(UninstallPlanEntry {
+                        kind,
+                        path,
+                        planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                    });
                 }
             }
         }
@@ -879,51 +1098,94 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    if yes {
+    approved_with(action, yes, interactive_terminal, |action| {
+        ask_yes_no(&proceed_question(action))
+    })
+}
+
+/// [`approved`] with the terminal probe and the way to ask passed in, so a test
+/// can take either side of the probe and either answer. `confirm` is given
+/// `action`, which is what the question names.
+fn approved_with(
+    action: &str,
+    yes: bool,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    if require_yes_or_interactive_with(yes, action, interactive)? {
         return Ok(true);
     }
-    if !interactive_terminal() {
-        bail!("{action} requires --yes outside an interactive terminal");
+    confirm(action)
+}
+
+/// [`approved`], ending a "no" with a line saying nothing was removed and the
+/// declined status, the status `rocm uninstall` and `rocm runtimes uninstall`
+/// end theirs with. The two `rocm storage` removal verbs go through here, so
+/// neither can end a decline differently from the other.
+fn confirm_removal(action: &str, yes: bool) -> Result<()> {
+    end_unless_approved(approved(action, yes)?)
+}
+
+/// What a removal verb does with the answer: carry on when it was yes, otherwise
+/// say nothing was removed and end with the declined status.
+fn end_unless_approved(approved: bool) -> Result<()> {
+    if approved {
+        return Ok(());
     }
-    confirm_uninstall()
+    println!("nothing was removed");
+    Err(crate::declined())
+}
+
+/// What `rocm storage report` prints, for a caller that hands the output on
+/// instead of printing it: the assistant's in-process read-only commands.
+///
+/// The config is loaded as strictly as [`storage`] loads it, so an unparseable
+/// one is an error here too rather than a report with its runtimes unmarked.
+pub(crate) fn report_output(paths: &AppPaths, json: bool) -> Result<String> {
+    let config = RocmCliConfig::load(paths)?;
+    let report = build_report(paths, &config)?;
+    json_or_text_string(json, &report)
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
-    let paths = AppPaths::discover()?;
+    storage_at(&AppPaths::discover()?, command, confirm_removal)
+}
+
+/// [`storage`] on `paths`, asking for confirmation through `confirm` (the action
+/// and whether `--yes` was given), so a test can answer without a terminal.
+fn storage_at(
+    paths: &AppPaths,
+    command: Option<StorageCommand>,
+    confirm: impl Fn(&str, bool) -> Result<()>,
+) -> Result<()> {
     // Deliberately not `unwrap_or_default()`. `load` already returns the
     // default for an absent file; an *unparseable* file returns an error, and
     // defaulting it away would silently drop the active, previous and default
     // runtime — every force-keep at once — on the one command here that
     // deletes. Failing loudly is the only safe reading of a corrupt config.
-    let mut config = RocmCliConfig::load(&paths)?;
+    let mut config = RocmCliConfig::load(paths)?;
 
     match command.unwrap_or(StorageCommand::Report { json: false }) {
         StorageCommand::Report { json } => {
-            let report = build_report(&paths, &config)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print!("{}", render_report(&report));
-            }
+            let report = build_report(paths, &config)?;
+            print_json_or_text(json, &report)?;
         }
         StorageCommand::RemoveOldInstalls { keep, dry_run, yes } => {
-            let plan = build_prune_plan(&paths, &config, keep)?;
+            let plan = build_prune_plan(paths, &config, keep)?;
             print!("{}", render_prune_plan(&plan, keep, dry_run));
             if plan.remove.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing old ROCm installs", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing old ROCm installs", yes)?;
+            let mut failed: Vec<&str> = Vec::new();
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
                 // terminal meanwhile. Re-check the holds against config as it
                 // is now, immediately before deleting. (The ownership guard is
                 // already re-checked inside `uninstall_runtime`.)
-                let manifests = therock::load_runtime_manifests(&paths)?;
-                let marker = read_active_runtime_marker(&paths);
+                let manifests = therock::load_runtime_manifests(paths)?;
+                let marker = read_active_runtime_marker(paths);
                 let inputs = RetentionInputs::from_config(&config, marker.as_ref());
                 let default_key = resolved_default_runtime_key(&manifests, &inputs);
                 if let Some(manifest) = manifests
@@ -942,9 +1204,33 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                 // only in letter case are distinct installs here, so a lookup
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
-                let result =
-                    crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)
-                        .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
+                //
+                // One entry that cannot be removed (a ComfyUI started in it
+                // since the plan, an I/O error) does not end the batch: the
+                // user confirmed every entry of the plan, so the later ones
+                // are still processed and this one is reported with its
+                // reason. The command then fails, below, so a script sees that
+                // the batch was not fully removed.
+                let result = match crate::runtimes_cmd::uninstall_runtime(
+                    paths,
+                    &mut config,
+                    &entry.runtime_key,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        println!("could not remove {}: {error:#}", entry.runtime_key);
+                        crate::record_cli_audit_event(
+                            paths,
+                            "runtime",
+                            "storage_remove_old_installs",
+                            "warn",
+                            format!("failed runtime_key={}", entry.runtime_key),
+                            None,
+                        );
+                        failed.push(entry.runtime_key.as_str());
+                        continue;
+                    }
+                };
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
                 // registry entry. Reporting the space as reclaimed then would
@@ -959,6 +1245,14 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                         format_bytes(entry.size_bytes),
                         path.display()
                     );
+                    if let Some(line) =
+                        crate::runtimes_cmd::lemonade_record_report_line(&result.lemonade_record)
+                    {
+                        println!("  lemonade: {line}");
+                    }
+                    for line in result.comfyui.report_lines() {
+                        println!("  comfyui: {line}");
+                    }
                 } else {
                     println!(
                         "removed the registry entry for {}, but left its folder {} in place",
@@ -970,7 +1264,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                     );
                 }
                 crate::record_cli_audit_event(
-                    &paths,
+                    paths,
                     "runtime",
                     "storage_remove_old_installs",
                     "info",
@@ -983,25 +1277,30 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                     None,
                 );
             }
+            if !failed.is_empty() {
+                bail!(
+                    "{} of {} old ROCm installs could not be removed: {}",
+                    failed.len(),
+                    plan.remove.len(),
+                    failed.join(", ")
+                );
+            }
             println!("old ROCm installs removed");
         }
         StorageCommand::RemoveDownloads { dry_run, yes } => {
-            let plan = build_downloads_plan(&paths);
+            let plan = build_downloads_plan(paths);
             print!("{}", render_downloads_plan(&plan, dry_run));
             if plan.actions.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing downloaded files", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing downloaded files", yes)?;
             for entry in &plan.actions {
                 remove_path(&entry.path)
                     .with_context(|| format!("failed to remove {}", entry.path.display()))?;
             }
             println!("{} downloaded file(s) removed", plan.actions.len());
             crate::record_cli_audit_event(
-                &paths,
+                paths,
                 "runtime",
                 "storage_remove_downloads",
                 "info",
@@ -1014,8 +1313,143 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "storage_properties.rs"]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{PROCESS_ENV_TEST_LOCK, TestRoot};
+
+    /// [`super::build_report`] with the two caches it shares with other tools
+    /// pinned to empty directories, through `UV_CACHE_DIR` and `HF_HOME`.
+    ///
+    /// The report measures those caches, and the real ones under the home
+    /// directory can hold many gigabytes: walking them made these tests take
+    /// minutes on a slow filesystem, and made what they measured depend on
+    /// the host. Every caller in this module goes through here, under
+    /// `PROCESS_ENV_TEST_LOCK`, the lock the crate's other tests that set
+    /// these variables would take.
+    fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<StorageReport> {
+        with_empty_shared_caches(|| super::build_report(paths, config))?
+    }
+
+    /// Runs `body` with the two shared caches pinned to empty directories, under
+    /// `PROCESS_ENV_TEST_LOCK`: the variables are process-wide, so a test that
+    /// measures them must not run beside one that sets them.
+    fn with_empty_shared_caches<T>(body: impl FnOnce() -> T) -> Result<T> {
+        let caches = TestRoot::new("storage-shared-caches");
+        let _lock = PROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = PinnedEnv::set(&[
+            ("UV_CACHE_DIR", caches.join("uv")),
+            ("HF_HOME", caches.join("huggingface")),
+        ])?;
+        Ok(body())
+    }
+
+    /// `rocm storage report` for the assistant: the text the CLI prints, and the
+    /// JSON when `--json` is given. It used to be refused as "unsupported
+    /// in-process" although both classifiers call it read-only.
+    #[test]
+    fn assistant_storage_report_runs_in_process_as_text_and_json() -> Result<()> {
+        let (_root, paths) = test_paths("assistant-storage-report");
+        let run = |items: &[&str]| {
+            let args: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            crate::chat::run_rocm_read_only_in_process(&paths, &args)
+        };
+
+        with_empty_shared_caches(|| {
+            let text = run(&["storage", "report"]).expect("storage report runs in-process");
+            assert!(
+                text.contains("disk space used by ROCm CLI")
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err(),
+                "not the text form of the storage report:\n{text}"
+            );
+            assert_eq!(
+                run(&["storage"]).expect("bare storage is the report"),
+                text,
+                "`rocm storage` is `rocm storage report`"
+            );
+
+            let json = run(&["storage", "report", "--json"]).expect("the JSON form runs");
+            let document: serde_json::Value =
+                serde_json::from_str(&json).unwrap_or_else(|error| panic!("{error}:\n{json}"));
+            assert!(
+                document["rocm_cli"].is_array() && json.ends_with('\n'),
+                "not the JSON `rocm storage report --json` prints:\n{json}"
+            );
+
+            // The verbs that delete have no arm, and neither does a flag the
+            // report does not have: nothing is guessed at.
+            for items in [
+                &["storage", "remove-downloads"][..],
+                &["storage", "remove-old-installs"],
+                &["storage", "report", "--keep", "2"],
+            ] {
+                let error = run(items).expect_err("not a read-only storage command");
+                assert!(
+                    error.to_string().contains("unsupported in-process"),
+                    "{items:?}: {error:#}"
+                );
+            }
+        })
+    }
+
+    /// The report the assistant gets, through the executor it runs commands with,
+    /// is built from the settings as strictly as the command builds it: a settings
+    /// file that does not parse is an error naming the repair, not a report with
+    /// the runtimes unmarked.
+    #[test]
+    fn the_assistants_storage_report_refuses_an_unparseable_config_like_the_command() -> Result<()>
+    {
+        let (_root, paths) = test_paths("assistant-storage-corrupt-config");
+        let config_path = paths.config_path();
+        std::fs::create_dir_all(config_path.parent().expect("settings file has a folder"))?;
+        std::fs::write(&config_path, "{ this is not json")?;
+
+        let args = vec!["storage".to_owned(), "report".to_owned()];
+        let error =
+            with_empty_shared_caches(|| crate::chat::run_rocm_read_only_in_process(&paths, &args))?
+                .expect_err("a corrupt config must be an error");
+
+        assert!(
+            format!("{error:#}").contains("Repair that file"),
+            "not the settings error `rocm storage` gives: {error:#}"
+        );
+        Ok(())
+    }
+
+    /// Variables set to directories it creates, and restored on drop.
+    struct PinnedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn set(vars: &[(&'static str, PathBuf)]) -> Result<Self> {
+            let mut pinned = Self(Vec::new());
+            for (key, dir) in vars {
+                std::fs::create_dir_all(dir)?;
+                pinned.0.push((*key, std::env::var_os(key)));
+                unsafe { std::env::set_var(key, dir) };
+            }
+            Ok(pinned)
+        }
+    }
+
+    impl Drop for PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
 
     fn manifest(
         runtime_key: &str,
@@ -1071,26 +1505,14 @@ mod tests {
         record
     }
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("storage")
-            .join(format!(
-                "rocm-cli-storage-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = std::fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-storage-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
@@ -1399,6 +1821,233 @@ mod tests {
         );
     }
 
+    /// A registry entry whose folder sits in a protected location is left in
+    /// place by prune, and the line says which folder and why.
+    #[test]
+    fn prune_plan_leaves_a_protected_install_folder_and_says_why() -> Result<()> {
+        let (root, paths) = test_paths("prune-protected");
+        let mut old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 64)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 64)?;
+        // In the host's own spelling: the registry entry is read back
+        // normalized, and the line prints it that way.
+        let protected = if cfg!(windows) {
+            PathBuf::from(r"C:\Windows\rocm-cli-prune-test")
+        } else {
+            PathBuf::from("/etc/rocm-cli-prune-test")
+        };
+        old.install_root = protected.clone();
+        std::fs::write(
+            paths
+                .data_dir
+                .join("runtimes")
+                .join("registry")
+                .join("old.json"),
+            serde_json::to_vec_pretty(&old)?,
+        )?;
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        let _ = std::fs::remove_dir_all(root);
+
+        // "Left in place" is held by the plan: prune removes exactly
+        // `plan.remove`, which `prune_removes_the_install_it_named_and_not_a_case_twin_of_it`
+        // shows on disk. A protected system folder cannot be staged in a
+        // sandbox, so this pins the plan and the line together.
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        let expected = format!(
+            "old: folder {} is a protected system location, so it is left in place",
+            protected.display()
+        );
+        assert!(
+            plan.skipped.contains(&expected),
+            "expected `{expected}` in {:?}",
+            plan.skipped
+        );
+        Ok(())
+    }
+
+    /// An old install that holds a ComfyUI is removed with it, user data
+    /// included, so the plan the user confirms names it, and once the folder is
+    /// gone no record of ComfyUI still points into it.
+    #[test]
+    fn prune_names_the_comfyui_inside_an_old_install_and_clears_its_records() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Stopped)?;
+        let app = paths.data_dir.join("apps").join("comfyui");
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        let rendered = render_prune_plan(&plan, 1, false);
+        assert!(
+            rendered.contains(&format!(
+                "      comfyui: its install at {} is inside this runtime folder and would be \
+                 removed with it\n",
+                source.display()
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("your ComfyUI data in "), "{rendered}");
+
+        storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            |_, _| Ok(()),
+        )?;
+
+        assert!(!old.install_root.exists());
+        assert!(!app.join("manifests").join("current.json").exists());
+        assert!(!app.join("state").join("running.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI that runs from an old install keeps the install out of the
+    /// plan, with the command that stops it, instead of failing half way
+    /// through the removal.
+    #[test]
+    fn prune_leaves_an_old_install_while_its_comfyui_runs() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-running");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        let expected = format!("old: ComfyUI is running from {}", source.display());
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with(&expected)
+                && line.contains("Stop it with `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+        // The removal itself refuses too, should the ComfyUI start after the plan.
+        let error =
+            crate::runtimes_cmd::uninstall_runtime(&paths, &mut RocmCliConfig::default(), "old")
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`rocm comfyui stop`"),
+            "{error:#}"
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A run record that cannot be parsed, or read at all, leaves unknown
+    /// whether the ComfyUI in an old install runs, and removing the install
+    /// deletes its data, so the install is left out of the plan with the reason
+    /// rather than listed, and rather than failing the removal after the
+    /// confirmation.
+    #[test]
+    fn prune_leaves_an_old_install_whose_comfyui_run_record_cannot_be_told() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-unknown-run");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+        let run_record = paths
+            .data_dir
+            .join("apps")
+            .join("comfyui")
+            .join("state")
+            .join("running.json");
+
+        // Cannot be parsed.
+        std::fs::write(&run_record, b"{ not json at all")?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("whether that ComfyUI is running is unknown")
+                && line.contains("run `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+
+        // Cannot be read: a folder where the file should be.
+        std::fs::remove_file(&run_record)?;
+        std::fs::create_dir(&run_record)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("cannot tell whether the ComfyUI in it is running")
+                && line.ends_with("so it is left in place")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI started in one planned install after the plan was built, while
+    /// the confirmation waited, makes that one removal refuse. The refusal must
+    /// not end the batch: the later, already confirmed install is still
+    /// removed, the refused one is named with its reason, and the command
+    /// fails so a script sees the batch was not fully removed.
+    #[test]
+    fn one_install_that_cannot_be_removed_does_not_stop_the_rest_of_the_batch() -> Result<()> {
+        let (root, paths) = test_paths("prune-one-fails");
+        let mut installs = vec![
+            install_fixture(&paths, manifest("oldest", "gfx110X-all", "7.9.0", 10), 1024)?,
+            install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 11), 1024)?,
+        ];
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert_eq!(plan.remove.len(), 2, "{:?}", plan.remove);
+        // The first planned install is the one that fails; the second must
+        // still be processed after it.
+        let first_key = plan.remove[0].runtime_key.clone();
+        let first = installs.remove(
+            installs
+                .iter()
+                .position(|install| install.runtime_key == first_key)
+                .expect("the first planned install is a fixture"),
+        );
+        let second = installs.remove(0);
+
+        let start_comfyui_meanwhile = |_: &str, _: bool| {
+            crate::comfyui::plant_for_test(&paths, &first, crate::comfyui::PlantedRun::Running)
+                .map(|_| ())
+        };
+        let result = storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            start_comfyui_meanwhile,
+        );
+
+        let first_left = first.install_root.is_dir();
+        let second_left = second.install_root.is_dir();
+        let message = format!("{:#}", result.as_ref().expect_err("the batch must fail"));
+        let mut stderr = Vec::new();
+        let code = crate::exit_code_reporting_to(result, &mut stderr);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(first_left, "the refused install was removed");
+        assert!(!second_left, "the later install was left behind");
+        assert!(
+            message.contains(&format!(
+                "1 of 2 old ROCm installs could not be removed: {first_key}"
+            )),
+            "{message}"
+        );
+        assert_eq!(code, std::process::ExitCode::from(1));
+        Ok(())
+    }
+
     #[test]
     fn prune_plan_skips_installs_without_a_matching_in_tree_manifest() -> Result<()> {
         let (root, paths) = test_paths("prune-plan");
@@ -1439,6 +2088,92 @@ mod tests {
         Ok(())
     }
 
+    /// A "no" ends both removal verbs as declined, with nothing removed: each
+    /// verb must carry the confirmation's answer out as its own result, which a
+    /// call site that ignored it (and returned success) would not. The answer is
+    /// given by the injected `confirm`, built from the same function the
+    /// command's real confirmation ends with.
+    #[test]
+    fn a_declined_confirmation_ends_both_removal_verbs_as_declined() -> Result<()> {
+        let (root, paths) = test_paths("decline-removals");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        let newer = install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let download = paths.cache_dir.join("therock").join("sdk.tar.gz");
+        std::fs::create_dir_all(download.parent().expect("a download has a parent"))?;
+        std::fs::write(&download, b"tarball")?;
+        let decline = |_: &str, _: bool| end_unless_approved(false);
+        let declined = |result: Result<()>| {
+            let mut stderr = Vec::new();
+            let code = crate::exit_code_reporting_to(result, &mut stderr);
+            (code, stderr)
+        };
+
+        let (old_installs, old_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let (downloads, downloads_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveDownloads {
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let installs_left = newer.install_root.is_dir() && old.install_root.is_dir();
+        let download_left = download.is_file();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(old_installs, std::process::ExitCode::from(5));
+        assert_eq!(downloads, std::process::ExitCode::from(5));
+        assert!(
+            old_stderr.is_empty() && downloads_stderr.is_empty(),
+            "a decline prints no error"
+        );
+        assert!(installs_left, "a declined removal deleted an install");
+        assert!(download_left, "a declined removal deleted a download");
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_to_a_removal_question_is_carried_out_as_its_result() {
+        assert!(end_unless_approved(true).is_ok());
+        let error = end_unless_approved(false).expect_err("a no must end the command");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            crate::exit_code_reporting_to(Err(error), &mut stderr),
+            std::process::ExitCode::from(5)
+        );
+    }
+
+    /// The report once measured `~/.cache/huggingface`, the folder above the one
+    /// Hugging Face downloads into, when `HF_HOME` was unset, while it measured
+    /// `$HF_HOME/hub` when it was set.
+    #[test]
+    fn model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set() {
+        let home = || Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            model_cache_dir_from(None, home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        assert_eq!(
+            model_cache_dir_from(Some("/data/hf".into()), home),
+            Some(PathBuf::from("/data/hf/hub"))
+        );
+        // An empty `HF_HOME` is the unset case, not a folder named by nothing.
+        assert_eq!(
+            model_cache_dir_from(Some(std::ffi::OsString::new()), home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        // No home folder and no `HF_HOME`: there is no cache to name.
+        assert_eq!(model_cache_dir_from(None, || None), None);
+    }
+
     #[test]
     fn report_lists_install_sizes_and_labels_shared_caches() -> Result<()> {
         let (root, paths) = test_paths("report");
@@ -1463,6 +2198,299 @@ mod tests {
         assert!(rendered.contains("status: in use"));
         assert!(rendered.contains("Shared with other tools (never removed by ROCm CLI):"));
         assert!(rendered.contains("downloaded models"));
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// The release-test layout (ROCMAI-825): Lemonade installed into the data
+    /// folder, then a runtime activated and `rocm serve` installing a second full
+    /// copy inside it, with the record now pointing at the second. Both trees
+    /// must be listed with their sizes, and the data folder's flagged as unused.
+    #[test]
+    fn report_lists_both_lemonade_installs_and_flags_the_unused_one() -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade");
+        let runtime = install_fixture(&paths, manifest("in-use", "gfx1151", "7.14.1", 20), 4096)?;
+        let base = rocm_engine_lemonade::install_tree_root(&paths, None);
+        let per_runtime = rocm_engine_lemonade::install_tree_root(
+            &paths,
+            Some(&runtime.install_root.join("engines")),
+        );
+        crate::test_support::plant_lemonade_tree(&base, 3000)?;
+        crate::test_support::plant_lemonade_tree(&per_runtime, 5000)?;
+        crate::test_support::record_lemonade_install(&paths, &per_runtime)?;
+        // Record, logs and server state share the data folder's tree; they are
+        // not part of the install and must not be counted as reclaimable.
+        std::fs::create_dir_all(base.join("state"))?;
+        std::fs::write(base.join("state").join("big.log"), vec![0_u8; 100_000])?;
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        assert_eq!(report.engines.len(), 2, "{:?}", report.engines);
+        let base_row = &report.engines[0];
+        assert_eq!(base_row.path, base);
+        assert_eq!(base_row.runtime_key, None);
+        assert_eq!(base_row.status, EngineInstallStatus::Unused);
+        assert!(base_row.size_bytes >= 3000 && base_row.size_bytes < 100_000);
+        let runtime_row = &report.engines[1];
+        assert_eq!(runtime_row.path, per_runtime);
+        assert_eq!(runtime_row.runtime_key.as_deref(), Some("in-use"));
+        assert_eq!(runtime_row.status, EngineInstallStatus::InUse);
+        assert!(runtime_row.size_bytes >= 5000);
+
+        let rendered = render_report(&report);
+        assert!(
+            rendered.contains("- lemonade (data folder): "),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("status: not used right now; Lemonade runs from another install"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "- lemonade (inside ROCm install in-use): {} ({})",
+                format_bytes(runtime_row.size_bytes),
+                per_runtime.display()
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("note: reclaimable"), "{rendered}");
+        assert!(base_row.reclaimable && !runtime_row.reclaimable);
+        assert!(
+            rendered
+                .contains("also counted in that ROCm install's size above, and removed with it"),
+            "a runtime ROCm CLI owns is deleted with its copy:\n{rendered}"
+        );
+
+        // With no record at all, nothing is called unused: the next install may
+        // well reuse a current tree.
+        std::fs::remove_file(paths.engine_manifests_dir("lemonade").join("runtime.json"))?;
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+        assert!(
+            report
+                .engines
+                .iter()
+                .all(|row| row.status == EngineInstallStatus::NotRecorded)
+        );
+        assert!(!render_report(&report).contains("note: reclaimable"));
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// Two registered runtimes that each hold a Lemonade copy, with the record
+    /// pointing at one. The other copy is unused right now but is reused as soon
+    /// as its runtime becomes active, so it must not be offered for deletion:
+    /// following that advice would force a ~25 GiB reinstall. Only the data
+    /// folder's copy, which no runtime owns, is reclaimable.
+    #[test]
+    fn a_copy_inside_another_registered_runtime_is_not_offered_for_deletion() -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade-two-runtimes");
+        let active = install_fixture(&paths, manifest("active", "gfx1151", "7.14.1", 20), 4096)?;
+        let idle = install_fixture(&paths, manifest("idle", "gfx1151", "7.13.0", 10), 4096)?;
+        let base = rocm_engine_lemonade::install_tree_root(&paths, None);
+        let tree_of = |runtime: &therock::InstalledRuntimeManifest| {
+            rocm_engine_lemonade::install_tree_root(
+                &paths,
+                Some(&runtime.install_root.join("engines")),
+            )
+        };
+        crate::test_support::plant_lemonade_tree(&base, 3000)?;
+        crate::test_support::plant_lemonade_tree(&tree_of(&active), 5000)?;
+        crate::test_support::plant_lemonade_tree(&tree_of(&idle), 6000)?;
+        crate::test_support::record_lemonade_install(&paths, &tree_of(&active))?;
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        let row = |runtime_key: Option<&str>| {
+            report
+                .engines
+                .iter()
+                .find(|row| row.runtime_key.as_deref() == runtime_key)
+                .expect("the copy is listed")
+        };
+        assert_eq!(row(Some("active")).status, EngineInstallStatus::InUse);
+        assert_eq!(row(Some("idle")).status, EngineInstallStatus::Unused);
+        assert!(
+            !row(Some("idle")).reclaimable,
+            "reused when `idle` is activated"
+        );
+        assert!(
+            row(None).reclaimable,
+            "no runtime owns the data folder's copy"
+        );
+        let rendered = render_report(&report);
+        assert_eq!(
+            rendered.matches("note: reclaimable").count(),
+            1,
+            "only the data folder's copy is offered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "note: reused if this ROCm install becomes the active one; not marked reclaimable"
+            ),
+            "{rendered}"
+        );
+        // Reporting only: every copy is still on disk.
+        assert!(tree_of(&idle).join("runtime").exists() && base.join("runtime").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A record that names a runtime folder holding no install (a runtime
+    /// uninstalled by a build that left the record behind) means nothing is in
+    /// use. The surviving data-folder copy is then the only one a later serve can
+    /// reuse, so the report must not call it unused or reclaimable: following that
+    /// advice would force a reinstall of roughly 25 GiB.
+    #[test]
+    fn a_record_naming_a_folder_with_no_install_does_not_make_the_survivor_reclaimable()
+    -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade-dangling");
+        let base = rocm_engine_lemonade::install_tree_root(&paths, None);
+        crate::test_support::plant_lemonade_tree(&base, 3000)?;
+        let gone = paths
+            .data_dir
+            .join("runtimes")
+            .join("wheel")
+            .join("removed");
+        crate::test_support::record_lemonade_install(
+            &paths,
+            &gone.join("engines").join("lemonade"),
+        )?;
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        assert_eq!(report.engines.len(), 1, "{:?}", report.engines);
+        let row = &report.engines[0];
+        assert_eq!(row.status, EngineInstallStatus::RecordWithoutInstall);
+        let rendered = render_report(&report);
+        assert!(!rendered.contains("note: reclaimable"), "{rendered}");
+        assert!(!rendered.contains("status: not used"), "{rendered}");
+        assert!(
+            rendered.contains("install record names a folder with no install"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("holds no install, so no copy is in use; not marked reclaimable")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// An unparseable record says nothing about which copy works, so it is not
+    /// "no record" and no copy is called unused.
+    #[test]
+    fn an_unreadable_record_leaves_every_copy_unmarked() -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade-unreadable");
+        let base = rocm_engine_lemonade::install_tree_root(&paths, None);
+        crate::test_support::plant_lemonade_tree(&base, 3000)?;
+        let record = paths.engine_manifests_dir("lemonade").join("runtime.json");
+        std::fs::create_dir_all(record.parent().expect("record has a parent"))?;
+        std::fs::write(&record, b"{ not json")?;
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        assert_eq!(
+            report.engines[0].status,
+            EngineInstallStatus::RecordUnreadable
+        );
+        let rendered = render_report(&report);
+        assert!(!rendered.contains("note: reclaimable"), "{rendered}");
+        assert!(rendered.contains("could not be read"), "{rendered}");
+        assert!(
+            !rendered.contains("not recorded as installed"),
+            "{rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// The status rule on its own, over every record state and tree position.
+    #[test]
+    fn engine_install_status_follows_the_record() {
+        use rocm_engine_lemonade::InstallRecord;
+        let tree = PathBuf::from("data").join("engines").join("lemonade");
+        let inside = InstallRecord::Recorded {
+            runtime_dir: tree.join("runtime"),
+            holds_install: true,
+        };
+        let elsewhere = InstallRecord::Recorded {
+            runtime_dir: PathBuf::from("elsewhere").join("runtime"),
+            holds_install: true,
+        };
+        let empty = InstallRecord::Recorded {
+            runtime_dir: PathBuf::from("elsewhere").join("runtime"),
+            holds_install: false,
+        };
+        assert_eq!(
+            classify_engine_install(&inside, &tree),
+            EngineInstallStatus::InUse
+        );
+        assert_eq!(
+            classify_engine_install(&elsewhere, &tree),
+            EngineInstallStatus::Unused
+        );
+        assert_eq!(
+            classify_engine_install(&empty, &tree),
+            EngineInstallStatus::RecordWithoutInstall
+        );
+        // A record at this tree whose server binary is gone is not "in use".
+        let hollow = InstallRecord::Recorded {
+            runtime_dir: tree.join("runtime"),
+            holds_install: false,
+        };
+        assert_eq!(
+            classify_engine_install(&hollow, &tree),
+            EngineInstallStatus::RecordWithoutInstall
+        );
+        assert_eq!(
+            classify_engine_install(&InstallRecord::Unreadable("x".to_owned()), &tree),
+            EngineInstallStatus::RecordUnreadable
+        );
+        assert_eq!(
+            classify_engine_install(&InstallRecord::NotRecorded, &tree),
+            EngineInstallStatus::NotRecorded
+        );
+    }
+
+    /// Uninstalling an external or imported runtime only unregisters it, so its
+    /// Lemonade copy stays. The row must not say it is "removed with" the
+    /// runtime; the claim comes from the rule uninstall itself applies.
+    #[test]
+    fn a_read_only_runtimes_lemonade_copy_is_not_said_to_be_removed_with_it() -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade-read-only");
+        let mut record = manifest("external", "gfx1151", "7.14.1", 20);
+        record.read_only = true;
+        let runtime = install_fixture(&paths, record, 4096)?;
+        let tree = rocm_engine_lemonade::install_tree_root(
+            &paths,
+            Some(&runtime.install_root.join("engines")),
+        );
+        crate::test_support::plant_lemonade_tree(&tree, 5000)?;
+        crate::test_support::record_lemonade_install(&paths, &tree)?;
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        let row = report
+            .engines
+            .iter()
+            .find(|row| row.runtime_key.as_deref() == Some("external"))
+            .expect("the runtime's copy is listed");
+        assert!(!row.removed_with_runtime);
+        let rendered = render_report(&report);
+        assert!(!rendered.contains("and removed with it"), "{rendered}");
+        assert!(
+            rendered.contains("does not delete that install's folder (external or imported)"),
+            "{rendered}"
+        );
+        // The claim matches what uninstall then does to that copy.
+        let mut config = RocmCliConfig::default();
+        crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, "external")?;
+        assert!(tree.join("runtime").exists(), "uninstall deleted the copy");
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
@@ -1507,6 +2535,45 @@ mod tests {
             rendered.contains("reclaim the space with `rocm services prune`"),
             "{rendered}"
         );
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// `rocm storage report` prints through `print_json_or_text`, which writes
+    /// `render_text()` verbatim for the text form and `Serialize` for `--json`.
+    /// Pin both halves of the `JsonOrText` impl against the report they come
+    /// from, so the text form cannot drift from `render_report` and the JSON
+    /// form cannot lose a field. The text form is asserted to be the real
+    /// report (it names the shared-folders section), not merely equal to
+    /// itself. The call site (`StorageCommand::Report` handing `json` to
+    /// `print_json_or_text`) writes to the process stdout, so its text form is
+    /// pinned black-box by `server-records-01` and `uninstall-05` in
+    /// `tests/e2e-cucumber/features/`; no scenario passes `--json`.
+    #[test]
+    fn json_or_text_impl_renders_the_report_and_serializes_it() -> Result<()> {
+        let (root, paths) = test_paths("report-json-or-text");
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+
+        let text = report.render_text();
+        assert_eq!(text, render_report(&report));
+        assert!(
+            text.contains("Shared with other tools (never removed by ROCm CLI):"),
+            "{text}"
+        );
+
+        let json = serde_json::to_value(&report)?;
+        let object = json
+            .as_object()
+            .expect("the report serializes as an object");
+        for key in [
+            "runtimes",
+            "runtimes_total_bytes",
+            "rocm_cli",
+            "shared_with_other_tools",
+        ] {
+            assert!(object.contains_key(key), "missing `{key}` in {json}");
+        }
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
@@ -1559,15 +2626,40 @@ mod tests {
         Ok(())
     }
 
+    /// A folder that exists but could not be opened at all is measured as an
+    /// incomplete zero (`measure_path`); the report words that as unknown, not
+    /// as "0 B or more", the same as the uninstall review does.
     #[test]
-    fn measuring_a_missing_path_reports_an_incomplete_zero() {
-        let measurement = measure_path(Path::new("definitely-not-here-rocm-storage"));
+    fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
+        let usage = |exists, size_bytes, size_complete| PathUsage {
+            label: "cache".to_owned(),
+            path: PathBuf::from("cache"),
+            exists,
+            size_bytes,
+            size_complete,
+            note: None,
+        };
+
         assert_eq!(
-            measurement,
-            Measurement {
-                bytes: 0,
-                complete: false
-            }
+            usage(true, Some(0), false).size_text(),
+            "unknown size (unreadable)"
+        );
+        assert_eq!(
+            usage(true, Some(2048), false).size_text(),
+            "2.0 KiB or more (part unreadable)"
+        );
+        assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        // A count under 1 KiB is `B` (it was `bytes`), and a terabyte is a TiB
+        // (it was `1024.0 GiB`).
+        assert_eq!(usage(true, Some(512), true).size_text(), "512 B");
+        assert_eq!(
+            usage(true, Some(2 * 1_099_511_627_776), true).size_text(),
+            "2.0 TiB"
+        );
+        assert_eq!(usage(false, None, false).size_text(), "not present");
+        assert_eq!(
+            size_or_floor(0, false, "unknown size (unreadable)"),
+            "unknown size (unreadable)"
         );
     }
 
@@ -1636,40 +2728,6 @@ mod tests {
         Ok(())
     }
 
-    /// A symlinked cache used to measure as the length of the link itself —
-    /// about 17 bytes, reported as a complete measurement — which is exactly
-    /// backwards for the caches this feature exists to surface.
-    #[cfg(unix)]
-    #[test]
-    fn measuring_a_symlinked_directory_reports_the_target_size() -> Result<()> {
-        let (root, paths) = test_paths("measure-symlink-root");
-        let target = root.join("real-cache");
-        std::fs::create_dir_all(&target)?;
-        std::fs::write(target.join("payload.bin"), vec![0_u8; 4096])?;
-        std::fs::create_dir_all(&paths.cache_dir)?;
-        let link = paths.cache_dir.join("linked");
-        std::os::unix::fs::symlink(&target, &link)?;
-
-        let measurement = measure_path(&link);
-
-        assert!(
-            measurement.bytes >= 4096,
-            "a symlinked cache must measure its target, got {measurement:?}"
-        );
-        assert!(measurement.complete);
-
-        // Symlinks *below* the root are still counted as themselves and never
-        // followed, so a linked-in model folder is not attributed to the
-        // runtime pointing at it.
-        let runtime_root = root.join("runtime");
-        std::fs::create_dir_all(&runtime_root)?;
-        std::os::unix::fs::symlink(&target, runtime_root.join("models"))?;
-        assert!(measure_path(&runtime_root).bytes < 4096);
-
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
     /// The whole removal path end to end: plan, ownership guard, deletion,
     /// and the config/registry cleanup `uninstall_runtime` owns.
     #[test]
@@ -1733,7 +2791,14 @@ mod tests {
     ///
     /// Two case twins are only two registry files on a case-sensitive
     /// filesystem, so the situation cannot arise — and cannot be staged — on
-    /// Windows, where the second fixture would overwrite the first.
+    /// one that folds case, where the second fixture would overwrite the
+    /// first. That is a property of the directory, not of the platform (a
+    /// Linux host can mount a share that folds case), so the test probes the
+    /// directory it writes to and skips, saying so, where it folds case. Off
+    /// Linux, where the temp dir usually folds case, it is `ignore`d as well,
+    /// a deliberate platform default so the summary shows it did not run
+    /// rather than a pass; a case-sensitive directory there runs it with
+    /// `--ignored`.
     #[cfg_attr(
         not(target_os = "linux"),
         ignore = "needs a case-sensitive filesystem to hold two registry entries differing only in case"
@@ -1741,6 +2806,14 @@ mod tests {
     #[test]
     fn prune_removes_the_install_it_named_and_not_a_case_twin_of_it() -> Result<()> {
         let (root, paths) = test_paths("case-twin");
+        if !rocm_core::test_scratch::dir_is_case_sensitive(&root)? {
+            eprintln!(
+                "skipped: {} folds letter case, so it cannot hold two registry entries \
+                 differing only in case",
+                root.display()
+            );
+            return Ok(());
+        }
         let old = install_fixture(
             &paths,
             manifest("release-wheel-gfx110x-7-9-0", "gfx110X-all", "7.9.0", 5),
@@ -1770,6 +2843,9 @@ mod tests {
             active_runtime_key: Some("release-wheel-gfx110x-7-11-0".to_owned()),
             ..RocmCliConfig::default()
         };
+        // Saved, as `storage()` loads it: the uninstall changes the settings
+        // on disk under the config lock, not the copy passed in.
+        config.save(&paths)?;
 
         let plan = build_prune_plan(&paths, &config, 1)?;
         let planned: Vec<&str> = plan
@@ -1826,25 +2902,194 @@ mod tests {
             InstallRootDecision::ReadOnly,
             "an adopted install's folder stays off-limits to deletion"
         );
-        assert_eq!(
-            config.active_runtime_key.as_deref(),
-            Some("release-wheel-gfx110x-7-11-0"),
-            "removing an old install must not deactivate the runtime in use"
-        );
+        let saved = RocmCliConfig::load(&paths)?;
+        for (which, active) in [
+            ("in the caller's settings", &config.active_runtime_key),
+            ("on disk", &saved.active_runtime_key),
+        ] {
+            assert_eq!(
+                active.as_deref(),
+                Some("release-wheel-gfx110x-7-11-0"),
+                "removing an old install must not deactivate the runtime in use ({which})"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
+
+    /// What one generated prune did: the key of the install that was in use
+    /// and whether its folder survived, every install the plan named whose
+    /// folder is still there afterwards, and every install the plan did not
+    /// name whose folder is gone.
+    struct AppliedPlan {
+        in_use_key: String,
+        folder_survives: bool,
+        planned_but_left: Vec<String>,
+        unplanned_but_gone: Vec<String>,
+    }
+
+    fn apply_generated_plan(
+        families: &[&str],
+        active_index: usize,
+        keep: usize,
+    ) -> Result<AppliedPlan> {
+        // Held to the end, so a case that fails part-way through (an early `?`)
+        // still removes its tree.
+        let (_root, paths) = test_paths("apply-plan-property");
+        let mut installed = Vec::new();
+        for (index, family) in families.iter().enumerate() {
+            let record = manifest(
+                &format!("release-wheel-{family}-7-{index}-0"),
+                family,
+                &format!("7.{index}.0"),
+                index as u128,
+            );
+            installed.push(install_fixture(&paths, record, 512)?);
+        }
+        let active = &installed[active_index % installed.len()];
+        let mut config = RocmCliConfig {
+            active_runtime_key: Some(active.runtime_key.clone()),
+            // What `activate_runtime` writes alongside it on a real machine.
+            default_runtime_id: Some(active.runtime_id.clone()),
+            ..RocmCliConfig::default()
+        };
+
+        let plan = build_prune_plan(&paths, &config, keep)?;
+        for entry in &plan.remove {
+            crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)?;
+        }
+
+        Ok(AppliedPlan {
+            in_use_key: active.runtime_key.clone(),
+            folder_survives: active.install_root.is_dir(),
+            planned_but_left: plan
+                .remove
+                .iter()
+                .filter(|entry| entry.install_root.exists())
+                .map(|entry| entry.runtime_key.clone())
+                .collect(),
+            unplanned_but_gone: installed
+                .iter()
+                .filter(|install| {
+                    !plan
+                        .remove
+                        .iter()
+                        .any(|entry| entry.runtime_key == install.runtime_key)
+                })
+                .filter(|install| !install.install_root.exists())
+                .map(|install| install.runtime_key.clone())
+                .collect(),
+        })
+    }
+
+    proptest::proptest! {
+        // Each case writes and deletes a tree, so this matches the other
+        // filesystem-backed property suites rather than the pure-policy
+        // budget.
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+            crate::test_support::proptest_cases(256)
+        ))]
+
+        /// The same safety invariant as the pure-policy properties, but
+        /// driven through real registry files, real install folders and the
+        /// real removal call — so it also fails if that removal deletes the
+        /// install in use when the plan did not name it, and checks that no
+        /// other install the plan left out lost its folder either. It also
+        /// checks the other direction: every install the plan named is
+        /// actually gone, so a removal that quietly did nothing cannot pass.
+        /// Every install here is owned and every key is distinct, so neither
+        /// the on-disk ownership guards nor case-twin key lookups are what it
+        /// tests.
+        ///
+        /// It calls `uninstall_runtime` for each planned key directly rather
+        /// than going through `storage()`'s removal loop, so that loop's
+        /// last-second hold re-check is not exercised here;
+        /// `prune_removes_the_install_it_named_and_not_a_case_twin_of_it`
+        /// replays the loop, re-check included.
+        ///
+        /// Keys are lowercase here, as every key ROCm CLI generates is; two
+        /// keys differing only in case are covered by
+        /// `prune_removes_the_install_it_named_and_not_a_case_twin_of_it`.
+        #[test]
+        fn applying_a_whole_plan_never_removes_the_install_in_use(
+            families in proptest::collection::vec(
+                proptest::sample::select(&["gfx110x-all", "gfx120x-all"][..]), 1..5),
+            active_index in 0_usize..5,
+            keep in 0_usize..3,
+        ) {
+            let applied = apply_generated_plan(&families, active_index, keep)
+                .map_err(|error| {
+                    proptest::test_runner::TestCaseError::fail(error.to_string())
+                })?;
+
+            proptest::prop_assert!(
+                applied.folder_survives,
+                "the runtime in use ({}) was removed with --keep {keep}",
+                applied.in_use_key,
+            );
+            proptest::prop_assert!(
+                applied.planned_but_left.is_empty(),
+                "the plan named {:?} for removal with --keep {keep}, but their folders remain",
+                applied.planned_but_left,
+            );
+            proptest::prop_assert!(
+                applied.unplanned_but_gone.is_empty(),
+                "the plan left {:?} out with --keep {keep}, but their folders are gone",
+                applied.unplanned_but_gone,
+            );
+        }
+    }
+
     /// `--yes` is required when there is nobody to answer the prompt. This is
     /// the gate standing between a scripted invocation and a multi-gigabyte
     /// deletion, so it is worth a test of its own.
     #[test]
     fn removal_requires_yes_when_there_is_no_terminal_to_prompt() {
-        assert!(approved("removing old ROCm installs", true).is_ok_and(|approved| approved));
-        if !interactive_terminal() {
-            let error = approved("removing old ROCm installs", false)
-                .expect_err("must refuse without --yes outside a terminal");
-            assert!(error.to_string().contains("requires --yes"));
+        let asked = |_: &str| -> Result<bool> { panic!("nobody is there to ask") };
+        assert!(
+            approved_with("removing old ROCm installs", true, || false, asked)
+                .is_ok_and(|approved| approved)
+        );
+        let error = approved_with("removing old ROCm installs", false, || false, asked)
+            .expect_err("must refuse without --yes outside a terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("requires --yes outside an interactive terminal"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_asks_naming_what_is_removed_and_the_answer_decides() {
+        for (action, answer) in [
+            ("removing old ROCm installs", true),
+            ("removing downloaded files", false),
+        ] {
+            let mut asked_about = None;
+            let approved = approved_with(
+                action,
+                false,
+                || true,
+                |named| {
+                    asked_about = Some(named.to_owned());
+                    Ok(answer)
+                },
+            )
+            .unwrap();
+            assert_eq!(approved, answer);
+            assert_eq!(asked_about.as_deref(), Some(action));
         }
+        // `--yes` approves without probing for a terminal or asking.
+        assert!(
+            approved_with(
+                "removing downloaded files",
+                true,
+                || panic!("--yes must not probe for a terminal"),
+                |_| panic!("--yes must not ask"),
+            )
+            .unwrap()
+        );
     }
 }

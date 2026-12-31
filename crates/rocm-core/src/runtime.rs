@@ -7,6 +7,15 @@ use directories::{BaseDirs, ProjectDirs};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+mod deletion_guards;
+
+pub use deletion_guards::{
+    ProtectedLocation, ROCM_CLI_ROOT_MARKER, UninstallRootVerdict, create_marked_root, mark_root,
+    runtime_protected_location, runtime_protected_location_for_home, uninstall_root_verdict,
+    uninstall_root_verdict_on, uninstall_system_roots, uninstall_system_roots_on,
+    windows_system_drive,
+};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum RuntimePlatform {
     Windows,
@@ -117,6 +126,31 @@ pub fn runtime_python_env_bin_dir(env_root: &Path) -> PathBuf {
 
 pub fn runtime_python_executable_in_env(env_root: &Path) -> PathBuf {
     runtime_python_env_bin_dir(env_root).join(runtime_python_executable_name())
+}
+
+/// The environment folder an interpreter belongs to, found from the
+/// interpreter's own path: the inverse of [`runtime_python_executable_in_env`]
+/// for a caller that holds only the interpreter.
+///
+/// An interpreter belongs to an environment only when it sits directly in that
+/// environment's `bin` or `Scripts` folder, and the answer is that folder's
+/// parent. Both layouts are accepted, in any letter case, whatever the host: a
+/// recorded interpreter path is not always from this host's layout, and a
+/// Windows file system does not tell `Scripts` from `SCRIPTS`.
+///
+/// Anything else gives `None`: an interpreter in some other folder, a bare file
+/// name, or one at the file system root. A guess would name a folder that is
+/// not an environment, and the caller would then export it as `VIRTUAL_ENV`,
+/// look for `lib/python3.*` under it, or register it as a runtime. `None` lets
+/// each caller refuse in its own words instead.
+pub fn runtime_python_env_root_for_executable(python: &Path) -> Option<PathBuf> {
+    let bin_dir = python.parent()?;
+    let name = bin_dir.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("bin") || name.eq_ignore_ascii_case("Scripts") {
+        bin_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
 }
 
 pub fn runtime_python_activation_script(env_root: &Path) -> PathBuf {
@@ -549,14 +583,16 @@ fn split_runtime_path_anchor(value: &str, platform: RuntimePlatform) -> (&str, &
 /// `canonicalize` has nothing to resolve.
 ///
 /// This is NOT symlink-safe, and the gap is not merely theoretical. Because
-/// [`runtime_install_root_is_protected`] exempts anything inside the user's
+/// [`runtime_protected_location`] exempts anything inside the user's
 /// home before it consults the protected-root list, a symlink the user owns is
 /// enough: with `$HOME/link -> /etc`, the path `$HOME/link/child` is lexically
 /// inside home, so the guard reports it removable while the kernel lands in
 /// `/etc`. Resolving lexically is strictly better than the raw-text comparison
 /// it replaces — it closes every *spelling* of a protected path — but it does
 /// not close that hole, and closing it needs a decision about canonicalizing
-/// the part of the path that does exist, which is a separate change.
+/// the part of the path that does exist. `rocm uninstall`'s own roots close it
+/// by judging where each folder really is as well (`uninstall_root_verdict`
+/// on the resolved path); the runtime-folder rule here still does not.
 fn lexically_resolved_runtime_path_text(value: &str, platform: RuntimePlatform) -> String {
     let (anchor, rest) = split_runtime_path_anchor(value, platform);
     let anchored = !anchor.is_empty();
@@ -669,34 +705,33 @@ fn strip_managed_runtime_leaf(path: &Path) -> Option<PathBuf> {
     runtimes_dir.parent().map(Path::to_path_buf)
 }
 
-pub fn runtime_install_root_is_protected(path: &Path) -> bool {
-    let path = normalize_runtime_path_for_host(path);
-    if let Some(home) = runtime_home_dir() {
-        let home = normalize_runtime_path_for_host(&home);
-        if runtime_path_is_same_or_inside(&path, &home) && !runtime_paths_equivalent(&path, &home) {
-            return false;
+/// Whether an install root holds anything the install put there.
+///
+/// Dot-entries do not count: the runtime's own `.rocm-cli-runtime.json` marker is
+/// one, and a root that holds only that has no payload. Any other entry does,
+/// whatever it is: a file, a directory, or a symlink that points nowhere. A path
+/// that does not exist holds nothing, so it answers `false` rather than failing;
+/// that is what lets a fresh install ask about a root it has not created yet. A
+/// root that exists but cannot be listed (not a directory, no permission) is an
+/// error, never a quiet `false`.
+///
+/// This is the one rule for "is this install root empty" in the workspace: the
+/// tarball extraction refuses a target that has a payload, a repair counts a
+/// sibling as installed only when it has one, and activation validation rejects a
+/// tarball runtime that has none.
+pub fn install_root_has_payload(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let entries =
+        std::fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.') {
+            return Ok(true);
         }
     }
-
-    if runtime_is_windows() {
-        let system_roots = ["C:/Windows", "C:/Program Files", "C:/Program Files (x86)"];
-        return system_roots
-            .iter()
-            .map(Path::new)
-            .any(|root| runtime_path_is_same_or_inside(&path, root));
-    }
-
-    if runtime_paths_equivalent(&path, Path::new("/")) {
-        return true;
-    }
-
-    [
-        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin",
-        "/sys", "/usr", "/var",
-    ]
-    .iter()
-    .map(Path::new)
-    .any(|root| runtime_path_is_same_or_inside(&path, root))
+    Ok(false)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -827,6 +862,15 @@ pub fn normalize_runtime_path_for_host(path: &Path) -> PathBuf {
 
 pub fn normalize_runtime_path_text_for_host(value: &str) -> String {
     normalize_runtime_path_text(value)
+}
+
+/// `fs::canonicalize`, minus the verbatim `\\?\` prefix Windows adds.
+///
+/// So the result compares with ordinary paths. For a path that exists; unlike
+/// [`resolve_path_through_symlinks`] it resolves `..` through the filesystem.
+pub fn canonicalize_for_compare(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+        .map(|resolved| crate::disk_space::strip_verbatim_prefix(&resolved))
 }
 
 /// Resolve `path` to the real location on disk, keeping any trailing components
@@ -1029,6 +1073,57 @@ pub fn platform_binary_name(binary_name: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The one rule every caller shares. Paths are built with `join`, not
+    /// written with a separator, so the table means the same on every host.
+    #[test]
+    fn env_root_for_executable_needs_a_bin_or_scripts_folder() {
+        let venv = Path::new("opt").join("venv");
+        for (folder, python) in [
+            ("bin", "python"),
+            ("BIN", "python"),
+            ("Scripts", "python.exe"),
+            ("SCRIPTS", "python.exe"),
+            ("scripts", "python.exe"),
+        ] {
+            assert_eq!(
+                runtime_python_env_root_for_executable(&venv.join(folder).join(python)),
+                Some(venv.clone()),
+                "{folder}"
+            );
+        }
+        for folder in ["tools", "bin2", "my-bin", "venv"] {
+            assert_eq!(
+                runtime_python_env_root_for_executable(&venv.join(folder).join("python")),
+                None,
+                "{folder}"
+            );
+        }
+        // A bare file name has an empty parent, and a root-level file's parent
+        // is the file system root: neither is inside a `bin` or `Scripts`.
+        assert_eq!(
+            runtime_python_env_root_for_executable(Path::new("python")),
+            None
+        );
+        assert_eq!(
+            runtime_python_env_root_for_executable(
+                &Path::new(std::path::MAIN_SEPARATOR_STR).join("python")
+            ),
+            None
+        );
+    }
+
+    /// The inverse really is the inverse: the interpreter this host's layout
+    /// puts in an environment leads back to that environment.
+    #[test]
+    fn env_root_for_executable_inverts_the_hosts_layout() {
+        let env_root = Path::new("opt").join("venv");
+        let python = runtime_python_executable_in_env(&env_root);
+        assert_eq!(
+            runtime_python_env_root_for_executable(&python).as_deref(),
+            Some(normalize_runtime_path_for_host(&env_root).as_path())
+        );
+    }
 
     fn scratch_dir(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -1488,338 +1583,136 @@ mod tests {
             "a drive letter is not a root on Linux"
         );
     }
+}
 
-    /// `windows_containment_sees_through_spelling_and_case` above exercises the
-    /// Windows path-resolution rules from a Linux host, but only through the
-    /// platform-parameterised helpers. The public gate itself,
-    /// [`runtime_install_root_is_protected`], still decides which protected-root
-    /// list to consult by reading [`runtime_is_windows()`] — a compile-time
-    /// answer — so its Windows arm is reachable only when this binary is
-    /// actually running on Windows. Not `#[cfg(unix)]`-gated, so it compiles
-    /// and runs on every lane: it follows the same `cfg!(windows)`-at-runtime
-    /// shape `ensure_runtime_install_root_rejects_protected_system_path` (in
-    /// `apps/rocm`) already uses to pick host-appropriate fixtures, so a lane
-    /// that is not Windows still exercises the gate end-to-end against the
-    /// Unix answer it already owns.
-    #[test]
-    fn the_public_gate_refuses_every_spelling_of_a_protected_root_on_its_own_host() {
-        let spellings: Vec<PathBuf> = if cfg!(windows) {
-            vec![
-                PathBuf::from("C:/Windows/"),            // trailing separator
-                PathBuf::from("c:/windows"),             // mixed case
-                PathBuf::from("C:/Windows//System32"),   // doubled separator
-                PathBuf::from("C:/Program Files//"),     // doubled separator
-                PathBuf::from("C:/PROGRAM FILES (X86)"), // mixed case
-            ]
-        } else {
-            vec![PathBuf::from("/etc/"), PathBuf::from("//etc")]
+#[cfg(test)]
+mod install_root_payload_tests {
+    use super::*;
+    use std::fs;
+
+    /// One path per kind of install root. An unreadable directory is only built
+    /// when this process cannot read it anyway (a root user can, and then the case
+    /// says nothing).
+    fn cases(base: &Path) -> Vec<(&'static str, PathBuf)> {
+        let mut cases = vec![("missing path", base.join("missing"))];
+        let dir = |name: &str| {
+            let path = base.join(name);
+            fs::create_dir_all(&path).expect("create case dir");
+            path
         };
-
-        let accepted: Vec<String> = spellings
-            .into_iter()
-            .filter(|path| !runtime_install_root_is_protected(path))
-            .map(|path| path.display().to_string())
-            .collect();
-
-        assert!(accepted.is_empty(), "accepted as removable: {accepted:?}");
+        cases.push(("empty dir", dir("empty")));
+        let dotfile = dir("dotfile");
+        fs::write(dotfile.join(".rocm-cli-runtime.json"), b"{}").expect("write marker");
+        cases.push(("dotfile only", dotfile));
+        let dotdir = dir("dotdir");
+        fs::create_dir_all(dotdir.join(".hidden")).expect("create dot dir");
+        cases.push(("dot directory only", dotdir));
+        let file = dir("file");
+        fs::write(file.join("payload.bin"), b"x").expect("write payload");
+        cases.push(("regular file", file));
+        let sub = dir("sub");
+        fs::create_dir_all(sub.join("bin")).expect("create subdir");
+        cases.push(("subdirectory", sub));
+        let marker_and_file = dir("marker-and-file");
+        fs::write(marker_and_file.join(".rocm-cli-runtime.json"), b"{}").expect("write marker");
+        fs::write(marker_and_file.join("payload.bin"), b"x").expect("write payload");
+        cases.push(("marker plus a regular file", marker_and_file));
+        let not_a_dir = base.join("not-a-dir");
+        fs::write(&not_a_dir, b"x").expect("write file root");
+        cases.push(("root is a regular file", not_a_dir));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let dangling = dir("dangling-entry");
+            symlink(base.join("nowhere"), dangling.join("link")).expect("dangling entry");
+            cases.push(("dangling symlink entry", dangling));
+            let link_root = base.join("link-root");
+            symlink(base.join("sub"), &link_root).expect("symlink root");
+            cases.push(("root is a symlink to a populated dir", link_root));
+            let dangling_root = base.join("dangling-root");
+            symlink(base.join("nowhere"), &dangling_root).expect("dangling root");
+            cases.push(("root is a dangling symlink", dangling_root));
+            let locked = dir("locked");
+            fs::write(locked.join("payload.bin"), b"x").expect("write payload");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock dir");
+            if fs::read_dir(&locked).is_err() {
+                cases.push(("unreadable dir", locked));
+            } else {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).ok();
+            }
+        }
+        cases
     }
 
-    // ── Properties: the recursive-delete guard ─────────────────────
-    //
-    // `runtime_install_root_is_protected` is the single source of truth for
-    // "may ROCm CLI `remove_dir_all` this folder?". Everything below states a
-    // contract it must satisfy for EVERY spelling of a path, because the whole
-    // point of the guard is that it is handed a path somebody (or something)
-    // else wrote down — a registry entry, an `--prefix` argument, a tool call
-    // from the local assistant. Such a path is text, and text has many
-    // spellings for one folder.
-    //
-    // Unix-only: the protected-root list the guard consults is the Unix one,
-    // and `runtime_is_windows()` is decided at compile time, so the Windows
-    // branch cannot be exercised from here. All pure and in-process.
-    #[cfg(unix)]
-    mod delete_guard_properties {
-        use super::*;
-        use proptest::prelude::*;
-
-        /// The Unix roots `runtime_install_root_is_protected` refuses, restated
-        /// here so a property compares the guard against the policy rather than
-        /// against itself.
-        const PROTECTED_ROOTS: [&str; 13] = [
-            "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin",
-            "/sys", "/usr", "/var",
-        ];
-
-        /// Resolve `.`, `..`, repeated and trailing separators lexically — what
-        /// `realpath --no-symlinks`, every shell, and `Path::components` on
-        /// Windows all do, and what the kernel does for a path with no symlinks
-        /// in it.
-        ///
-        /// This is the reference the guard is measured against, and it is
-        /// derived from POSIX semantics rather than from the implementation on
-        /// purpose: an oracle restated from the code under test shares that
-        /// code's mistakes and proves nothing. Keep it that way — note it does
-        /// NOT treat `\` specially, which is exactly what catches an
-        /// unconditional backslash fold leaking into `..` resolution.
-        ///
-        /// It says nothing about symlinks. The guard is not symlink-safe (see
-        /// `lexically_resolved_runtime_path_text`); this reference only pins
-        /// that every *spelling* of one folder resolves alike.
-        ///
-        /// Absolute input only: every generator seed in this module
-        /// (`PROTECTED_ROOTS`, `prefix()`, `home_text()`) is already rooted at
-        /// `/`, so a relative path never reaches this oracle today. That is a
-        /// property of the generators, not of this function's logic, so it is
-        /// asserted rather than merely assumed — a generator change that starts
-        /// seeding relative text would otherwise desync the oracle from
-        /// `runtime_install_root_is_protected` (which does handle relative
-        /// paths) without a single property failing to say so.
-        fn lexically_resolved(path: &str) -> String {
-            assert!(
-                path.starts_with('/'),
-                "lexically_resolved is a POSIX-absolute-path oracle; got relative input {path:?}"
-            );
-            let mut parts: Vec<&str> = Vec::new();
-            for part in path.split('/') {
-                match part {
-                    "" | "." => {}
-                    // POSIX: `/..` is `/`, so popping an empty stack is a no-op.
-                    ".." => {
-                        parts.pop();
-                    }
-                    other => parts.push(other),
-                }
-            }
-            format!("/{}", parts.join("/"))
-        }
-
-        /// Does `path` really name `base` or something under it, once both are
-        /// resolved?
-        fn lexically_same_or_inside(path: &str, base: &str) -> bool {
-            let path = lexically_resolved(path);
-            let base = lexically_resolved(base);
-            path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
-        }
-
-        /// Does `path` really resolve to a protected system location?
-        fn lexically_protected(path: &str) -> bool {
-            let resolved = lexically_resolved(path);
-            resolved == "/"
-                || PROTECTED_ROOTS
-                    .iter()
-                    .any(|root| lexically_same_or_inside(&resolved, root))
-        }
-
-        fn home_text() -> Option<String> {
-            runtime_home_dir().map(|home| home.display().to_string())
-        }
-
-        /// The guard deliberately exempts anything STRICTLY inside the user's
-        /// own home directory, so a user install under `~/.rocm` stays
-        /// removable even when home itself sits under a protected root (`/root`
-        /// for a root user). A property about protection has to grant the same
-        /// exemption, or it would just be re-litigating that decision.
-        fn exempt_as_user_owned(path: &str) -> bool {
-            home_text().is_some_and(|home| {
-                lexically_same_or_inside(path, &home)
-                    && lexically_resolved(path) != lexically_resolved(&home)
+    /// The single definition of a non-empty install root, over every input kind.
+    /// Each caller in `apps/rocm` goes through this function (see
+    /// `tarball_validation_follows_the_shared_payload_rule`,
+    /// `the_tarball_install_guard_follows_the_shared_payload_rule` and
+    /// `a_replacement_counts_as_installed_by_the_shared_payload_rule` there), so a
+    /// row changing here changes all three together.
+    #[test]
+    fn install_root_has_payload_answers_each_input_kind() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let mut seen: Vec<(&str, String)> = cases(base.path())
+            .into_iter()
+            .map(|(label, path)| {
+                let outcome = match install_root_has_payload(&path) {
+                    Ok(true) => "payload",
+                    Ok(false) => "empty",
+                    Err(_) => "error",
+                };
+                (label, outcome.to_owned())
             })
-        }
-
-        /// The spellings [`a_protected_location_is_refused_however_it_is_spelled`]
-        /// shrank to, pinned as examples so each stays named even if the
-        /// generator is retuned. Every one of these names `/etc` (or `/`), and
-        /// every one of them is a plausible way for a path to be written down
-        /// by hand, assembled by a script, or produced by joining.
-        #[test]
-        fn the_delete_guard_refuses_every_spelling_of_a_protected_root() {
-            let home = runtime_home_dir().expect("a home directory");
-            let home = home.display().to_string();
-            let spellings = [
-                "/etc".to_owned(),
-                "/etc/".to_owned(),
-                "//etc".to_owned(),
-                "/./etc".to_owned(),
-                "/etc/.".to_owned(),
-                "/etc//".to_owned(),
-                "/usr/../etc".to_owned(),
-                "/etc/..".to_owned(),
-                format!("{home}/../../etc"),
-                format!("{home}/.rocm/../../../etc"),
-            ];
-            let reported: Vec<(String, bool)> = spellings
-                .into_iter()
-                .map(|text| {
-                    let protected = runtime_install_root_is_protected(Path::new(&text));
-                    (text, protected)
-                })
-                .collect();
-            let removable: Vec<&str> = reported
-                .iter()
-                .filter(|(_, protected)| !protected)
-                .map(|(text, _)| text.as_str())
-                .collect();
-
-            assert!(
-                removable.is_empty(),
-                "reported removable: {removable:?}, full result: {reported:?}"
-            );
-        }
-
-        /// A naive generator is worthless here. Drawing arbitrary strings would
-        /// spend every draw on paths that resolve nowhere near a protected
-        /// root, and would pass against a guard that is wide open. So the
-        /// alphabet is tiny and entirely made of the components that matter:
-        /// `..` and `.` (the ones nothing in the guard resolves), the empty
-        /// string (which produces a doubled separator once joined), and the
-        /// names of real protected roots.
-        fn component() -> impl Strategy<Value = &'static str> {
-            prop_oneof![
-                6 => Just(".."),
-                3 => Just("."),
-                2 => Just(""),
-                3 => Just("etc"),
-                2 => Just("usr"),
-                2 => Just("rocm"),
-                2 => Just("runtimes"),
-                // Off Windows a backslash is an ordinary filename byte, so this
-                // is ONE legitimate directory name, not two components. It is in
-                // the alphabet because folding `\` to `/` unconditionally and
-                // then resolving `..` silently walks out of a protected root;
-                // without this component every property below still passes.
-                2 => Just(r"..\tmp"),
-                // The leaf names a real managed `install_root` ends in, so the
-                // generated paths look like the ones the guard actually sees.
-                2 => Just("wheel"),
-                2 => Just("tarball"),
-            ]
-        }
-
-        /// Seeded with the places a real `install_root` is written down: the
-        /// protected roots themselves, the user's home, and an ordinary
-        /// unprotected folder.
-        fn prefix() -> impl Strategy<Value = String> {
-            let mut seeds: Vec<String> = PROTECTED_ROOTS
-                .iter()
-                .map(|&root| root.to_owned())
-                .collect();
-            seeds.push("/".to_owned());
-            seeds.push("/tmp".to_owned());
-            seeds.push("/home".to_owned());
-            if let Some(home) = home_text() {
-                seeds.push(format!("{home}/.rocm"));
-                seeds.push(home);
-            }
-            proptest::sample::select(seeds)
-        }
-
-        /// Paths rooted at the user's own home, so the exemption that keeps
-        /// `~/.rocm/...` removable is sampled densely instead of being drowned
-        /// out by the thirteen protected prefixes.
-        fn user_owned_text() -> impl Strategy<Value = String> {
-            let home = home_text().unwrap_or_else(|| "/home/rocm".to_owned());
-            let seeds = vec![
-                home.clone(),
-                format!("{home}/.rocm"),
-                format!("{home}/.rocm/data"),
-            ];
-            path_text(proptest::sample::select(seeds))
-        }
-
-        /// A path is text, and the guard must answer for the folder that text
-        /// names, not for the characters it happens to be spelled with.
-        fn install_root_text() -> impl Strategy<Value = String> {
-            path_text(prefix())
-        }
-
-        fn path_text(prefix: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
-            (
-                prefix,
-                proptest::collection::vec(component(), 0..4),
-                prop_oneof![4 => Just(""), 2 => Just("/"), 1 => Just("/."), 1 => Just("/..")],
+            .collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                base.path().join("locked"),
+                fs::Permissions::from_mode(0o755),
             )
-                .prop_map(|(prefix, parts, trailing)| {
-                    let mut text = prefix;
-                    for part in parts {
-                        text.push('/');
-                        text.push_str(part);
-                    }
-                    text.push_str(trailing);
-                    text
-                })
+            .ok();
         }
-
-        proptest::proptest! {
-            /// The contract the guard exists for: no path that really resolves
-            /// into a protected system location may be reported removable,
-            /// however it is spelled. A counterexample here is `remove_dir_all`
-            /// on a system directory.
-            #[test]
-            fn a_protected_location_is_refused_however_it_is_spelled(
-                text in install_root_text(),
-            ) {
-                prop_assume!(!exempt_as_user_owned(&text));
-                prop_assume!(lexically_protected(&text));
-
-                prop_assert!(
-                    runtime_install_root_is_protected(Path::new(&text)),
-                    "{text} resolves to {} but was reported removable",
-                    lexically_resolved(&text)
-                );
+        let mut expected: Vec<(&str, String)> = vec![
+            ("missing path", "empty"),
+            ("empty dir", "empty"),
+            ("dotfile only", "empty"),
+            ("dot directory only", "empty"),
+            ("regular file", "payload"),
+            ("subdirectory", "payload"),
+            ("marker plus a regular file", "payload"),
+            ("root is a regular file", "error"),
+        ]
+        .into_iter()
+        .map(|(label, outcome)| (label, outcome.to_owned()))
+        .collect();
+        #[cfg(unix)]
+        {
+            expected.extend([
+                ("dangling symlink entry", "payload".to_owned()),
+                ("root is a symlink to a populated dir", "payload".to_owned()),
+                ("root is a dangling symlink", "empty".to_owned()),
+            ]);
+            // Absent from `seen` when running as root, which reads a mode-000
+            // directory anyway; then the case is neither built nor asserted.
+            if seen.iter().any(|(label, _)| *label == "unreadable dir") {
+                expected.push(("unreadable dir", "error".to_owned()));
             }
-
-            /// The guard must not swing the other way either: a folder that
-            /// really is the user's own stays removable, or `runtimes uninstall`
-            /// refuses the very folder it created.
-            #[test]
-            fn a_user_owned_location_stays_removable(text in user_owned_text()) {
-                // Strictly-inside-home is the whole contract: the exemption is
-                // unconditional, so this must hold even when home itself sits
-                // under a protected root (`/root` for a root user). Filtering
-                // those draws out with `!lexically_protected` would both assume
-                // away the interesting case AND reject every draw on such a
-                // host, which proptest reports as a hard abort rather than a
-                // skip.
-                prop_assume!(exempt_as_user_owned(&text));
-
-                prop_assert!(
-                    !runtime_install_root_is_protected(Path::new(&text)),
-                    "{text} resolves to {} but was refused",
-                    lexically_resolved(&text)
-                );
-            }
-
-            /// Containment is what both the home exemption and the protected
-            /// -root check are built out of, so it has to agree with where the
-            /// paths actually resolve — in both directions. Answering "inside"
-            /// for a path that escaped lets a caller out of the guard;
-            /// answering "outside" for one that did not hides a protected root.
-            #[test]
-            fn containment_agrees_with_where_the_paths_resolve(
-                path in install_root_text(),
-                base in prefix(),
-            ) {
-                prop_assert_eq!(
-                    runtime_path_is_same_or_inside(Path::new(&path), Path::new(&base)),
-                    lexically_same_or_inside(&path, &base),
-                    "containment of {} in {} disagrees with {} in {}",
-                    path.clone(),
-                    base.clone(),
-                    lexically_resolved(&path),
-                    lexically_resolved(&base)
-                );
-            }
-
-            /// Two spellings of one folder are one folder.
-            #[test]
-            fn equivalence_sees_through_spelling(text in install_root_text()) {
-                let resolved = lexically_resolved(&text);
-                prop_assert!(
-                    runtime_paths_equivalent(Path::new(&text), Path::new(&resolved)),
-                    "{text} and {resolved} name the same folder but compared unequal"
-                );
-            }
-
         }
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_listed_names_the_path_in_its_error() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let file = base.path().join("not-a-dir");
+        fs::write(&file, b"x").expect("write file root");
+        let error = install_root_has_payload(&file).expect_err("a file cannot be listed");
+        assert!(
+            format!("{error:#}").contains(&format!("failed to read {}", file.display())),
+            "{error:#}"
+        );
     }
 }

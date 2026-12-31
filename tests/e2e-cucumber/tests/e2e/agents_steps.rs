@@ -16,6 +16,8 @@ use e2e_cucumber::mock_server::{
 };
 
 use crate::E2eWorld;
+#[cfg(unix)]
+use rocm_core::posix_shell_quote;
 
 const MODEL: &str = "org/agent-model";
 const SECOND_MODEL: &str = "org/second-model";
@@ -252,7 +254,7 @@ async fn unmanaged_single_model(world: &mut E2eWorld) {
 
 #[given("an unmanaged agent endpoint advertising several models")]
 async fn unmanaged_multiple_models(world: &mut E2eWorld) {
-    world.mock = Some(MockServer::start_with_models(&[MODEL, SECOND_MODEL]).await);
+    world.mock = Some(MockServer::start_listing_other_models_first(SECOND_MODEL, &[MODEL]).await);
 }
 
 #[given("a representative Claude configuration")]
@@ -2413,7 +2415,7 @@ fn run_agents_with_file_limit(world: &mut E2eWorld, args: &[&str]) {
             &launcher,
             format!(
                 "#!/bin/sh\ntrap '' XFSZ\nulimit -f 8\nexec {} \"$@\"\n",
-                shell_quote(&binary.to_string_lossy())
+                posix_shell_quote(&binary.to_string_lossy())
             ),
         )
         .expect("failed to write bounded ROCm launcher");
@@ -2637,11 +2639,11 @@ fn install_fake_with_version(world: &E2eWorld, agent: &str, version: &str, mode:
              if [ {missing_nonce} = true ]; then printf 'finished without probe\\n'; exit 0; fi\n\
              if [ -f probe.txt ]; then /bin/cat probe.txt; exit 0; fi\n\
              printf 'probe file missing\\n' >&2; exit 8\n",
-            version = shell_quote(version),
+            version = posix_shell_quote(version),
             capture = shell_quote_path(&capture),
             config = shell_quote_path(&config),
             hermes_model = shell_quote_path(&state(world).home.join(".hermes/.e2e-model")),
-            agent = shell_quote(agent),
+            agent = posix_shell_quote(agent),
             timeout = timeout,
             nonzero = nonzero,
             missing_nonce = missing_nonce,
@@ -2706,13 +2708,8 @@ fn install_fake_with_version(world: &E2eWorld, agent: &str, version: &str, mode:
 }
 
 #[cfg(unix)]
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-#[cfg(unix)]
 fn shell_quote_path(path: &Path) -> String {
-    shell_quote(&path.to_string_lossy())
+    posix_shell_quote(&path.to_string_lossy())
 }
 
 fn assert_safe_fake_args(agent: &str, capture: &str) {
@@ -2815,7 +2812,7 @@ fn link_real_executable(source: &Path, destination: &Path) {
             destination,
             format!(
                 "#!/bin/sh\nexec {} \"$@\"\n",
-                shell_quote(&source.to_string_lossy())
+                posix_shell_quote(&source.to_string_lossy())
             ),
         )
         .expect("failed to write real harness launcher");

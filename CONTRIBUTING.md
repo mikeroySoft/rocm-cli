@@ -20,7 +20,7 @@ Bug reports and feature requests are tracked as [GitHub Issues](https://github.c
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages:
 
-```
+```text
 feat: add support for vLLM multi-GPU serving
 fix: correct VRAM probe when amd-smi is absent
 docs: clarify GPU selection flag behavior
@@ -29,7 +29,7 @@ chore: bump rust-toolchain to 1.96
 
 Branch names should be short and descriptive:
 
-```
+```text
 feat/vllm-multi-gpu
 fix/vram-probe-fallback
 ```
@@ -43,34 +43,35 @@ git clone https://github.com/ROCm/rocm-cli
 cd rocm-cli
 uv tool install prek        # alternative: cargo install --locked prek
 prek install                # fast checks on every commit
-prek install -t pre-push    # heavier checks on push (clippy + tests)
+prek install -t pre-push    # heavier checks on push (clippy + tests of the crates the push affects)
 ```
 
-`prek` runs the same checks locally that CI enforces: `cargo fmt`, `clippy`, `cargo test`, `ruff` (Python), `shellcheck` (shell), PowerShell syntax, license headers (`hawkeye`), markdown links (`lychee`), and the generated manifests (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`).
+`prek` runs the same checks locally that CI enforces. `.pre-commit-config.yaml` says which hook runs at which stage, on which files and why, and CI is the gate: a hook is an early warning. `prek run --all-files` runs every commit-stage hook over the whole tree, not the pre-push hooks. Some hooks rewrite files, so start from a clean working tree and read the diff it leaves. A hook for a generated file (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`, `doctor-catalog.json`) rewrites it, which stops the commit so you can re-stage the refreshed file.
 
-The manifest hooks only run when you change the dependency graph. They *rewrite* the generated file instead of only reporting that it is stale. When that happens, the commit stops so you can re-stage the refreshed file.
+`prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes (the `license-headers` hook is the exception: its comment in `.pre-commit-config.yaml` says what it does without `hawkeye`). A hook that can skip is `verbose`, so the reason it skipped prints under its `Passed` line.
 
-The `THIRD_PARTY_NOTICES.txt` hook also needs the pinned generator. Without it, the hook skips and CI remains the gate:
+`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set. Most hooks that run a repository check call `cargo hooks <command>`; the comment on the `hooks` alias in `.cargo/config.toml` says what that is, and `cargo xtask <command>` runs the same checks. The file also sets the oldest `prek` it works with, and `prek` refuses an older one and says how to update.
+
+The pre-push hooks check only the crates your push affects, selected the way CI's `cargo xtask affected` does, and skip a step that already passed on the same tree. Each step prints the scope it chose and why, or why it skipped. The module docs of `xtask/src/prepush.rs` and `xtask/src/prepush_stamp.rs` say how. To see what a push would check without compiling anything (the steps are `clippy`, `clippy-e2e`, and `test`), run:
 
 ```bash
-cargo install cargo-about@0.9.1 --locked --features cli   # optional, for THIRD_PARTY_NOTICES.txt
+cargo xtask pre-push-check test --dry-run --base origin/main
 ```
 
-The license-headers hook (`hawkeye`) runs on every commit and push, whatever is staged. It has no file-type filter, because `hawkeye` always scans the whole working tree per `licenserc.toml` regardless of which files changed or are staged, including untracked files that aren't gitignored, so an unrelated unheadered file (even one not yet committed) can block an otherwise-unrelated commit. A clean CI checkout never has untracked files, so this hook can be stricter locally than CI is. `prek` runs it like the others, but doesn't provision the `hawkeye` binary. Unlike the manifest hooks above, it fails hard (not just skips) when the binary is missing. It does not check that an installed binary is the pinned version; a mismatched version may run whatever that version's own license-header rules happen to be, which may disagree with CI, or may reject `licenserc.toml` outright. For example, `hawkeye` 6.x rejects this repository's config with `unknown field 'files'`, which blocks every commit and push, not just ones touching code:
+The `clippy` and `cargo test` hooks build with the `e2e-test-hooks` feature off. CI's feature-on clippy and test steps run only in CI, or by hand with the commands of the steps in `.github/workflows/ci.yml` that name `e2e-test-hooks`.
 
-```bash
-cargo install hawkeye@7.0.0 --locked   # pinned to match the CI license-headers job
-```
+Some hooks need a tool installed locally, which `prek` does not provision: `hawkeye` (license headers), `cargo-about` (`THIRD_PARTY_NOTICES.txt`), `lychee` (markdown links) and PowerShell with PSScriptAnalyzer (`.ps1` files). Install the version CI uses, so a local run applies the rules CI does:
 
-To commit or push without it (for example, while iterating without the binary installed, or on a version it rejects), skip it explicitly: `SKIP=license-headers git commit ...` or `SKIP=license-headers git push`. CI's `license-headers` job still enforces the check either way.
+- `hawkeye`: the version `HAWKEYE_VERSION` names in the `license-headers` job of `.github/workflows/ci.yml`. The comment beside it says how to install it. The comment on the `license-headers` hook in `.pre-commit-config.yaml` says what the hook does without the binary and which files it scans.
+- `cargo-about`: `cargo hooks tpn` names the version and prints the install command when it is missing or another version.
+- `lychee`: `cargo hooks lychee` does the same.
+- PowerShell: the PSScriptAnalyzer version is the one pinned in the `powershell-lint` job of `.github/workflows/ci.yml`. `cargo hooks powershell-lint` says when it runs or skips and how to install the module.
 
-The Markdown-links hook (`lychee`) runs on every commit, over the whole repository rather than just the changed files, since moving or deleting a file can break a link in a Markdown file you didn't touch. It checks your working tree, so a link to a new file you haven't `git add`ed passes locally and still fails in CI. The hook runs `cargo xtask lychee --if-available`. `prek` doesn't provision the binary; without it the hook prints a warning and passes, leaving the `docs-links` CI job as the gate, and a version other than the pinned one runs with a warning:
-
-```bash
-cargo install lychee@0.24.2 --locked   # pinned to match the CI docs-links job (lycheeVersion)
-```
+To commit or push without a hook, for example while you iterate without its tool, name it: `SKIP=<hook id> git commit ...` or `SKIP=<hook id> git push`. The CI job for that check still enforces it.
 
 ### Workspace layout
+
+The workspace contains these top-level components:
 
 | Path | Description |
 | --- | --- |
@@ -78,56 +79,74 @@ cargo install lychee@0.24.2 --locked   # pinned to match the CI docs-links job (
 | `apps/rocmd` | Background daemon |
 | `crates/rocm-core` | Core library |
 | `crates/rocm-dash-*` | Dashboard terminal user interface (TUI) libraries |
-| `crates/rocm-engine-protocol` | Engine IPC protocol |
-| `engines/` | Inference engine adapters (lemonade, vllm) |
+| `crates/rocm-engine-protocol` | Engine inter-process communication (IPC) protocol |
+| `engines/` | Inference engine adapters (lemonade, vllm, aim) |
 
 ### Module organization
 
-New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See `docs/architecture.md` for the two extraction patterns in use, the current module map, and the module-organization convention in full. Its file links, including every concrete file citation in the per-crate inventories, are checked for resolution (not prose accuracy) by the `docs-links` job below; its section headings and directory names stay bare and unchecked.
+New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See [`docs/architecture.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md) for an overview of how the code is laid out. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") says what a module doc (`//!`) is for.
 
-Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`).
+Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). File size is checked by `cargo hooks check-module-size` (`xtask/src/module_size.rs`, which owns the limit and what counts toward it, test code excluded). A change that would cross the limit splits the file in the same change instead. The `clippy` CI job fails on a file over the limit. The `cargo-module-size` pre-commit hook is the local mirror of that CI step: it runs the same check and refuses the commit (it only runs if you installed the hooks).
+
+The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`.
+
+Copies of a helper function are checked by `cargo hooks check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. The module doc of `xtask/src/duplicate_helpers.rs` says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
 
 Every local (relative-path) Markdown link and `#anchor` fragment in the repository (outside `docs/rocm-docs/`, which `docs-build` covers instead, and hidden directories such as `.github/`, which neither check walks) is checked by the `docs-links` CI job and by the `lychee` prek hook above, both configured by `lychee.toml` (which lists the current exclusions). Both run offline only, so they don't catch broken external `https://` links.
 
-Since only links are checked, cite a specific repository file as a link relative to the citing file, `[fix.rs](../crates/rocm-core/src/fix.rs)` from `docs/`, rather than a bare backtick path, which nothing checks. The full rule, including the link forms that fail the check and the places it doesn't apply (`.github/`, links leaving a `skills/` folder, and `docs/rocm-docs/` along with the files it includes, which are this file and README.md), is in AGENTS.md section 5 ("Investigate rocm-cli Before Editing"); it applies to citations you add or edit.
+Because only links are checked, cite a specific repository file as a link relative to the citing file, `[fix.rs](../crates/rocm-core/src/fix.rs)` from `docs/`, instead of a bare backtick path, which nothing checks. The full rule, including the link forms that fail the check and the places it doesn't apply (`.github/`, links leaving a `skills/` folder, and `docs/rocm-docs/` along with this file and README.md, which it includes), is in [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 5 ("Investigate rocm-cli Before Editing"); it applies to citations you add or edit.
+
+The docs site also includes part of README.md, CONTRIBUTING.md, `docs/vllm.md` and `docs/wsl.md`: `{include}` directives under `docs/rocm-docs/` pull in a part of each, bounded by anchors that are each a phrase from the included file or an HTML comment marker in it. Search `docs/rocm-docs/` for a file's name to find the pages that include it. Rewording a sentence or heading that an anchor names, or moving a marker, needs the including page's edit in the same change. A dead anchor fails the docs-site build, so build the site before pushing; `.github/workflows/ci.yml` shows how.
+
+### Command output and UX
+
+What a command prints, and how it behaves in a terminal, in a pipe and with `--verbose` or `--json`, follows the [default command output section of the UX guidelines](https://github.com/ROCm/rocm-cli/blob/main/docs/ux-guidelines.md#default-command-output). Read it before you add or change a message, a prompt, a progress display or a flag that changes what is printed.
+
+### Updating the AIM catalog
+
+AIM model entries are hand-maintained in `crates/rocm-core/src/model_catalog.json`; see [`docs/aim-catalog.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/aim-catalog.md) for the refresh process and staleness warning.
 
 ### Test commands
+
+Run the tests with these commands:
 
 | Component | Command |
 | --- | --- |
 | Rust (all crates) | `cargo test` |
 | Lint and format check | `prek run --all-files` |
 
-See the [test guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for the full set of tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps.
+See the [testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for how to write, run and check tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps. [AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) says how hooks and CI gate a change, including the end-to-end scenarios that `cargo test` skips.
 
 ## Making changes
+
+To contribute a change:
 
 1. **Fork** the repository and create a branch from `main`.
 2. **Make your changes.** Keep commits focused, with one logical change per commit.
 3. **Add or update tests** for any new behavior.
-4. **Run the relevant test suite** before opening a PR.
+4. **Install the hooks and run the tests relevant to your change** before opening a PR. CI gates the pull request ([AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md)).
 5. **Open a pull request** against `main` with a clear title and description following the Conventional Commits format.
 
 ### Commit signing and sign-off
 
-Commits must be both cryptographically **signed** and carry a Developer Certificate of Origin (DCO) **`Signed-off-by`** trailer. Use `git commit -s` to add the trailer automatically. This is enforced by the prek hooks and by a blocking CI check.
+Commits must be both cryptographically **signed** and carry a Developer Certificate of Origin (DCO) **`Signed-off-by`** trailer. Use `git commit -s` to add the trailer automatically. The prek hooks and CI check both.
 
-Enable SSH signing once with:
+See [Commit signatures](https://github.com/ROCm/rocm-cli/blob/main/docs/commit-signatures.md) for how to set up SSH or GPG signing and register the key on GitHub so it shows as "Verified".
 
-```bash
-git config --global gpg.format ssh
-git config --global user.signingkey ~/.ssh/id_ed25519.pub
-git config --global commit.gpgsign true
-```
+### Commit messages are public history
 
-See [Commit signatures](https://github.com/ROCm/rocm-cli/blob/main/docs/commit-signatures.md) for GPG signing, GitHub "Verified" status, and troubleshooting.
+Once a pull request merges, its commit messages are public history that is not rewritten, so they are reviewed for accuracy on the same footing as the diff. AGENTS.md section 5 states the rule for contributors and section 11 for reviewers.
 
 ### What reviewers look for
+
+Reviewers look for the following:
 
 - Tests cover the new behavior
 - No secrets, credentials, or internal hostnames in committed files
 - Third-party dependencies recorded in `Cargo.lock`
 - License headers on new source files (see `licenserc.toml`)
+
+Reviewers also apply the rules in AGENTS.md section 11, and section 8 for a scenario moved out of an e2e run that gates a merge. The pre-flight checklist in section 13 points at the section that owns each of its items.
 
 ## Reporting security issues
 

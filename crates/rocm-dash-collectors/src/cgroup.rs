@@ -11,9 +11,7 @@
 //! 64-hex container id → match `Instance.container_id`.
 //!
 //! The parser is pure (string in, `Option` out) and fully testable on a
-//! no-container box; only [`container_id_for_pid`] touches `/proc` and it is
-//! `cfg`-gated for linux with a non-linux stub. std::fs only — no bollard,
-//! no async.
+//! no-container box; only [`container_id_for_pid`] touches `/proc`.
 
 /// Whether `c` is a lowercase hex digit (`0-9a-f`). Docker/containerd ids are
 /// lowercase hex; uppercase and other characters act as token delimiters.
@@ -38,6 +36,15 @@ pub fn parse_container_id_from_cgroup(contents: &str) -> Option<String> {
         .split(|c: char| !is_lower_hex(c))
         .find(|tok| tok.len() == 64)
         .map(str::to_string)
+}
+
+/// Whether `id` has the shape [`parse_container_id_from_cgroup`] produces.
+///
+/// That shape is 64 lowercase-hex characters. A managed `rocm serve` service is named by its
+/// service id, which never has this shape, so it can never be a key of the
+/// per-container VRAM map built from `/proc/<pid>/cgroup`.
+pub fn is_container_id(id: &str) -> bool {
+    id.len() == 64 && id.chars().all(is_lower_hex)
 }
 
 /// Resolve the docker container id owning host process `pid` by reading `/proc/<pid>/cgroup`.
@@ -117,6 +124,17 @@ mod tests {
             parse_container_id_from_cgroup("0::/short/0123456789abcdef0123456789abcdef\n"),
             None
         );
+    }
+
+    #[test]
+    fn is_container_id_accepts_only_the_cgroup_join_shape() {
+        assert!(is_container_id(ID));
+        assert!(!is_container_id(
+            "vllm-qwen-qwen2-5-0-5b-instru-1793361705247"
+        ));
+        assert!(!is_container_id(&ID.to_uppercase()));
+        assert!(!is_container_id(&ID[..63]));
+        assert!(!is_container_id(""));
     }
 
     #[test]

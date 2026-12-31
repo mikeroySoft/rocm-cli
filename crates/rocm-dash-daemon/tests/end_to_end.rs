@@ -8,8 +8,15 @@
 //!
 //! Exercises the daemon's public library surface (`rocm_dash_daemon::*`).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test crate: its helpers sit outside `#[test]` fns, and a failure must fail the test"
+)]
+
 use std::time::Duration;
 
+use rocm_dash_core::metrics::Snapshot;
 use rocm_dash_core::protocol::Event;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -66,11 +73,58 @@ const fn unavailable(_: &str) -> (u16, &'static str) {
 fn lemonade_stats(request: &str) -> (u16, &'static str) {
     if request.starts_with("GET /metrics ") {
         (200, "# unrelated exporter\n")
+    } else if request.starts_with("GET /api/v1/health ") {
+        (200, r#"{"status":"ok","model_loaded":"m"}"#)
     } else {
         (
             200,
             r#"{"tokens_per_second":42.0,"time_to_first_token":0.12,"decode_token_times":[0.02,0.04]}"#,
         )
+    }
+}
+
+/// A llama-server run directly on a GGUF: a bare health status, no Lemonade
+/// routes, and its own Prometheus metrics.
+fn direct_llama(request: &str) -> (u16, &'static str) {
+    if request.starts_with("GET /metrics ") {
+        (
+            200,
+            "llamacpp:tokens_predicted_total 120\n\
+             llamacpp:tokens_predicted_seconds_total 2.4\n\
+             llamacpp:requests_processing 3\n\
+             llamacpp:requests_deferred 2\n",
+        )
+    } else if request.starts_with("GET /v1/health ") {
+        (200, r#"{"status":"ok"}"#)
+    } else {
+        (404, "")
+    }
+}
+
+/// How long to wait for the runner's first snapshot.
+///
+/// A liveness bound, not a latency budget. `run_loop` builds a
+/// `HostCollector` before its first tick, and on Windows the first one in a
+/// process spends about 1.4s initialising the CPU counters on an idle machine
+/// (later ones take about 1ms). Each test gets a fresh process under nextest,
+/// so every test pays that, and more under load.
+const FIRST_SNAPSHOT_BOUND: Duration = Duration::from_secs(30);
+
+/// Wait until the runner has put its first snapshot in `ring`.
+///
+/// Bounded by [`FIRST_SNAPSHOT_BOUND`] and nothing else, so a test that waits
+/// on later ticks can give those their own short deadline: a runner that
+/// starts and then stalls still fails quickly.
+async fn wait_for_first_snapshot(ring: &Mutex<SnapshotRing>) {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + FIRST_SNAPSHOT_BOUND;
+    while ring.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() <= deadline,
+            "the runner produced no snapshot within {FIRST_SNAPSHOT_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -108,8 +162,7 @@ async fn runner_broadcasts_snapshots_and_bench_rows() {
         .await;
     });
 
-    // First Snapshot should land within ~500ms.
-    let first = timeout(Duration::from_secs(2), rx.recv())
+    let first = timeout(FIRST_SNAPSHOT_BOUND, rx.recv())
         .await
         .expect("snapshot timeout")
         .expect("recv");
@@ -167,6 +220,9 @@ async fn ring_accumulates_snapshots_for_replay() {
         .await;
     });
 
+    wait_for_first_snapshot(&ring).await;
+
+    // Two more 100ms ticks after the first snapshot.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let n = ring.lock().unwrap().len();
@@ -227,8 +283,8 @@ async fn bench_ring_accumulates_rows_for_replay() {
         .await;
     });
 
-    // Let the runner take at least one tick so the tailer is initialized.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Let the runner take its first tick so the tailer is initialized.
+    wait_for_first_snapshot(&ring).await;
 
     {
         use std::io::Write;
@@ -352,17 +408,14 @@ async fn scrape_warning_persists_between_scrape_ticks() {
             .expect("event timeout")
             .expect("recv");
         let Event::Snapshot(snap) = ev else { continue };
-        let warned = snap
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("instance scrape:"));
+        let warned = snap.warnings.iter().any(|w| w.starts_with("vllm scrape:"));
         if !seen_warned {
             seen_warned = warned;
             continue;
         }
         assert!(
             warned,
-            "instance scrape warning dropped on a non-scrape tick: {:?}",
+            "vllm scrape warning dropped on a non-scrape tick: {:?}",
             snap.warnings
         );
         checked += 1;
@@ -374,10 +427,13 @@ async fn scrape_warning_persists_between_scrape_ticks() {
     let _ = server.await;
 }
 
-#[tokio::test]
-async fn managed_lemonade_falls_back_from_stale_metrics_to_live_stats() {
+/// Run the loop over one managed Lemonade record at `port` until `check` accepts
+/// its row.
+async fn await_managed_lemonade(
+    port: u16,
+    check: impl Fn(&rocm_dash_core::metrics::Instance) -> bool,
+) -> rocm_dash_core::metrics::Instance {
     let dir = tempfile::tempdir().unwrap();
-    let (port, server) = spawn_http_server(lemonade_stats).await;
     std::fs::write(
         dir.path().join("svc.json"),
         format!(
@@ -409,7 +465,7 @@ async fn managed_lemonade_falls_back_from_stale_metrics_to_live_stats() {
     });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
+    let instance = loop {
         let event = timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("event timeout")
@@ -419,23 +475,185 @@ async fn managed_lemonade_falls_back_from_stale_metrics_to_live_stats() {
                 .instances
                 .iter()
                 .find(|instance| instance.container_id == "svc-lemon")
-            && instance.gen_tps == Some(42.0)
+            && check(instance)
         {
-            assert_eq!(instance.ttft_ms, Some(120.0));
-            assert_eq!(instance.tpot_ms, Some(30.0));
-            assert_eq!(instance.gpu_ids, vec!["0"]);
-            break;
+            break instance.clone();
         }
         assert!(
             std::time::Instant::now() < deadline,
             "managed Lemonade telemetry never reached a snapshot"
         );
+    };
+    runner.abort();
+    let _ = runner.await;
+    instance
+}
+
+#[tokio::test]
+async fn managed_direct_llama_server_reports_its_own_metrics() {
+    let (port, server) = spawn_http_server(direct_llama).await;
+    // The token counter does not move, so its rate is a real zero.
+    let instance = await_managed_lemonade(port, |instance| instance.gen_tps == Some(0.0)).await;
+    assert_eq!(instance.running_reqs, Some(3));
+    assert_eq!(instance.waiting_reqs, Some(2));
+    assert!(!instance.gen_tps_last_request, "a counter rate is live");
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn managed_lemonade_falls_back_from_stale_metrics_to_live_stats() {
+    let (port, server) = spawn_http_server(lemonade_stats).await;
+    let instance = await_managed_lemonade(port, |instance| instance.gen_tps == Some(42.0)).await;
+    assert_eq!(instance.ttft_ms, Some(120.0));
+    assert_eq!(instance.tpot_ms, Some(30.0));
+    assert_eq!(instance.gpu_ids, vec!["0"]);
+    server.abort();
+    let _ = server.await;
+}
+
+/// A "running" managed vLLM service on a port nothing listens on: every scrape
+/// of it fails.
+const DEAD_VLLM_SERVICE: &str = r#"{"service_id":"svc-dead","engine":"vllm","model_ref":"m",
+    "canonical_model_id":"m","host":"127.0.0.1","port":1,"endpoint_url":"http://127.0.0.1:1/v1",
+    "mode":"managed","status":"running","created_at_unix_ms":1}"#;
+
+/// The first snapshot received for which `matches` holds, within
+/// [`FIRST_SNAPSHOT_BOUND`].
+async fn snapshot_where(
+    rx: &mut broadcast::Receiver<Event>,
+    matches: impl Fn(&Snapshot) -> bool + Send + Sync,
+) -> Snapshot {
+    timeout(FIRST_SNAPSHOT_BOUND, async {
+        loop {
+            match rx.recv().await {
+                Ok(Event::Snapshot(snap)) if matches(&snap) => return snap,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("broadcast channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("no matching snapshot within the bound")
+}
+
+/// A scrape warning is replaced when the scrape cadence runs again, not added
+/// to: however many scrapes have failed, the header carries one `vllm scrape:`
+/// line. Pins the reset that sits ahead of the scrape stages in the loop.
+#[tokio::test]
+async fn scrape_warning_is_replaced_by_each_scrape_not_accumulated() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("svc.json"), DEAD_VLLM_SERVICE).unwrap();
+
+    let (tx, mut rx) = broadcast::channel::<Event>(64);
+    let services_dir = dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let opts = runner::RunnerOptions {
+            services_dir: Some(services_dir),
+            instance_tick: Duration::from_millis(200),
+            ..Default::default()
+        };
+        runner::run_loop(
+            Some(Duration::from_millis(100)),
+            tx,
+            Arc::new(Mutex::new(SnapshotRing::new(32))),
+            Arc::new(Mutex::new(BenchRing::new(4))),
+            None,
+            opts,
+        )
+        .await;
+    });
+
+    let scrape_warnings = |snap: &Snapshot| {
+        snap.warnings
+            .iter()
+            .filter(|w| w.starts_with("vllm scrape:"))
+            .count()
+    };
+    snapshot_where(&mut rx, |snap| scrape_warnings(snap) > 0).await;
+    // A scrape runs on every second tick, so these span several failed scrapes.
+    for _ in 0..12 {
+        let snap = snapshot_where(&mut rx, |_| true).await;
+        assert_eq!(
+            scrape_warnings(&snap),
+            1,
+            "one failing target, one warning line: {:?}",
+            snap.warnings
+        );
     }
 
-    runner.abort();
-    server.abort();
-    let _ = runner.await;
-    let _ = server.await;
+    handle.abort();
+    let _ = handle.await;
+}
+
+/// The header lists warnings in a fixed order: the GPU's first, then the
+/// discovery sources' (Docker, the registry, Lemonade), then the scrapes'. This
+/// pins GPU, then registry, then scrape.
+#[tokio::test]
+async fn warnings_are_listed_gpu_then_registry_then_scrape() {
+    let dir = tempfile::tempdir().unwrap();
+    let services_dir = dir.path().join("services");
+    std::fs::create_dir(&services_dir).unwrap();
+    std::fs::write(services_dir.join("svc.json"), DEAD_VLLM_SERVICE).unwrap();
+
+    let (tx, mut rx) = broadcast::channel::<Event>(64);
+    let runner_dir = services_dir.clone();
+    let handle = tokio::spawn(async move {
+        let opts = runner::RunnerOptions {
+            services_dir: Some(runner_dir),
+            discovery_tick: Duration::from_millis(100),
+            instance_tick: Duration::from_millis(200),
+            // A binary that does not exist, run without the device pre-flight:
+            // detection fails the same way on every host.
+            amd_smi_binary: Some("/nonexistent/amd-smi".into()),
+            amd_smi_skip_device_preflight: true,
+            ..Default::default()
+        };
+        runner::run_loop(
+            Some(Duration::from_millis(100)),
+            tx,
+            Arc::new(Mutex::new(SnapshotRing::new(32))),
+            Arc::new(Mutex::new(BenchRing::new(4))),
+            None,
+            opts,
+        )
+        .await;
+    });
+
+    // The service is discovered and its scrape fails; only then break the
+    // registry, which keeps what is known and so keeps the scrape failing.
+    snapshot_where(&mut rx, |snap| {
+        snap.warnings.iter().any(|w| w.starts_with("vllm scrape:"))
+    })
+    .await;
+    std::fs::remove_dir_all(&services_dir).unwrap();
+    std::fs::write(&services_dir, b"not a directory").unwrap();
+
+    let snap = snapshot_where(&mut rx, |snap| {
+        snap.warnings
+            .iter()
+            .any(|w| w.starts_with("managed registry:"))
+    })
+    .await;
+    let position = |prefix: &str| {
+        snap.warnings
+            .iter()
+            .position(|w| w.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` warning in {:?}", snap.warnings))
+    };
+    let (gpu, registry, scrape) = (
+        position("amd-smi unavailable"),
+        position("managed registry:"),
+        position("vllm scrape:"),
+    );
+    assert!(
+        gpu < registry && registry < scrape,
+        "expected GPU, registry, scrape in that order: {:?}",
+        snap.warnings
+    );
+
+    handle.abort();
+    let _ = handle.await;
 }
 
 /// Regression: a slow `amd-smi` startup must NOT delay managed-service discovery.
@@ -566,8 +784,8 @@ async fn slow_gpu_detection_does_not_delay_service_discovery() {
     );
 }
 
-/// `amd_smi_gpu_reachable: true` (the rocm-core verdict — KFD/DRM on Linux,
-/// ROCDXG bridge on WSL) is a plumbing-presence signal, not proof that amd-smi
+/// `amd_smi_wsl_gpu_reachable: true` (the rocm-core verdict on a WSL host: the
+/// ROCDXG bridge is ready) is a plumbing-presence signal, not proof that amd-smi
 /// can actually enumerate a supported GPU. On WSL, ROCDXG can report ready on
 /// an APU/GPU model ROCm does not support at all, so `amd-smi version` still
 /// fails. That contradiction must produce a warning that says so, distinct
@@ -590,11 +808,11 @@ async fn gpu_reachable_but_amd_smi_failing_warns_of_the_contradiction_not_inacce
     let handle = tokio::spawn(async move {
         let opts = runner::RunnerOptions {
             amd_smi_binary: Some(fake_bin),
-            // Force the fake through the real detection path, mirroring how
-            // `apps/rocm` threads `rocm_core::has_usable_amd_gpu()` through:
-            // `amd_smi_gpu_reachable: true` alone satisfies the real pre-flight.
-            amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: true,
+            // Force the fake through detection on a GPU-less host. The flag
+            // below only words the warning; the real pre-flight would decline
+            // here and the contradiction message would never be reached.
+            amd_smi_skip_device_preflight: true,
+            amd_smi_wsl_gpu_reachable: true,
             disable_vllm_metrics: true,
             ..Default::default()
         };
@@ -649,36 +867,28 @@ async fn gpu_reachable_but_amd_smi_failing_warns_of_the_contradiction_not_inacce
     );
 }
 
-/// The production wiring (`apps/rocm/src/dash.rs` threading
-/// `is_wsl_host() && rocm_core::has_usable_amd_gpu()` into
-/// `RunnerOptions.amd_smi_gpu_reachable`) is only exercised through
-/// `AmdSmiCollector::detect_with_binary`'s real device pre-flight —
-/// `amd_smi_skip_device_preflight: false` here, unlike the tests above.
-/// Without this, the `gpu_reachable` OR-branch in `preflight_passes` could be
-/// reverted and nothing would fail (the branch is a symmetric OR, so swapping
-/// its two `bool` arguments is behaviour-preserving and not something an
-/// integration test at this layer can catch either way).
+/// The real pre-flight keeps `amd-smi` from running on a host with no usable
+/// GPU: with `amd_smi_skip_device_preflight: false` the fake must never produce
+/// telemetry. The pre-flight is `rocm_core::amd_smi_preflight_passes`, which
+/// reads the host itself; the test skips where that verdict is `true` (a
+/// readable `/dev/kfd`, or a WSL host with a reachable GPU), since the fake
+/// would then rightly run.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gpu_reachable_without_kfd_lets_amd_smi_run_through_the_real_preflight() {
+async fn a_host_the_preflight_declines_never_runs_amd_smi() {
     use rocm_core::fake_executable::write_fake_executable;
 
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/kfd")
-        .is_ok()
-    {
+    if rocm_core::amd_smi_preflight_passes() {
         eprintln!(
-            "skipping: this test requires no accessible /dev/kfd, so it exercises the \
-             reachability OR-branch rather than the device-node one"
+            "skipping: this test requires a host the pre-flight declines, but this host passes it"
         );
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
 
-    // Succeeds on every subcommand `version`/`metric --json`/`static --json`/
-    // `topology --json` all get called; only `metric` needs a real payload.
+    // If this ran it would prove telemetry, but the pre-flight must reject it
+    // first.
     let fake = dir.path().join("amd-smi-ok");
     write_fake_executable(&fake,
         "#!/bin/sh\ncase \"$1\" in\n  metric) echo '{\"gpu_data\":[{\"gpu\":0}]}' ;;\n  *) echo '{}' ;;\nesac\n",
@@ -691,89 +901,6 @@ async fn gpu_reachable_without_kfd_lets_amd_smi_run_through_the_real_preflight()
         let opts = runner::RunnerOptions {
             amd_smi_binary: Some(fake_bin),
             amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: true,
-            disable_vllm_metrics: true,
-            ..Default::default()
-        };
-        runner::run_loop(
-            Some(Duration::from_millis(50)),
-            tx,
-            Arc::new(Mutex::new(SnapshotRing::new(512))),
-            Arc::new(Mutex::new(BenchRing::new(4))),
-            None,
-            opts,
-        )
-        .await;
-    });
-
-    // See the comment on the same shape above: an outer deadline, not a
-    // per-message timeout, so a reverted preflight (never emitting a
-    // non-empty `gpus`) fails red at 10s instead of hanging forever.
-    let overall = Duration::from_secs(10);
-    let mut found = false;
-    let _ = timeout(overall, async {
-        loop {
-            match rx.recv().await {
-                Ok(Event::Snapshot(snap)) if !snap.gpus.is_empty() => {
-                    found = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    })
-    .await;
-
-    handle.abort();
-    let _ = handle.await;
-
-    assert!(
-        found,
-        "gpu_reachable: true must let the real device pre-flight pass and the fake amd-smi \
-         produce telemetry within 10s, even with no accessible /dev/kfd on this host"
-    );
-}
-
-/// Sibling of the above with `amd_smi_gpu_reachable: false`: pins the negative
-/// direction (reachability false must not let the fake `amd-smi` run without
-/// an accessible `/dev/kfd`). Relies on this test host having no accessible
-/// `/dev/kfd` (true in CI and on this WSL host, which is the whole premise of
-/// the WSL amd-smi detection this PR adds) — on a dev machine with a real,
-/// readable GPU device this precondition doesn't hold, so the test skips
-/// itself instead of failing red.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gpu_unreachable_without_kfd_never_runs_amd_smi() {
-    use rocm_core::fake_executable::write_fake_executable;
-
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/kfd")
-        .is_ok()
-    {
-        eprintln!("skipping: this test requires no accessible /dev/kfd, but this host has one");
-        return;
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-
-    // Same fake as above: if this ran, it would prove telemetry, but the
-    // pre-flight must reject it first since neither OR-condition holds.
-    let fake = dir.path().join("amd-smi-ok");
-    write_fake_executable(&fake,
-        "#!/bin/sh\ncase \"$1\" in\n  metric) echo '{\"gpu_data\":[{\"gpu\":0}]}' ;;\n  *) echo '{}' ;;\nesac\n",
-    )
-    .unwrap();
-
-    let (tx, mut rx) = broadcast::channel::<Event>(512);
-    let fake_bin = fake.into_os_string();
-    let handle = tokio::spawn(async move {
-        let opts = runner::RunnerOptions {
-            amd_smi_binary: Some(fake_bin),
-            amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: false,
             disable_vllm_metrics: true,
             ..Default::default()
         };
@@ -798,8 +925,7 @@ async fn gpu_unreachable_without_kfd_never_runs_amd_smi() {
                 Ok(Event::Snapshot(snap)) => {
                     assert!(
                         snap.gpus.is_empty(),
-                        "amd-smi must never run when neither gpu_reachable nor a readable \
-                         /dev/kfd hold"
+                        "amd-smi must never run when the pre-flight declines the host"
                     );
                     snapshots_seen += 1;
                     if snapshots_seen >= 5 {

@@ -30,13 +30,17 @@ This workflow adds OSS safety and verification guardrails on top of normal dev f
 
 - Solve the reported problem, not an adjacent symptom.
 - Be explicit about what is verified versus assumed.
-- Never silently skip verification; if a check cannot run, state it clearly.
+- Never silently skip verification; if a check you are expected to run cannot run, state it clearly (§8 says which those are).
 - Surface options and tradeoffs when multiple approaches are valid.
 - Require explicit user approval for high-blast-radius actions:
   - force-pushes
   - opening/closing/merging PRs
   - public comments/review replies
   - changes to shared or public state
+- Before proposing or executing a force-push, check the PR's live review/approval state — not just the user's go-ahead for the push itself:
+  - query `gh pr view {pr} --repo OWNER/REPO --json reviews,reviewDecision` and check both fields, since `reviewDecision` alone can read `REVIEW_REQUIRED` even while a reviewer already holds a standing `APPROVED` or `CHANGES_REQUESTED` review
+  - if either field shows a current reviewer opinion, flag it when asking the user for that force-push approval
+  - whether the push itself dismisses an existing review depends on this repo's branch-protection or ruleset settings, not on which commit the review targeted — don't try to compute that yourself, and flag it anyway when unsure
 
 ## 2) Company Identity Required, Internal Content Forbidden
 
@@ -46,11 +50,10 @@ Identity requirements stay intact:
 - include DCO sign-off (`git commit -s`)
 - keep commit signing enabled when configured; do not bypass with `--no-gpg-sign`, `-n`, or `--no-verify`
 
-Signing and sign-off are now **enforced**, not just policy: local prek hooks
-check signing config on every commit (`commit-signing-configured`) and verify
-the full range on push (`verify-commits`), and a blocking CI gate
-(`commit-signatures`) re-checks every PR with GitHub "Verified" status. See
-`docs/commit-signatures.md`.
+Signing and sign-off are **enforced** by the hooks and CI, not just policy:
+[docs/commit-signatures.md](docs/commit-signatures.md) says how to set up signing and
+register the key on GitHub, and [`.pre-commit-config.yaml`](.pre-commit-config.yaml) and
+the `commit-signatures` job in [`ci.yml`](.github/workflows/ci.yml) run the checks.
 
 Content restrictions for upstream surfaces:
 
@@ -61,16 +64,16 @@ Content restrictions for upstream surfaces:
 
 Use neutral external framing (for example: "backend" or "gateway") rather than internal or vendor-specific ownership phrasing.
 
-Leak scan before each upstream push/PR/comment batch:
+Leak scan before each upstream push/PR/comment batch (where the PR is based on another branch, such as a stacked PR's parent or a `release/vX.Y.Z` branch, use the `origin/<base>` of that branch in place of `origin/main`):
 
 ```bash
 INTERNAL_KEYWORDS_PATTERN='internal|confidential|proprietary|private|jira|confluence|\.corp|\.internal'
-git diff <upstream-base>..HEAD \
+git diff origin/main..HEAD \
   | grep -inE "$INTERNAL_KEYWORDS_PATTERN" \
   && echo "REVIEW each hit" || echo "diff clean"
 ```
 
-This default pattern is intentionally generic so the workflow runs as-is. Refine `INTERNAL_KEYWORDS_PATTERN` with your organization's internal names and systems. Also manually review non-diff text surfaces (PR body, comments, issue text, branch name).
+`diff clean` means only that no pattern matched; a `git` error printed above it means the scan did not run. This default pattern is intentionally generic: refine `INTERNAL_KEYWORDS_PATTERN` with your organization's internal names and systems. Also manually review non-diff text surfaces (PR body, comments, issue text, branch name).
 
 ## 3) Reproduce First, Then Fix The Actual Issue
 
@@ -97,9 +100,12 @@ definitions when no existing scenario already covers it:
 - if a scenario for the behavior already exists, say in the PR text which `@id:` it is
   and that the change makes it pass — do not silently rely on it
 - if the scenario can only run on a gated lane (`@requires-gpu`, `@nightly`), say so in
-  the PR text and name the lane that will exercise it
+  the PR text and name the lane that will exercise it; moving an existing scenario out of
+  an e2e run that gates a merge and onto such a lane is justified as §8 says
 - purely internal changes (refactors, CI plumbing, docs) do not need one; say why in the
   PR text rather than leaving it unexplained
+
+Run the scenarios with `cargo xtask e2e` (§8).
 
 **A message about the CLI's own behavior is asserted together with the behavior.** When a
 change adds or edits a line the CLI prints about what it just did, what it will do next,
@@ -115,7 +121,7 @@ resulting state in the same test. Three shapes need this:
 A test that only pins the wording certifies the string, not the truth of it, and a pin
 over a false claim holds the claim in place. Where the text genuinely has to be pinned on
 its own, the assertion carries a comment naming the test that proves the behavior — see
-`setup_reset_cli_output_is_plain_and_persists_first_time_prompt` in `apps/rocm/src/main.rs`,
+`setup_reset_cli_output_is_plain_and_persists_first_time_prompt` in [`apps/rocm/src/setup_cmd.rs`](apps/rocm/src/setup_cmd.rs),
 which pins the onboarding line and points at
 `startup_focus_gate_only_opens_onboarding_for_explicit_setup_focus` for the behavior
 itself.
@@ -123,8 +129,65 @@ itself.
 The message and the code it describes are usually in different functions and often
 different files, so nothing links them by construction. Where the printed line can be
 derived from the same value the branch is taken on — as `preapproved_install_line` in
-`apps/rocm/src/therock.rs` derives it from the approval source — prefer that: a message
-computed from the decision cannot disagree with it.
+`apps/rocm/src/therock/consent.rs` derives it from the approval source — prefer that: a
+message computed from the decision cannot disagree with it.
+
+**A comment or doc line a change adds or edits that states how the code behaves is checked
+against that code, and one that is the reason for a decision also names where the code
+makes it true.** A decision such as narrowing a test's scope, documenting a limitation,
+choosing a design, or dropping a guard often rests on one sentence: a reviewer who accepts
+the sentence accepts the decision, and no test reads a comment. Before pushing, open the
+code each claim describes and confirm it. Where the claim is the reason for a decision,
+also name the place as a file and a function, constant or test
+([runner.rs](crates/rocm-dash-daemon/src/runner.rs)'s `cycle_timestamp`), never as a line
+number, which goes stale with the next edit above it. Where the decision rests on timing
+or ordering, the claim names where the mechanism that enforces it is defined, not only
+that one exists. State an invariant rather than a count: "every engine crate" survives a
+new engine, where "the three engine crates" silently stops being true. When a review
+finding makes you rewrite such a sentence, check the replacement the same way: a narrower
+claim is harder to doubt, not more likely to be right.
+
+**A new test is shown to fail when the code it covers is broken.** Before pushing, break
+the branch under test (revert the guard, swap `max` for `sum`, replace `get(i)` with
+`get(0)`) and confirm the test goes red. A test that stays green with its target removed
+is not coverage. An assertion such as `contains("0.0%")` can be satisfied by unrelated
+text on screen; assert the specific value. Fixtures hold values the real source can
+produce, for example nothing above 4 GiB from a 32-bit WMI field.
+
+**A new state flag, placeholder, or "loading" display starts from a state matrix.** Before
+writing it, list every lifecycle state it can be observed in (for a streaming display:
+initial, connecting, connected with no data yet, connected with an empty result,
+disconnected before and after the first data, reconnect, replay end; a one-shot
+progress placeholder has no reconnect or replay rows, so list the states it does have)
+and write the expected output for each, with
+a test per row. Every "pending" state needs an exit on every path that never delivers
+data. Fixing only the state a reviewer named invites the next round to name its sibling;
+when a finding is one instance of a class, fix the class and list the sibling cases in
+the reply.
+
+**A fix, guard or hardening applied at one place is checked against the other sites that
+share its defect.** Code that does the same thing elsewhere keeps the old behavior: a guard
+at one of several sites, or in a shared helper that a hand-rolled copy never calls, protects
+nothing the others reach. Search for the defect itself (an unguarded write, an unbounded
+read), not only for the symbol you changed, across the repository (scripts, workflows and
+`cfg(windows)` branches count). The PR text names the pattern or command searched and where
+it was run, and says for each other site found whether it was changed or left as it is,
+and why: a site that must differ keeps its reason, and a site left for a follow-up is named.
+A search that finds nothing is a complete answer once the PR text says how it was run. The
+state-matrix rule above governs a missing lifecycle state; for a code site a reviewer names,
+its disposition (changed, or left and why) goes in the reply to that thread as well as in
+the PR text.
+
+**Platform-gated code gets a test that runs on its gate.** When a `cfg(windows)` path
+cannot be driven by e2e, put its logic behind a pure helper or an injectable function
+(a script runner, a clock) so a unit test runs on the Windows CI job, including the error
+and timeout paths. If a path stays untested, say which and why in the PR text.
+
+**A value two programs or files act on is defined once, and the other reads it.** A
+version tag or a sentinel string lives in one constant, or one file, that the other side
+imports, loads or is generated from. A test ties the two sides together only where neither
+can read the other: a workflow file and a Rust constant, say, where no build step passes
+one to the other. Where one side can read the other, it reads, and no test is needed.
 
 ## 4) Live State Verification Before Any External Claim
 
@@ -143,14 +206,7 @@ After rebase/cherry-pick/merge, grep for conflict markers:
 grep -rn "^<<<<<<<\|^=======\|^>>>>>>>" .
 ```
 
-For leak scans, use upstream base `origin/main` (or upstream default branch if different):
-
-```bash
-INTERNAL_KEYWORDS_PATTERN='internal|confidential|proprietary|private|jira|confluence|\.corp|\.internal'
-git diff origin/main..HEAD \
-  | grep -inE "$INTERNAL_KEYWORDS_PATTERN" \
-  && echo "REVIEW each hit" || echo "diff clean"
-```
+Leak scans use the command in §2, with the base §2 says to use.
 
 Planning and scratch artifacts are not repository documentation. Keep `plans/`,
 implementation logs, and agent working notes out of commits; durable design
@@ -165,69 +221,136 @@ Understand existing patterns first:
 - sibling implementations in `apps/`, `crates/`, and `engines/`
 - existing tests and conventions in `docs/testing.md`
 
+Read the project's goals in the [Manifesto](README.md#manifesto) section of
+`README.md` before planning a change. Where the approach a request or ticket
+asks for would work against one of them (a manual workaround step, a build
+installed for a GPU it was not built for), raise the conflict with the user
+before implementing it. Where nobody can be asked, implement nothing that
+conflicts, do the rest only where it stands on its own, and name the conflict
+in the final report. The request states one need, and the goals are what the
+project has decided to trade other needs against. The goals only govern
+choices this file leaves open; every rule elsewhere in it, such as §6's ban on
+silent CPU fallback, still binds whatever the user answers.
+
 Fix at the correct layer (root cause), not by shrinking symptom visibility.
 If approach choice is ambiguous, present alternatives and recommend one.
 
-Keep docs and behavior claims in sync while editing:
+**One owner per fact.** The owner is what makes the fact true: the code,
+config, workflow, help text or generated file, with the comments beside it; for
+a policy no artifact enforces, the document that states it. A document states
+intent, rules and how a user or an agent uses the product, and names the owner
+of any detail the owner holds exactly (a figure, a name or version, the list of
+flags, which job runs a check). Do not add text whose only job is to restate
+such a detail, or a test whose only job is to hold a copy of it against its
+owner (a copy of a helper function that has to stay is §6's case, whose test is
+wanted): the copy drifts from what runs with nothing to notice, and the test
+keeps it alive by making every change to the owner edit it too. When a change
+leaves such a copy wrong, delete it and any assertion whose only job is to hold
+it, and name the owner (§8 says what deleting a test owes), except the
+transitional copies below. A copy that has to stay names its owner beside it; a
+README names it by the command or setting a user knows, never a source symbol
+(the README bullet below). Text with another job is not such a copy, whichever
+document holds it: a step that tells a user what to run, or a statement of what
+a file is for, is corrected in the same change that makes it wrong, never in a
+follow-up.
+
+**Transitional copies.** Copies held against their owner by a test exist today.
+This paragraph governs them over the delete clause above until a change removes
+them, and goes with them. They stay until then: a change that makes one wrong
+corrects it in that same change and keeps its test passing. Unless its bullet
+below says otherwise, a change may remove one and its test (§8's rule on
+deleting a test applies), and none is required to. The ban on adding text or a
+test above applies to them as to any copy.
+
+The examples are not the full list:
+
+- the [reference.md](skills/rocm-doctor/reference.md) table and the
+  [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
+  fixture bullet describes: they stay until ROCMAI-1822 decides on them
+- the test in [cli.rs](apps/rocm/src/cli.rs) that holds the README's Quick
+  reference table to the commands `rocm --help` lists: it stays until
+  ROCMAI-1812 and ROCMAI-1813 decide on the command reference
+- the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
+  in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
+  the workflows declare
+
+A test that ties a workflow to a Rust constant (`ci.yml` to `ABOUT_VERSION`,
+say, in `cargo_about_pins_in_workflows_match_tpn_about_version` in
+[workflow_contract.rs](xtask/src/workflow_contract.rs)) is not a transitional
+copy but §3's case, where neither side can read the other.
+
+For the docs, PR text and commit messages a change touches or owes:
 
 - when a command's flags, defaults, arguments, or observable behavior
-  change, update README.md, its --help/doc comment, docs/testing.md, and
-  docs/manual-testing.md in the same change — do not leave user-facing docs
-  for a follow-up
-- the same behavior claim (e.g. "does X automatically") often repeats across
-  README.md, --help doc comments, printed CLI output, and docs/*.md; each
-  drifts independently, so grep for the claim's wording across all of them,
-  not just the surface you're editing, and check each against the actual
-  code path
+  change, update its --help/doc comment in the same change: it owns the
+  flags, defaults and arguments
+- README.md and the pages under `docs/rocm-docs/` are written for someone
+  installing and trying ROCm CLI: words a user would use, no source symbol
+  names (function or type names), and no changelog wording (what changed or
+  was fixed in a version), which belongs in the release notes
 - cite a specific repo file in markdown as a link relative to the citing
   file — `[fix.rs](../crates/rocm-core/src/fix.rs)` from `docs/` — not as a
-  bare backtick path: the `docs-links` CI job and the `lychee` prek hook
-  fail when a link's target is moved or deleted, but cannot see a bare
-  path go stale. Point at a line by naming the symbol, never as
-  `file.rs:42` (lychee reads `:42` as part of the filename and fails); a
-  `#L42` anchor on a source file passes but is never checked. Commit a
-  newly linked file together with the link: the hook checks the working
-  tree, CI only committed files. Keep a mention bare when no tracked file
-  is meant — a generic "don't grow `main.rs`", a deleted file named
+  bare backtick path: the link check ([lychee.toml](lychee.toml)) fails when a
+  link's target is moved or deleted, but cannot see a bare path go stale.
+  Point at a line by naming the symbol, never as `file.rs:42` (the check
+  reads `:42` as part of the filename and fails); a `#L42` anchor on a
+  source file passes but is never checked. Commit a newly linked file
+  together with the link: CI sees only what is committed. Keep a mention
+  bare when no tracked file is meant — a generic "don't grow `main.rs`", a deleted file named
   historically, a glob, gitignored or generated output such as cucumber's
   `report.json` — and where the rule does not apply: `.github/` (its
   templates become issue and PR bodies, where a relative link breaks),
-  `docs/rocm-docs/` (Sphinx source built into a separate site, excluded
-  from `docs-links`), README.md and CONTRIBUTING.md (`{include}`d into
-  that site, where `docs-build`'s `sphinx-build -W` fails on a link to a
-  file outside it), and a link leaving a skill folder in `skills/`
-  (published or embedded elsewhere, §7). This covers citations you add or
+  `docs/rocm-docs/` (Sphinx source built into a separate site;
+  [lychee.toml](lychee.toml) says why the link check skips it), README.md and
+  CONTRIBUTING.md, and a link leaving a skill folder in `skills/` (published or embedded elsewhere, §7). This covers citations you add or
   edit, not converting existing bare paths in an unrelated change
+- write the PR body from the final diff, not the first commit, and re-read it after
+  every review-fix commit: it lists every user-visible change (including ones on other
+  platforms), names the lane that exercises the new behavior, and states the reason when
+  there is no scenario
+- hold the branch's commit messages to the same bar: pull requests here are normally
+  squash-merged with the branch's commit messages as the default squash body (rebase-merge
+  is also enabled; either way each commit message lands in public history). Each
+  describes what its own commit does, in words still true at the branch head. A message
+  whose words a later commit made misleading — a cross-reference to a section, item or
+  name that a later commit changed — is reworded before merge; a commit whose whole
+  subject a later commit removed is folded into that commit or dropped instead. Either
+  rewrites pushed commits, which needs a force-push, which needs approval (§1)
 
 ## 6) rocm-cli Architecture Guardrails
 
-Current workspace members:
-
-- apps: `apps/rocm`, `apps/rocmd`
-- shared crates: `crates/rocm-core`, `crates/rocm-engine-protocol`
-- engine crates: `engines/lemonade`, `engines/vllm`
-
-Shared UI components — reuse rather than hand-rolling new ones:
-`apps/rocm/src/cli_progress.rs`'s `Spinner` for a caller-driven indicator that
-only advances when the caller's own loop ticks it (e.g. `serve`'s
-HTTP-polling wait loop); that same file's `AnimatedSpinner` for progress that
-must keep animating between caller updates, which can go quiet for long
-stretches (e.g. a download or the ComfyUI/SDK extraction spinner); and
-`crates/rocm-dash-tui/src/ui/approval.rs` for approval-state prompts.
-
-Guardrails:
-
-- new subsystems/subcommands: default their domain implementation to its own file from day one (full domain extraction, e.g. `therock.rs`/`comfyui.rs` — private `mod` in `apps/rocm`, accessed via qualified paths; the clap command enum and its dispatch function usually stay in `main.rs`, though not always — see `docs/architecture.md`'s `bootstrap.rs` note), not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; see `docs/architecture.md` for the module map and the mechanical-relocation alternative used for dispatch-adjacent clusters
+- new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; the "Where new code goes" section of [docs/architecture.md](docs/architecture.md#where-new-code-goes) says where a new command's enum, dispatch and handler go
+- a module doc (`//!`) says why the file exists, its role and boundary, or a rationale or constraint the code does not show, or points at an owner by file and symbol; it does not restate what the code says and makes no claim about other callers or files. A file whose role is clear from its name and contents needs one short line or none. Nothing checks module docs, and no document keeps an entry per file
 - `crates/rocm-engine-protocol` is a contract surface; verify all impacted engines after protocol changes
 - first-party crate-layering invariants (e.g. `rocmd` must never depend on `rocm`) are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`); a new first-party dependency edge failing that check means the edge needs review, not a bypass
+- source file size is checked by `cargo xtask check-module-size` ([`module_size.rs`](xtask/src/module_size.rs), which owns the limit): a PR that would push a file past it splits the file in the same change; do not raise the limit or opt a file out. A file over it is split before anything else merges, for the reason the module-size step's comment in [`ci.yml`](.github/workflows/ci.yml) gives
+- helper duplication is checked by `cargo xtask check-duplicate-helpers` ([`duplicate_helpers.rs`](xtask/src/duplicate_helpers.rs), whose module doc says what it sees and what it does not, and whose failure text says how to fix each kind of group it reports and what an entry for it has to say): move a copy it reports to the shared crate and call it from each place, rather than listing it in [`duplicate-helpers.toml`](duplicate-helpers.toml). An entry whose group is gone is removed, so the list does not outlive the copies it names. A copy that has to stay meets the bar of the look-for-an-existing-helper bullet below. What the check does not see, the search in that bullet and review cover
 - preserve strict GPU-required behavior; do not introduce silent CPU fallback
 - respect platform gates (for example, native Windows handling for vLLM)
-- pin third-party GitHub Actions to a full commit SHA with a trailing `# vX.Y.Z` comment, never a moving tag (`@v2`, `@main`); a retagged or compromised action otherwise enters CI silently. Bump the SHA and comment together when upgrading
-- before hand-rolling CLI output (completion reports, progress/spinner indicators, confirmation/approval prompts), check for and reuse the existing shared components (e.g. `apps/rocm/src/cli_report.rs::ActionReport`) instead of duplicating the pattern inline; extend the shared component if it doesn't yet cover the needed case
+- pin third-party GitHub Actions to a full commit SHA with a trailing version comment, never a moving tag (`@v2`, `@main`); a retagged or compromised action otherwise enters CI silently. Bump the SHA and its trailing version comment together when upgrading
+- before hand-rolling CLI output (completion reports, progress/spinner indicators, confirmation/approval prompts, `Try:` recovery footers, marked listings, `--json` output) or dash-TUI code (approval prompts, job consoles, panels, status colors, text fields, scrolling, keyboard shortcuts), look for a shared component in the overview in [docs/architecture.md](docs/architecture.md), and reuse it instead of duplicating the pattern inline (e.g. [`cli_report.rs`](apps/rocm/src/cli_report.rs)'s `ActionReport`); extend the component if it does not yet cover the needed case. The CLI and the dash-TUI each have their own set, and the two are not interchangeable. `cargo test -p xtask dash_text_edit_contract` ([`dash_text_edit_contract.rs`](xtask/src/dash_text_edit_contract.rs)) fails a hand-rolled text-field edit in the dash-TUI
+- before adding any other helper function (formatting, parsing, endpoint or path handling, a file or HTTP utility), look for one that already does the job: search the crate you are in, `crates/rocm-core` and `crates/rocm-engine-protocol` by name and by purpose, and the shared components the bullet above points to. Use it, or extend it where it nearly fits. A helper that a second module or crate needs goes to the lowest crate both callers may depend on, normally `crates/rocm-core`, and is not copied: a copy keeps the old behavior when the original is fixed, so the callers of the copy do not get the fix. A copy that has to stay, such as the dash-TUI's `quote_display_arg` (the dash-TUI may not depend on `rocm-core`, see [`crate_edges.rs`](xtask/src/crate_edges.rs)), says why in a comment and is held equal to its original by a test, as the property test in [`shell_quote.rs`](apps/rocm/src/shell_quote.rs) holds that one
 - supported host platforms are Windows and Linux only (including WSL where documented)
 - platforms outside Windows/Linux are unsupported; do not implement, debug, or "fix" unsupported-platform behavior
   - if a test fails only on unsupported platforms (e.g., macOS), skip or mark as out of scope; do not alter logic to make it pass
   - add a comment documenting why the test is skipped (e.g., `#[cfg_attr(not(target_os = "linux"), ignore)]`)
+- subprocess and FFI code, checked before pushing:
+  - a `tokio::process` child awaited under a `timeout` sets `kill_on_drop(true)`, so a
+    timeout that fires does not leak it; children deliberately detached to outlive the
+    CLI (`detach_background_command`) are exempt
+  - blocking FFI runs under `spawn_blocking`, never on an async worker; a `timeout`
+    around `spawn_blocking` drops only the join handle, so the thread still leaks:
+    give the blocking call its own deadline or cancellation flag instead
+  - DLLs load by absolute path, not by bare name
+  - do not pair two independently ordered lists by index when they share an id;
+    correlate by id. Where no id exists, positional pairing is allowed only as the last
+    resort after every stronger identifier (device id, name) has been tried, as
+    `fill_unidentified_gpus_from_hipinfo` in [windows.rs](crates/rocm-core/src/examine/windows.rs) does;
+    otherwise degrade to "unknown", never to a guess on multi-adapter hosts
+  - check the documented width and range of every WMI or Win32 field before trusting
+    it (a 32-bit field saturates at 4 GiB)
+  - choose a ticker's `MissedTickBehavior` deliberately, and do not let a slow source
+    block the fast ones sharing its tick
 
 ## 7) Local Assistant And Tool-Use Policy Consistency
 
@@ -247,100 +370,93 @@ Required consistency points:
 ### `skills/rocm-doctor/` — published from here, and a test fixture
 
 `skills/rocm-cli-assistant/SKILL.md` is compiled into the binary
-(`include_str!` in `apps/rocm/src/main.rs`). `skills/rocm-doctor/` is different
+(`include_str!` in `apps/rocm/src/chat/turn.rs`) and put verbatim into the chat
+system prompt, so it takes no YAML frontmatter. `skills/rocm-doctor/` is different
 on two counts, and both change how you edit it:
 
 - **This repo is its source of truth.** The skill is a thin driver over the
   `rocm` binary, so it is versioned with the binary and lives here.
-  [`amd/skills`](https://github.com/amd/skills) is still in Phase-1
-  incubation for this skill: it carries no automated federation for
-  `rocm-doctor` yet — `.github/federation.json` there only declares
-  `AMD-AGI/TraceLens` as a source, and this skill instead sits under
-  `staging/rocm-doctor`, outside any job's coverage. Until federation picks it
-  up, the rocm-cli team hand-syncs `staging/rocm-doctor` from this folder
-  whenever it changes materially. So edit it here, and never edit the
-  `amd/skills` copy directly — the next hand-sync overwrites it.
+  [`amd/skills`](https://github.com/amd/skills) vendors a copy that
+  tracks `main` here. So edit it here, and never edit the `amd/skills` copy directly — the next
+  update from here overwrites it. [docs/skill-quality.md](docs/skill-quality.md)
+  says how the copy is updated and graded.
 - **`reference.md` is an e2e fixture.** `tests/e2e-cucumber/features/rocm_doctor_skill.feature`
   parses its closed-catalog table and compares it to what `rocm fix` reports.
-  The failure catalog itself is authoritative in `crates/rocm-core/src/fix.rs`
-  (the `RECIPES` list) and `crates/rocm-core/src/diagnose.rs` (each mode's
-  checker and OS scoping) — adding, renaming, or re-scoping a failure mode
-  means changing the CLI **first**, then the two docs. That feature is what
-  catches you if you forget.
+  The failure catalog itself is authoritative in [fix/catalog.rs](crates/rocm-core/src/fix/catalog.rs)
+  (the `RECIPES` list) and [diagnose.rs](crates/rocm-core/src/diagnose.rs) with
+  the modules it declares, such as [catalog.rs](crates/rocm-core/src/diagnose/catalog.rs)
+  (each mode's checker and OS scoping) — adding, renaming, or re-scoping a
+  failure mode means changing the CLI **first**, then the two docs. That feature is what
+  catches you if you forget. Some sentences in
+  [SKILL.md](skills/rocm-doctor/SKILL.md) are fixtures too: tests find them by a
+  fixed phrase and read the number or list after it. The module doc of
+  [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) names those
+  phrases and the test that reads each, so read it before rewording one. Scenario
+  skill-07 holds the `contract_version` N that Phase 0 requires equal to the one
+  `rocm fix --json` publishes, and skill-08 holds the apply replay in the skill's
+  `evals/` equal to what `rocm fix` prints. Raise N only after a release
+  publishes that contract. The vendored copy tracks `main`, and the installer
+  that Phase 0 offers installs the release channel, so an earlier raise would
+  make the published skill stop on every released CLI. N moves only for a
+  removal or a type change, so an added flag, fix id or field never moves it
+  and cannot tell the skill that the installed CLI lacks it. Text a change adds or edits in `SKILL.md` or
+  `reference.md` that depends on such an addition names the release that first
+  has it, or says no release has it yet and is revised when one does, as the
+  `symptom_matched` note does ("absent before v0.3.0"): an agent on a released
+  CLI follows the text and meets an exit 2 or a missing field. An
+  addition is in a release when its pull request is in that tag's history, so
+  look for its number there (`git log <tag> --grep='(#<n>)'`) and not with
+  `git tag --contains`: releases are cut from `release/vX.Y.Z` by cherry-picking,
+  so the commit that merged to `main` is in no tag. §5's transitional copies
+  include the table and these sentences.
 
-The folder is excluded from `licenserc.toml`: `SKILL.md` must open with YAML
-frontmatter for the skill loader, and skills published this way carry no
-license headers of their own. The licence is stated in `skill-card.md`
-instead.
+Files in the folder carry no license header; [licenserc.toml](licenserc.toml)
+says why, and where the licence is stated instead.
 
-Two checks gate it, and they cover different things:
+These checks cover it, and they cover different things:
 
-- **`skill-evals` (skillscope, advisory today)** — the frontmatter an agent
-  runtime parses, the `evals/evals.json` coverage bar (at least 3 prompts that
-  should trigger the skill and 2 near misses that should not), the
-  `skill-card.md` sections, and every internal markdown link. It is not yet a
-  required status check in branch protection: an admin must add its exact
-  context, `Skill checks (skillscope)` (the job's `name:`, not the
-  `skill-evals` job id), before a red run actually blocks a merge. Reproduce
-  it locally with
-  `uv tool install git+https://github.com/amd/skillscope@v0.1.0`, then
-  `skillscope structural --skills-dir 'skills/rocm-doctor' --skill-files
-  skill-card.md --skill-sections Description,Owner,License`. Add `--external`
-  to check the outbound URLs too; CI does not, because a rate-limited host is
-  not a broken link.
-- **`rocm_doctor_skill.feature` (e2e, blocking)** — whether the prose still
-  describes the binary, as above.
+- **skillgauge** — whether the skill is well-formed for an agent runtime; the
+  comments above its job and its step in [ci.yml](.github/workflows/ci.yml)
+  say what it checks and how to reproduce it locally.
+- **`rocm_doctor_skill.feature`** — whether the prose still describes the
+  binary, as above.
 
-Neither grades whether the skill actually *fires*. That is skillscope's
-`routing` and `behavioral`, which need an authenticated `claude` CLI and an
-`ANTHROPIC_API_KEY` this repo does not have. The dataset is written and checked
-so those can be switched on without further work.
+## 8) Verification: Hooks And CI Gate
 
-`skills/rocm-cli-assistant/` is **not** in scope for skillscope: it is embedded
-verbatim into the chat system prompt with `include_str!`, so the YAML
-frontmatter a published skill needs would end up inside that prompt.
+Gating is automated in two tiers, and the PR author is responsible for the checks passing.
 
-## 8) Verification Matrix For This Repo
+A fact about CI or the hooks (which job, hook or stage runs a check, on which events or files, under which name, with which flags or version, and whether it is required) is owned by the workflow, config or code that runs it (§5), with a comment beside it where whoever changes that file reads it. A value a workflow and code both act on (a feature name) falls under §3's rule for a value two programs or files act on.
 
-Minimum quality gate before upstream-ready status:
+- Hooks run checks locally, before CI does. Install them as [CONTRIBUTING.md](CONTRIBUTING.md) says; [`.pre-commit-config.yaml`](.pre-commit-config.yaml) owns which hook runs at which stage, on which files, and why. A hook that skipped is a check CI still runs, so it needs no disclosure: saying exactly what was not run applies to the by-hand checks below.
+- CI is the authority: the workflows under `.github/workflows/` (start at [`ci.yml`](.github/workflows/ci.yml)) own what runs where and when, and §12 says to drive it to green.
+- `cargo test` does not run the e2e scenarios §3 requires ([`tests/e2e-cucumber/Cargo.toml`](tests/e2e-cucumber/Cargo.toml) says why). `cargo xtask e2e` runs the scenarios (`cargo xtask e2e -- -n <regex>` selects some while you write them); CI runs them, and [`classify-changes/action.yml`](.github/actions/classify-changes/action.yml) decides on which pull requests. A green run does not show that a gated scenario ran: see §3 and [the e2e README](tests/e2e-cucumber/README.md).
+- When a change touches code or tests behind the `e2e-test-hooks` feature, run by hand the commands of the clippy and test steps in [`ci.yml`](.github/workflows/ci.yml) that name `e2e-test-hooks`; their comments say what each covers.
 
-```bash
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-python scripts/smoke_local.py
-```
+Beyond the hooks and CI, the by-hand checks you owe are the live acceptance runs and manual checks that [`docs/testing.md`](docs/testing.md) and [`docs/manual-testing.md`](docs/manual-testing.md) give for the area you touched, for example the nightly `serve-88` scenario of [`model_serving.feature`](tests/e2e-cucumber/features/model_serving.feature) on a GPU host (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n serve-88`). Where a step in either doc no longer matches `--help` or README.md, follow those and name the stale step in the PR text. A GPU is optional but recommended for engine work; where you have one, those runs must pass, and otherwise they are expected to fail gracefully with clear messaging. If such a check could not run, say exactly what was not run and why in the PR text. A check you find yourself running by hand every time belongs in a hook or a CI job, so add it there instead of to this file.
 
 Deleting or weakening a test is a change in its own right: every crate has a committed
 coverage floor in `coverage-floors.toml`, and `cargo xtask coverage` fails when one drops
 below it. If a drop is legitimate, re-bless with `cargo xtask coverage --bless` and say in
 the commit why — do not re-bless to clear a red check.
 
-When relevant to touched behavior, also run targeted checks from `docs/testing.md`, such as:
-
-- focused Rust test groups for touched modules
-- engine-specific GPU self-tests (`--self-test`) or live GPU tests when hardware is available
-- release gate checks for release-path changes (`python scripts/release_readiness.py --self-test`,
-  and the install-lifecycle scenarios: `E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e`)
-
-**Execution environment expectations:**
-
-- By default, tests run on the developer's local machine (Linux or Windows, GPU optional but recommended for engine tests)
-- GPU tests must pass on hardware if available locally; otherwise, they are expected to fail gracefully with clear messaging
-- CI gates run on dedicated hardware and may have different results than local runs; use CI as the authoritative verification
-- If a required check cannot run locally (e.g., GPU not available), say exactly what was not run and why in PR description
+Moving a scenario out of an e2e run that gates a merge is a deletion too, in any change
+including CI plumbing, and no coverage floor catches it. A tag that makes an existing
+scenario skip there (`@nightly`, `@requires-gpu`; [expectation.rs](tests/e2e-cucumber/src/expectation.rs)
+resolves each tag) removes its pre-merge coverage as surely as deleting it, though the
+diff shows only a tag. Justify it as a deletion: the PR text names, for each direction the
+behavior could be broken in (for a flag, hardcoded on and hardcoded off), which blocking
+check still fails. A scenario that is the only pre-merge guard for a seam no unit test
+reaches says so in a comment beside it, as
+`@id:therock-next-09-wheel-devel-adds-the-toolchain` does; when such a scenario slows or
+destabilizes a neighbor, fix the neighbor at its own layer instead of moving the guard.
 
 ## 9) Release Trust And Signing Requirements
 
-For release-affecting changes, follow `docs/release-trust.md`. In brief:
+For release-affecting changes, follow [docs/release-trust.md](docs/release-trust.md): it owns the checksum and signature policy, key management and the signing workflows. These rules hold for every release-affecting change:
 
-- checksum sidecars are required
-- detached signatures are required when release policy mandates them
-- do not bypass required signature modes
-- preserve metadata/index signature verification behavior when enabled
-
-Production signing and trust roots are owner-controlled inputs; do not substitute ad hoc keys as production trust anchors.
-
-See `docs/release-trust.md` for the full policy, key management, and signing workflows.
+- do not bypass a required signature mode (that document says which flags and variables require one)
+- preserve metadata and index signature verification behavior when it is enabled
+- production signing and trust roots are owner-controlled inputs; do not substitute ad hoc keys as production trust anchors
 
 ## 10) Vendored Upstream Trees
 
@@ -357,8 +473,24 @@ If a vendored upstream tree is introduced in the future, apply the following rul
 - avoid AI-generated boilerplate footers
 - do not resolve reviewer threads you did not author; reply with fix commit context
 - if reviewed code must be updated, explain what changed since review
+- before resuming review-feedback work on a PR you authored, first check for review comments with no reply yet (same `in_reply_to_id` cross-reference technique below)
 - automated reviewers (e.g. Copilot) can post new findings on a commit that itself fixed earlier findings; after pushing a fix and replying to the original threads, re-fetch PR comments once more before treating the review round as closed
 - to check whether a review comment already has a reply, do not call `gh api repos/OWNER/REPO/pulls/comments/$id/replies` (GET); it 404s. Fetch the full list (`gh api repos/OWNER/REPO/pulls/{pr}/comments --paginate`) and cross-reference each comment's `in_reply_to_id` against other comments' `id`s
+- when reviewing a revision that answers review feedback, diff it whole against the revision you last reviewed, the same way the author does (**Review-fix commits** below), not only the lines your finding named: a remediation is written in a narrow window, gets the least scrutiny, and is where new defects arrive
+- when reviewing, treat a comment or doc line in the diff that states how the code behaves as a claim to check against that code (§3), not as context; one that is the reason for a decision (§3 says which) is checked before you approve, including that it names where the code makes it true
+- when reviewing, ask for the search and what became of each site when a PR fixes, guards or hardens one place (§3)
+- when reviewing, look for an existing equivalent of every non-trivial helper the diff adds, in the places §6 names, before accepting it; one that exists is a finding whether the new helper is a verbatim copy or a near-copy
+- when reviewing a change to README.md or a page under `docs/rocm-docs/`, check what it adds against the audience §5 states for them
+- when reviewing, check the diff against "One owner per fact" (§5)
+- when reviewing, before marking an objection blocking because it rests on a timing, ordering, concurrency or "this cannot happen" argument, name the mechanism it assumes and where that is defined (file and symbol); an objection whose mechanism you cannot locate is posted as a question, not a blocking finding
+- when reviewing, read the commit messages as well as the diff: each lands in public history on `main`, in the squash commit's body or, under rebase-merge, as a commit of its own (§5)
+
+**Review-fix commits** — a commit answering review feedback is reviewed by its author as a whole change:
+
+- diff it against the head the reviewer saw (the `commit.oid` of the review it answers, from `gh pr view <pr> --json reviews`, §1), not only the lines the finding named, and say in the reply whether it changes behavior outside the finding
+- once the base has moved into the branch since the review, by a rebase or by merging the base in, `git diff <reviewed-head>..HEAD` also shows everything the base gained. Fetch the PR's base branch (for a stacked PR, the branch it depends on, not `main`) and diff with `git range-diff origin/<base> <reviewed-head> HEAD` instead, reading in full each commit it marks new or changed. A commit it marks removed is either the base's old history, where the base was force-pushed, or a commit dropped from the branch since the review, so check which before setting one aside. `git range-diff` skips merge commits, so read a merge that resolved conflicts with `git show <merge>`
+- once a force-push has taken the reviewed head off the branch, a clone that never had it fetches it by its full SHA first, while the host still retains it (`git fetch origin <reviewed-head>`)
+- a review-fix commit does not widen what a documented user-facing option means or authorizes (a `--yes` that starts granting a second consent); where widening is needed, it is its own commit, described as such in the PR body, that changes the option's help text and docs together with its behavior
 
 **Stacked and dependent PRs:**
 
@@ -379,6 +511,8 @@ Watch checks to completion and drive to all-green.
 
 A red check means "not ready" until resolved.
 
+A review-fix commit is pushed like any other: run the §13 checklist before pushing it.
+
 ## 13) Upstream Pre-flight Checklist
 
 Run this checklist before any upstream push, PR update, issue update, or public reply:
@@ -388,12 +522,24 @@ Run this checklist before any upstream push, PR update, issue update, or public 
 3. Issue reproduced; fix validated against same repro plus boundaries — *§3*
 4. Regression test added and passing at the appropriate level — *§3*
 5. User-observable behavior covered by a scenario (or its absence justified) — *§3*
-6. Required local gates run (or explicitly documented gaps) — *§8*
+6. Hooks installed; any by-hand check that could not run named in the PR text; CI and hook facts left in the files that run them — *§8*
 7. Leak scan completed across diff and non-diff text surfaces — *§2*
 8. Employer identity (if required), DCO sign-off, and commit-signing requirements preserved — *§2*
 9. Scope remains one logical change at correct layer — *§11*
 10. CI watched to completion and driven to green — *§12*
 11. User approval obtained for any high-blast-radius external action — *§1*
+12. Force-push's live review/approval state checked before proposing or executing one — *§1*
+13. Review comments checked for unreplied threads before resuming review-feedback work — *§11*
+14. New tests shown to fail when their target is broken; state matrix written for new state or placeholders; platform-gated logic covered by a test that runs on its gate — *§3*
+15. PR body matches the final diff — *§5*
+16. Subprocess/FFI checklist applied to any new process or driver call — *§6*
+17. Comments and doc lines this change adds or edits that state how the code behaves checked against that code; each that is the reason for a decision names where the code makes it true — *§3*
+18. Review-fix commits diffed whole against the reviewed head; no documented option widened inside one — *§11*
+19. Any existing scenario moved out of an e2e run that gates a merge justified as a deletion — *§8*
+20. Every commit message describes its own commit in words still true at the branch head — *§5*
+21. A fix, guard or hardening applied at one place checked against the other sites that share its defect — *§3*
+22. Every helper this change adds checked against existing ones before it was written; a copy that stays says why and has a test holding it equal to its original — *§6*
+23. "One owner per fact" followed — *§5*
 
 ## 14) Related Internal Workflows
 
@@ -405,7 +551,7 @@ This workflow is advisory and human-enforced. Violations are addressed through:
 
 - **Pre-push review**: Activate this workflow before pushing; review each step
 - **Code review**: Upstream maintainers may request alignment if issues are found
-- **CI gates**: Section 8 checks block CI; ensure all pass before opening PR
+- **CI gates**: required CI checks block merges; once the PR is open, drive every check to green (§12)
 - **Incident response**: If a leak or policy violation reaches upstream, document the root cause and adjust workflow
 
 This file defines OSS safety, verification, and publication guardrails for rocm-cli.
@@ -414,12 +560,12 @@ This file defines OSS safety, verification, and publication guardrails for rocm-
 
 ### Issue tracker
 
-Issues are tracked in the `mikeroySoft/rocm-cli` fork, not the upstream `ROCm/rocm-cli` repository. See `docs/agents/issue-tracker.md`.
+Issues are tracked in the `mikeroySoft/rocm-cli` fork, not the upstream `ROCm/rocm-cli` repository. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
 
 ### Triage labels
 
-The five canonical triage roles use their default label names. See `docs/agents/triage-labels.md`.
+The five canonical triage roles use their default label names. See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
 
 ### Domain docs
 
-This is a single-context repo: use root `CONTEXT.md` and `docs/adr/`, created lazily. See `docs/agents/domain.md`.
+This is a single-context repo: use root `CONTEXT.md` and `docs/adr/`, created lazily. See [docs/agents/domain.md](docs/agents/domain.md).
