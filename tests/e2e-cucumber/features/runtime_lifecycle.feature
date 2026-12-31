@@ -577,3 +577,40 @@ Feature: Runtime lifecycle state machine
     When the user adopts an interpreter into a channel that does not exist
     Then the CLI refuses the channel as a usage error that lists release and nightly
     And no runtime is registered
+
+  # A system SDK has no Python environment, so a vLLM server cannot be restarted
+  # onto it: the restart would stop the working server and then fail to start its
+  # replacement. The report must therefore not offer the restart it offers for
+  # every other runtime (`runtime-lifecycle-10`).
+  @id:runtime-lifecycle-adopt-system-does-not-offer-to-move-servers @requires-os:linux
+  Scenario: runtime-lifecycle-40 - Adopting and activating a system SDK says running servers cannot be moved to it
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime is active
+    And a system ROCm SDK on this machine
+    When the user adopts the system SDK and activates it
+    Then the report names the server left on the first runtime and says it cannot be moved to the system SDK
+    And the system SDK is the active runtime
+    And the server record still names the first runtime
+
+  # The same restart asked for by hand. The refusal has to come before the
+  # switch: the active runtime and the server are both as they were.
+  @id:runtime-lifecycle-activate-system-refuses-restart-services @requires-os:linux
+  Scenario: runtime-lifecycle-41 - Activating a system SDK with --restart-services is refused and leaves the server running
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime is active
+    And an adopted system ROCm SDK that is not active
+    When the user activates the system SDK restarting services with confirmation
+    Then the CLI refuses to move servers to the system SDK and names activating without the restart
+    And the first runtime was left active
+    And the server record still names the first runtime
+
+  # `rollback` reaches a system SDK through the recorded rollback target rather
+  # than a name the user typed, so it needs its own proof.
+  @id:runtime-lifecycle-rollback-to-system-refuses-restart-services @requires-os:linux
+  Scenario: runtime-lifecycle-42 - Rolling back to a system SDK with --restart-services is refused and leaves the server running
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime was activated after a system ROCm SDK
+    When the user rolls back restarting services with confirmation
+    Then the CLI refuses to move servers to the system SDK and names rolling back without the restart
+    And the first runtime was left active
+    And the server record still names the first runtime

@@ -108,6 +108,12 @@ pub(crate) struct RuntimeServiceReconciliation {
     /// on: a service left in `stale` by a failed attempt is not one that flag
     /// would move, because it was just tried.
     pub(crate) restart_attempted: bool,
+    /// Whether the runtime being activated is an adopted system SDK. It has no
+    /// Python environment, and every service in `stale` runs on an engine that
+    /// needs one (`ensure_engine_manifest_is_managed` in
+    /// `engine_install_env.rs` refuses such an engine there), so a restart onto
+    /// it would stop a working server and fail to start its replacement.
+    pub(crate) onto_system_sdk: bool,
 }
 
 /// Classify one record against the runtime key being activated.
@@ -199,7 +205,12 @@ pub(crate) fn reconcile_services_for_runtime(
     manifests: &[therock::InstalledRuntimeManifest],
     runtime_key: &str,
 ) -> Result<RuntimeServiceReconciliation> {
-    let mut reconciliation = RuntimeServiceReconciliation::default();
+    let mut reconciliation = RuntimeServiceReconciliation {
+        onto_system_sdk: manifests
+            .iter()
+            .any(|manifest| manifest.runtime_key == runtime_key && manifest.is_system()),
+        ..RuntimeServiceReconciliation::default()
+    };
     for record in load_managed_services(paths)? {
         if !managed_service_is_live(&record) {
             continue;
@@ -309,7 +320,17 @@ pub(crate) fn render_runtime_service_reconciliation(
     // is the one invocation that moves the servers without moving the runtime —
     // and `activate_runtime` leaves `previous_runtime_key` alone on that path,
     // so following this note keeps the rollback target the next line offers.
-    if !services.stale.is_empty() && !services.restart_attempted {
+    if services.stale.is_empty() || services.restart_attempted {
+        return output;
+    }
+    if services.onto_system_sdk {
+        let _ = writeln!(
+            output,
+            "  note: those keep serving on their recorded runtime; they cannot be moved to \
+             `{active_runtime_key}`, because a system ROCm SDK has no Python environment for \
+             their engine"
+        );
+    } else {
         let _ = writeln!(
             output,
             "  note: those keep serving on their recorded runtime until they are restarted; \

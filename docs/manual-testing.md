@@ -3924,6 +3924,7 @@ rocm runtimes list
 rocm update
 rocm update --apply --runtime <runtime-key>
 rocm engines install vllm --runtime-id <runtime-key>
+rocm runtimes activate <runtime-key> --restart-services --yes
 rocm runtimes uninstall <runtime-key> --yes
 ```
 
@@ -3937,6 +3938,8 @@ Expected result:
   its key refuses and points at the distribution's package tooling.
 - `rocm engines install` refuses the key, because the SDK has no managed Python,
   and never selects the runtime on its own.
+- `activate --restart-services` refuses the key and says nothing was switched or
+  restarted, because no local server could run on the SDK.
 - `uninstall` removes only the record. The files under `/tmp/rocm-fixture` are the
   same before and after the whole sequence.
 

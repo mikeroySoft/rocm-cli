@@ -2387,6 +2387,157 @@ async fn switch_kept_despite_failed_restart(world: &mut E2eWorld) {
     );
 }
 
+/// Key the system SDK scenarios adopt their SDK under.
+const SYSTEM_KEY: &str = "system-rocm-e2e";
+
+/// The smallest folder `rocm runtimes adopt-system` accepts: a recorded version,
+/// the HIP library and one ROCm tool.
+fn plant_system_sdk(world: &E2eWorld) -> PathBuf {
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let sdk = root.path().join("system-sdk");
+    for (file, text) in [
+        (".info/version", "6.4.1"),
+        ("lib/libamdhip64.so", ""),
+        ("bin/rocminfo", ""),
+    ] {
+        let file = sdk.join(file);
+        std::fs::create_dir_all(file.parent().expect("a fixture file has a parent"))
+            .expect("failed to create the system SDK folder");
+        std::fs::write(file, text).expect("failed to write a system SDK file");
+    }
+    sdk
+}
+
+/// `rocm runtimes adopt-system` for the planted SDK, plus `extra` flags.
+fn adopt_system(world: &mut E2eWorld, extra: &[&str]) {
+    let sdk = plant_system_sdk(world).to_string_lossy().into_owned();
+    let mut args = vec![
+        "runtimes",
+        "adopt-system",
+        "--root",
+        &sdk,
+        "--runtime-key",
+        SYSTEM_KEY,
+    ];
+    args.extend(extra);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    record(world, stdout, stderr, rc);
+}
+
+#[given("a system ROCm SDK on this machine")]
+async fn system_sdk_on_machine(world: &mut E2eWorld) {
+    plant_system_sdk(world);
+}
+
+#[given("an adopted system ROCm SDK that is not active")]
+async fn adopted_system_sdk(world: &mut E2eWorld) {
+    adopt_system(world, &[]);
+    ok_output(world);
+}
+
+#[given("the first runtime was activated after a system ROCm SDK")]
+async fn first_runtime_after_system_sdk(world: &mut E2eWorld) {
+    adopt_system(world, &["--activate"]);
+    ok_output(world);
+    crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
+}
+
+#[when("the user adopts the system SDK and activates it")]
+async fn adopt_and_activate_system_sdk(world: &mut E2eWorld) {
+    adopt_system(world, &["--activate"]);
+}
+
+#[when("the user activates the system SDK restarting services with confirmation")]
+async fn activate_system_restart_services(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            "runtimes",
+            "activate",
+            SYSTEM_KEY,
+            "--restart-services",
+            "--yes",
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[when("the user rolls back restarting services with confirmation")]
+async fn rollback_restart_services(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &["runtimes", "rollback", "--restart-services", "--yes"],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the report names the server left on the first runtime and says it cannot be moved to the system SDK"
+)]
+async fn report_says_server_cannot_move(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert_eq!(
+        ids_listed_under(&out, "services_on_previous_runtime"),
+        [SERVICE_ID],
+        "the live server is still on {FIRST_KEY}, got:\n{out}"
+    );
+    assert!(
+        out.contains(&format!("they cannot be moved to `{SYSTEM_KEY}`")),
+        "expected the report to say the server cannot move, got:\n{out}"
+    );
+    assert!(
+        !world.stdout_and_stderr().contains("--restart-services"),
+        "following that advice would take the server down:\n{}",
+        world.stdout_and_stderr()
+    );
+}
+
+#[then("the system SDK is the active runtime")]
+async fn system_sdk_is_active(world: &mut E2eWorld) {
+    assert_eq!(active_runtime_key(world), SYSTEM_KEY);
+}
+
+/// The refusal, its promise that nothing happened, and the command it names. The
+/// steps after it check that promise on disk.
+fn assert_move_to_system_sdk_refused(world: &E2eWorld, retry: &str) {
+    let output = world.stdout_and_stderr();
+    assert_ne!(world.cli_rc, Some(0), "expected a refusal, got:\n{output}");
+    assert!(
+        output.contains(&format!("cannot be moved to `{SYSTEM_KEY}`"))
+            && output.contains("Nothing was switched or restarted."),
+        "expected the refusal to say why and that nothing changed, got:\n{output}"
+    );
+    assert!(
+        output.lines().any(|line| line == format!("Try: {retry}")),
+        "expected `{retry}` as the way forward, got:\n{output}"
+    );
+}
+
+#[then(
+    "the CLI refuses to move servers to the system SDK and names activating without the restart"
+)]
+async fn activate_system_restart_refused(world: &mut E2eWorld) {
+    assert_move_to_system_sdk_refused(world, &format!("rocm runtimes activate {SYSTEM_KEY}"));
+}
+
+#[then(
+    "the CLI refuses to move servers to the system SDK and names rolling back without the restart"
+)]
+async fn rollback_to_system_restart_refused(world: &mut E2eWorld) {
+    assert_move_to_system_sdk_refused(world, "rocm runtimes rollback");
+}
+
+#[then("the first runtime was left active")]
+async fn first_runtime_left_active(world: &mut E2eWorld) {
+    let output = world.stdout_and_stderr();
+    assert_eq!(active_runtime_key(world), FIRST_KEY, "{output}");
+    assert_eq!(
+        config_active_runtime_key(world).as_deref(),
+        Some(FIRST_KEY),
+        "{output}"
+    );
+}
+
 #[then("the server record still names the first runtime")]
 async fn server_record_still_names_first_runtime(world: &mut E2eWorld) {
     let record = read_service_record(world, SERVICE_ID);

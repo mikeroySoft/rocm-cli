@@ -259,6 +259,7 @@ pub(crate) enum RuntimesCommand {
         /// Runtime key or friendly runtime selector.
         runtime: String,
         /// Restart running local servers so they use the newly active runtime.
+        /// Refused for an adopted system ROCm SDK, which cannot run them.
         #[arg(long)]
         restart_services: bool,
         /// Approve restarting running local servers. Pass it with
@@ -279,6 +280,7 @@ undo more than one activation."
     )]
     Rollback {
         /// Restart running local servers so they use the restored runtime.
+        /// Refused for an adopted system ROCm SDK, which cannot run them.
         #[arg(long)]
         restart_services: bool,
         /// Approve restarting running local servers. Pass it with

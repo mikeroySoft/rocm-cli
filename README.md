@@ -1668,6 +1668,10 @@ from the record. Only servers on an engine that brings its own runtime
 (`lemonade`) are never counted. An `env_id` recorded in a service record is not
 a pin and does not exempt the server.
 
+When the runtime being activated is an adopted system ROCm SDK, the note says
+instead that those servers cannot be moved to it: the SDK has no Python
+environment for their engine. They keep serving on the runtime they have.
+
 The same summary appears in the `rocm install sdk` and
 `rocm update --apply --activate` reports. Those commands activate a runtime
 without taking `--restart-services` themselves, so the note names the
@@ -1690,7 +1694,9 @@ instead of leaving them behind; each one is put on the new runtime and then
 restarted. Moving a server also clears any `env_id` stored in its record; the
 engine writes its own back on the next launch. That restarts running servers,
 so it requires `--yes` and never prompts, even at a terminal, unlike
-`rocm services restart <service-id>`, which asks there.
+`rocm services restart <service-id>`, which asks there. With an adopted system
+ROCm SDK as the runtime to switch to, `--restart-services` is refused before
+anything is switched or stopped.
 
 After each restart the command waits up to 45 seconds for the server to answer
 an inference request, and the summary lists the outcomes separately:
