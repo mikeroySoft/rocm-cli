@@ -36,7 +36,7 @@ pub(crate) use crate::runtime_registry::{
     validate_runtime_manifest_for_activation,
 };
 use crate::runtime_registry::{
-    RuntimeProvenance, unusable_status_text, write_active_runtime_marker,
+    RuntimeProvenance, still_registered_runtime, unusable_status_text, write_active_runtime_marker,
 };
 pub(crate) use crate::runtime_uninstall::{
     InstallRootDecision, lemonade_record_report_line, should_remove_runtime_install_root,
@@ -79,52 +79,31 @@ pub(crate) fn ensure_runtime_service_restart_approved(command: &RuntimesCommand)
     }
 }
 
-/// Refuse `--restart-services` when the runtime being switched to is an adopted
-/// system SDK. No server a restart would move can start there (see
+/// Record in `services` whether `target`, the runtime being switched to, is an
+/// adopted system SDK, and refuse `--restart-services` when it is. No server a restart would move can start there (see
 /// `RuntimeServiceReconciliation::onto_system_sdk`), and the restart stops the
-/// old server before it finds that out.
+/// old server before it finds that out. `retry` is the switch without the flag.
 ///
-/// A selector that names no runtime, and a missing rollback target, are left to
-/// the switch itself, which reports them.
-fn ensure_restart_target_can_run_services(
-    paths: &AppPaths,
-    config: &RocmCliConfig,
-    command: &RuntimesCommand,
+/// Called under the config lock with the manifest the switch is about to
+/// record, so the runtime judged here is the runtime switched to, whatever
+/// another command did to the rollback target or the registry before that.
+fn judge_restart_target(
+    services: &mut runtime_services::RuntimeServiceReconciliation,
+    target: &therock::InstalledRuntimeManifest,
+    restart_services: bool,
+    retry: &str,
 ) -> Result<()> {
-    let (selector, retry) = match command {
-        RuntimesCommand::Activate {
-            runtime,
-            restart_services: true,
-            ..
-        } => (
-            Some(runtime.as_str()),
-            format!("rocm runtimes activate {}", shell_quote(runtime)),
-        ),
-        RuntimesCommand::Rollback {
-            restart_services: true,
-            ..
-        } => (
-            config.previous_runtime_key.as_deref(),
-            "rocm runtimes rollback".to_owned(),
-        ),
-        _ => return Ok(()),
-    };
-    let Some(selector) = selector else {
-        return Ok(());
-    };
-    let manifests = therock::load_runtime_manifests(paths)?;
-    if let Ok(manifest) = select_runtime_manifest(&manifests, selector)
-        && manifest.is_system()
-    {
+    services.onto_system_sdk = target.is_system();
+    if restart_services && services.onto_system_sdk {
         bail!(with_try(
             format_args!(
                 "running local servers cannot be moved to `{}`, because a system ROCm SDK has no \
                  Python environment for their engine. Nothing was switched or restarted. Without \
                  --restart-services the runtime is switched and the servers keep running on the \
                  one they have.",
-                manifest.runtime_key
+                target.runtime_key
             ),
-            &retry
+            retry
         ));
     }
     Ok(())
@@ -138,7 +117,6 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
     // previously active runtime in place, not switch the runtime and then
     // decline the half of the job the user actually asked for.
     ensure_runtime_service_restart_approved(&command)?;
-    ensure_restart_target_can_run_services(&paths, &config, &command)?;
 
     match command {
         RuntimesCommand::List { json } => {
@@ -149,7 +127,8 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
             restart_services,
             yes: _,
         } => {
-            let mut result = activate_runtime(&paths, &mut config, &runtime)?;
+            let mut result =
+                activate_runtime_with(&paths, &mut config, &runtime, restart_services)?;
             if restart_services {
                 runtime_services::restart_stale_runtime_services(
                     &paths,
@@ -205,7 +184,7 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
             restart_services,
             yes: _,
         } => {
-            let mut result = rollback_runtime(&paths, &mut config)?;
+            let mut result = rollback_runtime(&paths, &mut config, restart_services)?;
             if restart_services {
                 runtime_services::restart_stale_runtime_services(
                     &paths,
@@ -1201,13 +1180,32 @@ pub(crate) fn activate_runtime(
     config: &mut RocmCliConfig,
     selector: &str,
 ) -> Result<RuntimeActivationResult> {
+    activate_runtime_with(paths, config, selector, false)
+}
+
+/// [`activate_runtime`] for a caller that may go on to restart the servers the
+/// switch leaves behind. With `restart_services`, a target they cannot be moved
+/// to is refused before anything is written.
+fn activate_runtime_with(
+    paths: &AppPaths,
+    config: &mut RocmCliConfig,
+    selector: &str,
+    restart_services: bool,
+) -> Result<RuntimeActivationResult> {
     let manifests = therock::load_runtime_manifests(paths)?;
     let manifest = select_runtime_manifest(&manifests, selector)?;
     validate_runtime_manifest_for_activation(manifest)?;
     let runtime_key = manifest.runtime_key.clone();
     let services = check_live_services(paths, &manifests, &runtime_key, "the switch to")?;
     with_activation_lock(paths, config, |lock, config| {
-        activate_runtime_locked(paths, lock, config, &runtime_key, services)
+        activate_runtime_locked(
+            paths,
+            lock,
+            config,
+            &runtime_key,
+            restart_services,
+            services,
+        )
     })
 }
 
@@ -1261,17 +1259,20 @@ fn with_activation_lock(
 
 /// The part of [`activate_runtime`] under the config lock. The registry is read
 /// again here, so a runtime removed since the live servers were checked is
-/// refused rather than activated.
+/// refused rather than activated, and one replaced since is judged as it is now.
 fn activate_runtime_locked(
     paths: &AppPaths,
     lock: &ConfigLock,
     config: &mut RocmCliConfig,
     runtime_key: &str,
-    services: runtime_services::RuntimeServiceReconciliation,
+    restart_services: bool,
+    mut services: runtime_services::RuntimeServiceReconciliation,
 ) -> Result<RuntimeActivationResult> {
     let manifests = therock::load_runtime_manifests(paths)?;
-    let manifest = select_runtime_manifest(&manifests, runtime_key)?;
+    let manifest = still_registered_runtime(&manifests, runtime_key)?;
     validate_runtime_manifest_for_activation(manifest)?;
+    let retry = format!("rocm runtimes activate {}", shell_quote(runtime_key));
+    judge_restart_target(&mut services, manifest, restart_services, &retry)?;
     let current = current_runtime_manifest(config, &manifests);
     // Re-selecting the runtime already in use is a no-op to the user: they have
     // not left anything, so there is no new rollback target — and no reason to
@@ -1342,10 +1343,11 @@ const NO_ROLLBACK_TARGET: &str =
 /// caller's `config` as an output, as [`activate_runtime`] does. The live
 /// servers are checked first, outside the lock, against the target read from
 /// disk then; under the lock the target is read again and must not have
-/// changed in between.
+/// changed in between. `restart_services` is as in [`activate_runtime_with`].
 fn rollback_runtime(
     paths: &AppPaths,
     config: &mut RocmCliConfig,
+    restart_services: bool,
 ) -> Result<RuntimeActivationResult> {
     let target = RocmCliConfig::load(paths)?
         .previous_runtime_key
@@ -1356,34 +1358,56 @@ fn rollback_runtime(
     let runtime_key = previous.runtime_key.clone();
     let services = check_live_services(paths, &manifests, &runtime_key, "the rollback to")?;
     with_activation_lock(paths, config, |lock, config| {
-        rollback_runtime_locked(paths, lock, config, &target, services)
+        rollback_runtime_locked(
+            paths,
+            lock,
+            config,
+            RollbackTarget {
+                recorded: &target,
+                runtime_key: &runtime_key,
+            },
+            restart_services,
+            services,
+        )
     })
 }
 
-/// The part of [`rollback_runtime`] under the config lock. `checked_target` is
-/// the rollback target the live servers were checked for.
+/// The rollback target the live servers were checked for.
+#[derive(Clone, Copy)]
+struct RollbackTarget<'a> {
+    /// `previous_runtime_key` as `config.json` held it.
+    recorded: &'a str,
+    /// The key of the runtime it resolved to.
+    runtime_key: &'a str,
+}
+
+/// The part of [`rollback_runtime`] under the config lock.
 fn rollback_runtime_locked(
     paths: &AppPaths,
     lock: &ConfigLock,
     config: &mut RocmCliConfig,
-    checked_target: &str,
-    services: runtime_services::RuntimeServiceReconciliation,
+    checked: RollbackTarget<'_>,
+    restart_services: bool,
+    mut services: runtime_services::RuntimeServiceReconciliation,
 ) -> Result<RuntimeActivationResult> {
     let previous_key = config
         .previous_runtime_key
         .clone()
         .context(NO_ROLLBACK_TARGET)?;
-    if previous_key != checked_target {
+    if previous_key != checked.recorded {
         bail!(
-            "another rocm command changed the rollback target from `{checked_target}` to \
+            "another rocm command changed the rollback target from `{}` to \
              `{previous_key}` while this one was checking the local servers, so the rollback was \
              not made and the active runtime is unchanged; run `rocm runtimes rollback` again \
-             to roll back to `{previous_key}`"
+             to roll back to `{previous_key}`",
+            checked.recorded
         );
     }
     let manifests = therock::load_runtime_manifests(paths)?;
-    let previous = select_runtime_manifest(&manifests, &previous_key)?;
+    let previous = still_registered_runtime(&manifests, checked.runtime_key)?;
     validate_runtime_manifest_for_activation(previous)?;
+    let retry = "rocm runtimes rollback";
+    judge_restart_target(&mut services, previous, restart_services, retry)?;
     let current = current_runtime_manifest(config, &manifests);
     let new_previous_key = current
         .as_ref()
@@ -3792,7 +3816,7 @@ pub(crate) mod tests {
         assert!(rendered.contains("- release-pip-gfx120x-all-7-12-0"));
         assert!(rendered.contains("status=ready"));
 
-        let rolled_back = rollback_runtime(&paths, &mut config)?;
+        let rolled_back = rollback_runtime(&paths, &mut config, false)?;
         assert_eq!(rolled_back.runtime_key, "release-pip-gfx120x-all-7-12-0");
         assert_eq!(
             config.previous_runtime_key.as_deref(),
@@ -3803,7 +3827,7 @@ pub(crate) mod tests {
         // came from — this is the guarantee the `rollback --help` text makes
         // ("it remembers only the runtime you just left"). This test fails the
         // moment that toggle stops holding.
-        let rolled_back_again = rollback_runtime(&paths, &mut config)?;
+        let rolled_back_again = rollback_runtime(&paths, &mut config, false)?;
         assert_eq!(
             rolled_back_again.runtime_key,
             "release-pip-gfx120x-all-7-13-0"
@@ -3967,7 +3991,7 @@ pub(crate) mod tests {
 
         let held = RocmCliConfig::lock(&paths)?;
         let activation = activate_runtime(&paths, &mut config, OLD_RUNTIME_KEY).map(drop);
-        let rollback = rollback_runtime(&paths, &mut config).map(drop);
+        let rollback = rollback_runtime(&paths, &mut config, false).map(drop);
         drop(held);
         let _ = fs::remove_dir_all(&root);
 
@@ -4006,7 +4030,7 @@ pub(crate) mod tests {
             config.default_engine = Some("vllm".to_owned());
             Ok(())
         })?;
-        rollback_runtime(&paths, &mut stale_again)?;
+        rollback_runtime(&paths, &mut stale_again, false)?;
         let after_rollback = RocmCliConfig::load(&paths)?;
         let _ = fs::remove_dir_all(&root);
 
@@ -4045,13 +4069,17 @@ pub(crate) mod tests {
             &paths,
             &lock,
             &mut current,
-            "the-target-checked-earlier",
+            RollbackTarget {
+                recorded: "the-target-checked-earlier",
+                runtime_key: OLD_RUNTIME_KEY,
+            },
+            false,
             runtime_services::RuntimeServiceReconciliation::default(),
         )
         .map(drop);
         drop(lock);
         let after_refusal = RocmCliConfig::load(&paths)?;
-        let again = rollback_runtime(&paths, &mut config).map(drop);
+        let again = rollback_runtime(&paths, &mut config, false).map(drop);
         let after_again = RocmCliConfig::load(&paths)?;
         let _ = fs::remove_dir_all(&root);
 
@@ -4141,6 +4169,171 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Adopt a minimal system SDK planted under `root`, over whatever is
+    /// registered as `runtime_key`. Returns the key it is registered under.
+    /// Adoption is Linux-only (`adopt_system_runtime`).
+    #[cfg(target_os = "linux")]
+    fn adopt_test_system_sdk(
+        root: &Path,
+        paths: &AppPaths,
+        runtime_key: Option<&str>,
+    ) -> Result<String> {
+        let sdk = root.join("system-sdk");
+        for (file, text) in [
+            (".info/version", "6.4.1"),
+            ("lib/libamdhip64.so", ""),
+            ("bin/rocminfo", ""),
+        ] {
+            let file = sdk.join(file);
+            fs::create_dir_all(file.parent().expect("a fixture file has a parent"))?;
+            fs::write(file, text)?;
+        }
+        Ok(adopt_system_runtime(
+            paths,
+            AdoptSystemOptions {
+                root: Some(sdk),
+                runtime_id: None,
+                runtime_key: runtime_key.map(str::to_owned),
+                replace: runtime_key.is_some(),
+            },
+        )?
+        .runtime_key)
+    }
+
+    /// `rocm runtimes adopt-system --replace` can turn the target into a system
+    /// SDK after the live servers were checked against it. The refusal, and the
+    /// report of a switch without the flag, go by the runtime as it is under the
+    /// lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_target_replaced_by_a_system_sdk_meanwhile_gets_no_server_restart() -> Result<()> {
+        let (root, paths) = test_paths("runtime-activation-replaced-by-system-sdk");
+        paths.ensure()?;
+        let mut config = activate_old_runtime(&paths)?;
+        activate_runtime(&paths, &mut config, NEW_RUNTIME_KEY)?;
+        plant_service_record_on_runtime(
+            &paths,
+            "svc-on-new-runtime",
+            "vllm",
+            "starting",
+            std::process::id(),
+            Some(NEW_RUNTIME_KEY),
+            None,
+        )?;
+        let checked = check_live_services(
+            &paths,
+            &therock::load_runtime_manifests(&paths)?,
+            OLD_RUNTIME_KEY,
+            "the switch to",
+        )?;
+        let target = RollbackTarget {
+            recorded: OLD_RUNTIME_KEY,
+            runtime_key: OLD_RUNTIME_KEY,
+        };
+        adopt_test_system_sdk(&root, &paths, Some(OLD_RUNTIME_KEY))?;
+
+        let lock = RocmCliConfig::lock(&paths)?;
+        let mut current = lock.load()?;
+        let activation = activate_runtime_locked(
+            &paths,
+            &lock,
+            &mut current,
+            OLD_RUNTIME_KEY,
+            true,
+            checked.clone(),
+        )
+        .map(drop);
+        let rollback =
+            rollback_runtime_locked(&paths, &lock, &mut current, target, true, checked.clone())
+                .map(drop);
+        let after_refusals = lock.load()?;
+        let switched =
+            rollback_runtime_locked(&paths, &lock, &mut current, target, false, checked)?;
+        drop(lock);
+        let rendered = runtime_services::render_runtime_service_reconciliation(
+            &switched.services,
+            &switched.runtime_key,
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        for (what, outcome) in [("activation", activation), ("rollback", rollback)] {
+            let message = outcome
+                .expect_err("the target is a system SDK by now")
+                .to_string();
+            assert!(
+                message.contains("Nothing was switched or restarted."),
+                "{what}: {message}"
+            );
+        }
+        assert_eq!(
+            after_refusals.active_runtime_key.as_deref(),
+            Some(NEW_RUNTIME_KEY)
+        );
+        assert!(
+            rendered.contains("services_on_previous_runtime: 1")
+                && rendered.contains("cannot be moved to")
+                && !rendered.contains("--restart-services"),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
+    /// Adoption keeps a key as given, so ` sdk ` and `sdk` are two runtimes.
+    /// Once a command has settled on one of them, the other is never switched
+    /// to in its place: not by reading the key as a selector again, and not
+    /// because the runtime was removed while the live servers were checked.
+    #[test]
+    fn a_resolved_runtime_key_is_never_taken_for_another_runtime() -> Result<()> {
+        const SPACED: &str = " sdk ";
+        let (root, paths) = test_paths("runtime-activation-spaced-key");
+        paths.ensure()?;
+        write_test_pip_runtime(&paths, "sdk", "therock-release:gfx110X-all", "7.12.0", 10)?;
+        write_test_pip_runtime(&paths, SPACED, "therock-release:gfx120X-all", "7.13.0", 20)?;
+
+        let mut config = RocmCliConfig::default();
+        let by_id = activate_runtime(&paths, &mut config, "therock-release:gfx120X-all")?;
+        activate_runtime(&paths, &mut config, "sdk")?;
+        let rolled_back = rollback_runtime(&paths, &mut config, false)?;
+        activate_runtime(&paths, &mut config, "sdk")?;
+
+        fs::remove_file(runtime_manifest_path(&paths, SPACED))?;
+        let services = runtime_services::RuntimeServiceReconciliation::default;
+        let lock = RocmCliConfig::lock(&paths)?;
+        let mut current = lock.load()?;
+        let activation =
+            activate_runtime_locked(&paths, &lock, &mut current, SPACED, false, services())
+                .map(drop);
+        let rollback = rollback_runtime_locked(
+            &paths,
+            &lock,
+            &mut current,
+            RollbackTarget {
+                recorded: SPACED,
+                runtime_key: SPACED,
+            },
+            false,
+            services(),
+        )
+        .map(drop);
+        let after_refusals = lock.load()?;
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(by_id.runtime_key, SPACED);
+        assert_eq!(rolled_back.runtime_key, SPACED);
+        for (what, outcome) in [("activation", activation), ("rollback", rollback)] {
+            let message = outcome.expect_err("the runtime is gone").to_string();
+            assert!(
+                message.contains("runtime ` sdk ` was removed")
+                    && message.contains("the active runtime is unchanged"),
+                "{what}: {message}"
+            );
+        }
+        assert_eq!(after_refusals.active_runtime_key.as_deref(), Some("sdk"));
+        assert_eq!(after_refusals.previous_runtime_key.as_deref(), Some(SPACED));
+        Ok(())
+    }
+
     // Adoption is Linux-only (`adopt_system_runtime`).
     // Mutation: leaving `onto_system_sdk` false brings the restart command back
     // into the report; dropping the guard makes both `expect_err` calls fail.
@@ -4159,54 +4352,33 @@ pub(crate) mod tests {
             Some(OLD_RUNTIME_KEY),
             None,
         )?;
-        let sdk = root.join("system-sdk");
-        for (file, text) in [
-            (".info/version", "6.4.1"),
-            ("lib/libamdhip64.so", ""),
-            ("bin/rocminfo", ""),
-        ] {
-            let file = sdk.join(file);
-            fs::create_dir_all(file.parent().expect("a fixture file has a parent"))?;
-            fs::write(file, text)?;
-        }
-        let system_key = adopt_system_runtime(
-            &paths,
-            AdoptSystemOptions {
-                root: Some(sdk),
-                runtime_id: None,
-                runtime_key: None,
-                replace: false,
-            },
-        )?
-        .runtime_key;
-        let activate = |runtime: &str| RuntimesCommand::Activate {
-            runtime: runtime.to_owned(),
-            restart_services: true,
-            yes: true,
-        };
-        let rollback = RuntimesCommand::Rollback {
-            restart_services: true,
-            yes: true,
-        };
+        let system_key = adopt_test_system_sdk(&root, &paths, None)?;
 
-        let refused =
-            ensure_restart_target_can_run_services(&paths, &config, &activate(&system_key))
-                .expect_err("a system SDK cannot run the server")
-                .to_string();
-        ensure_restart_target_can_run_services(&paths, &config, &activate(NEW_RUNTIME_KEY))?;
-        ensure_restart_target_can_run_services(&paths, &config, &rollback)?;
+        let refused = activate_runtime_with(&paths, &mut config, &system_key, true)
+            .expect_err("a system SDK cannot run the server")
+            .to_string();
+        let after_refusal = RocmCliConfig::load(&paths)?;
 
         let result = activate_adopted_system_runtime(&paths, &mut config, &system_key)?;
         let rendered = runtime_services::render_runtime_service_reconciliation(
             &result.services,
             &result.runtime_key,
         );
-        activate_runtime(&paths, &mut config, NEW_RUNTIME_KEY)?;
-        let rollback_refused = ensure_restart_target_can_run_services(&paths, &config, &rollback)
+        activate_runtime_with(&paths, &mut config, NEW_RUNTIME_KEY, true)?;
+        let rollback_refused = rollback_runtime(&paths, &mut config, true)
             .expect_err("the rollback target is the system SDK")
             .to_string();
+        let after_rollback_refusal = RocmCliConfig::load(&paths)?;
         let _ = fs::remove_dir_all(&root);
 
+        assert_eq!(
+            after_refusal.active_runtime_key.as_deref(),
+            Some(OLD_RUNTIME_KEY)
+        );
+        assert_eq!(
+            after_rollback_refusal.active_runtime_key.as_deref(),
+            Some(NEW_RUNTIME_KEY)
+        );
         assert!(
             refused.ends_with(&format!("Try: rocm runtimes activate {system_key}")),
             "{refused}"
@@ -4481,7 +4653,7 @@ pub(crate) mod tests {
             None,
         )?;
 
-        let result = rollback_runtime(&paths, &mut config)?;
+        let result = rollback_runtime(&paths, &mut config, false)?;
         let rendered = runtime_services::render_runtime_service_reconciliation(
             &result.services,
             &result.runtime_key,
@@ -4520,7 +4692,7 @@ pub(crate) mod tests {
         activate_runtime(&paths, &mut config, NEW_RUNTIME_KEY)?;
         let sentinel = break_active_runtime_marker(&paths)?;
 
-        let error = rollback_runtime(&paths, &mut config)
+        let error = rollback_runtime(&paths, &mut config, false)
             .expect_err("a failed marker write must fail the rollback");
 
         let persisted = RocmCliConfig::load(&paths)?;
@@ -4590,7 +4762,7 @@ pub(crate) mod tests {
 
         // The same record is genuinely stale once the OTHER runtime is
         // activated, so the resolution must not simply excuse every family id.
-        let stale = rollback_runtime(&paths, &mut config)?.services;
+        let stale = rollback_runtime(&paths, &mut config, false)?.services;
         let _ = fs::remove_dir_all(&root);
 
         assert!(
@@ -5048,7 +5220,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&fs::read(active_runtime_marker_path(&paths))?)?;
         let persisted = RocmCliConfig::load(&paths)?;
         // Proves the retained target is usable, not merely recorded.
-        let rolled_back = rollback_runtime(&paths, &mut config)?;
+        let rolled_back = rollback_runtime(&paths, &mut config, false)?;
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(reactivated.runtime_key, NEW_RUNTIME_KEY);

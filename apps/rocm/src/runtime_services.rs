@@ -113,6 +113,9 @@ pub(crate) struct RuntimeServiceReconciliation {
     /// needs one (`ensure_engine_manifest_is_managed` in
     /// `engine_install_env.rs` refuses such an engine there), so a restart onto
     /// it would stop a working server and fail to start its replacement.
+    /// Set by the switch itself (`judge_restart_target` in `runtimes_cmd.rs`)
+    /// from the manifest it records, which can be newer than the one the servers
+    /// were checked against.
     pub(crate) onto_system_sdk: bool,
 }
 
@@ -205,12 +208,7 @@ pub(crate) fn reconcile_services_for_runtime(
     manifests: &[therock::InstalledRuntimeManifest],
     runtime_key: &str,
 ) -> Result<RuntimeServiceReconciliation> {
-    let mut reconciliation = RuntimeServiceReconciliation {
-        onto_system_sdk: manifests
-            .iter()
-            .any(|manifest| manifest.runtime_key == runtime_key && manifest.is_system()),
-        ..RuntimeServiceReconciliation::default()
-    };
+    let mut reconciliation = RuntimeServiceReconciliation::default();
     for record in load_managed_services(paths)? {
         if !managed_service_is_live(&record) {
             continue;

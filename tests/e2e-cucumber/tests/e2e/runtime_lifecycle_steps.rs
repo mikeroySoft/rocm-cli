@@ -2408,8 +2408,9 @@ fn plant_system_sdk(world: &E2eWorld) -> PathBuf {
     sdk
 }
 
-/// `rocm runtimes adopt-system` for the planted SDK, plus `extra` flags.
-fn adopt_system(world: &mut E2eWorld, extra: &[&str]) {
+/// `rocm runtimes adopt-system` for the planted SDK under `runtime_key`, plus
+/// `extra` flags.
+fn adopt_system(world: &mut E2eWorld, runtime_key: &str, extra: &[&str]) {
     let sdk = plant_system_sdk(world).to_string_lossy().into_owned();
     let mut args = vec![
         "runtimes",
@@ -2417,7 +2418,7 @@ fn adopt_system(world: &mut E2eWorld, extra: &[&str]) {
         "--root",
         &sdk,
         "--runtime-key",
-        SYSTEM_KEY,
+        runtime_key,
     ];
     args.extend(extra);
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
@@ -2431,20 +2432,37 @@ async fn system_sdk_on_machine(world: &mut E2eWorld) {
 
 #[given("an adopted system ROCm SDK that is not active")]
 async fn adopted_system_sdk(world: &mut E2eWorld) {
-    adopt_system(world, &[]);
+    adopt_system(world, SYSTEM_KEY, &[]);
     ok_output(world);
 }
 
 #[given("the first runtime was activated after a system ROCm SDK")]
 async fn first_runtime_after_system_sdk(world: &mut E2eWorld) {
-    adopt_system(world, &["--activate"]);
+    adopt_system(world, SYSTEM_KEY, &["--activate"]);
     ok_output(world);
     crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
 }
 
 #[when("the user adopts the system SDK and activates it")]
 async fn adopt_and_activate_system_sdk(world: &mut E2eWorld) {
-    adopt_system(world, &["--activate"]);
+    adopt_system(world, SYSTEM_KEY, &["--activate"]);
+}
+
+#[when("the user adopts and activates the system SDK under the same key with a space on each side")]
+async fn adopt_and_activate_spaced_key(world: &mut E2eWorld) {
+    adopt_system(world, &format!(" {SYSTEM_KEY} "), &["--activate"]);
+}
+
+#[then("the runtime with the spaced key is the active runtime")]
+async fn spaced_key_is_active(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    let spaced = format!(" {SYSTEM_KEY} ");
+    assert_eq!(active_runtime_key(world), spaced, "{out}");
+    assert_eq!(
+        config_active_runtime_key(world).as_deref(),
+        Some(spaced.as_str()),
+        "{out}"
+    );
 }
 
 #[when("the user activates the system SDK restarting services with confirmation")]

@@ -751,7 +751,9 @@ pub(crate) fn runtime_keys_text(manifests: &[&InstalledRuntimeManifest]) -> Stri
 /// and nothing rejects the pair.
 ///
 /// So an exact key match is taken first and wins outright: it is the one
-/// reading of the selector that cannot be mistaken. The case-insensitive
+/// reading of the selector that cannot be mistaken. That is the selector as
+/// given, before the spaces around it are dropped, because a key stored verbatim
+/// can have them too. The case-insensitive
 /// fallback applies only when it lands on a single record; two case twins are
 /// reported as the ambiguity they are, the same way a `runtime_id` naming
 /// several installs already is.
@@ -767,16 +769,19 @@ pub(crate) fn select_runtime_manifest<'a>(
     manifests: &'a [InstalledRuntimeManifest],
     selector: &str,
 ) -> Result<&'a InstalledRuntimeManifest> {
+    let as_given = selector;
     let selector = selector.trim();
     if selector.is_empty() {
         bail!("runtime selector must not be empty");
     }
 
-    if let Some(manifest) = manifests
-        .iter()
-        .find(|manifest| manifest.runtime_key == selector)
-    {
-        return Ok(manifest);
+    for exact in [as_given, selector] {
+        if let Some(manifest) = manifests
+            .iter()
+            .find(|manifest| manifest.runtime_key == exact)
+        {
+            return Ok(manifest);
+        }
     }
 
     let key_matches = manifests
@@ -804,6 +809,26 @@ pub(crate) fn select_runtime_manifest<'a>(
             runtime_keys_text(&id_matches)
         ),
     }
+}
+
+/// The runtime registered under exactly `runtime_key`, a key the command has
+/// already resolved. Not [`select_runtime_manifest`]: that reads what a user
+/// typed, so for a key that is gone it can settle on another runtime whose key
+/// or `runtime_id` is close enough.
+pub(crate) fn still_registered_runtime<'a>(
+    manifests: &'a [InstalledRuntimeManifest],
+    runtime_key: &str,
+) -> Result<&'a InstalledRuntimeManifest> {
+    manifests
+        .iter()
+        .find(|manifest| manifest.runtime_key == runtime_key)
+        .with_context(|| {
+            format!(
+                "runtime `{runtime_key}` was removed while this command was checking the local \
+                 servers, so the active runtime is unchanged; run `rocm runtimes list` to see \
+                 the registered runtimes"
+            )
+        })
 }
 
 pub(crate) fn runtime_usability_status(manifest: &InstalledRuntimeManifest) -> String {

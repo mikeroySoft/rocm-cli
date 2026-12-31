@@ -614,3 +614,12 @@ Feature: Runtime lifecycle state machine
     Then the CLI refuses to move servers to the system SDK and names rolling back without the restart
     And the first runtime was left active
     And the server record still names the first runtime
+
+  # A key is kept as given, so two runtimes can have keys that differ only in the
+  # spaces around them. Activating one by its key must not be read as a request
+  # for the other.
+  @id:runtime-lifecycle-activates-the-key-as-registered @requires-os:linux
+  Scenario: runtime-lifecycle-43 - Adopting and activating a runtime whose key differs from another only in surrounding spaces activates that runtime
+    Given an adopted system ROCm SDK that is not active
+    When the user adopts and activates the system SDK under the same key with a space on each side
+    Then the runtime with the spaced key is the active runtime
