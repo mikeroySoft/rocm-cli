@@ -187,7 +187,8 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resu
             )
         })?;
         drop(file);
-        publish(&temporary, path)?;
+        fs::rename(&temporary, path)
+            .with_context(|| format!("failed to atomically replace {}", path.display()))?;
         sync_parent(path)
     })();
     if result.is_err() {
@@ -197,7 +198,9 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resu
 }
 
 fn unique_temp(path: &Path) -> Result<(PathBuf, File)> {
-    let parent = path.parent().expect("checked by atomic_write");
+    let parent = path
+        .parent()
+        .context("configuration path has no parent directory")?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -246,36 +249,6 @@ fn set_mode(path: &Path, mode: Option<u32>) -> Result<()> {
 #[cfg(not(unix))]
 const fn set_mode(_path: &Path, _mode: Option<u32>) -> Result<()> {
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn publish(temporary: &Path, path: &Path) -> Result<()> {
-    fs::rename(temporary, path)
-        .with_context(|| format!("failed to atomically replace {}", path.display()))
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)] // MoveFileExW is the Windows atomic-replacement primitive
-fn publish(temporary: &Path, path: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to atomically replace {}", path.display()))
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(unix)]

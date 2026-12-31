@@ -16,19 +16,35 @@
 //! Skipping a test that should have run is the failure mode this guards
 //! against, so when in doubt it runs everything.
 //!
-//! As with [`crate::verify_commits`], the decision logic ([`select`],
-//! [`owning_crate`], [`reverse_closure`]) is pure and unit-tested without git or
-//! cargo; the I/O lives at the edges ([`load_graph`], [`changed_files`]).
+//! One rule adds a crate nothing depends on: a changed `proptest-regressions`
+//! file selects `xtask`, which holds the seed guard that reads the whole tree
+//! (see `PROPTEST_GUARD_CRATE`). A changed Rust file reaches that guard through
+//! the `*.rs` entry of [`crate::cross_crate_reads::CROSS_CRATE_READS`].
+//!
+//! The command prints [`select_with_readers`]: that directory-based selection
+//! widened with the crates whose tests read a changed file from outside their
+//! own directory ([`crate::cross_crate_reads`]), such as the `rocm` and `xtask`
+//! tests that read `README.md`, `docs/` and `skills/`. The pre-push hook
+//! ([`crate::prepush`]) selects through the same function.
+//!
+//! As with [`crate::verify_commits`], the decision logic
+//! ([`select`], [`select_with_readers`], [`owning_crate`],
+//! [`reverse_closure`]) is pure and unit-tested without git or cargo; the I/O
+//! lives at the edges ([`load_graph`], [`printed_selection`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// Default base ref used when none is supplied on the command line. Matches
-/// [`crate::verify_commits`] so both commands diff against the same point.
-const DEFAULT_BASE: &str = "origin/main";
+use crate::cross_crate_reads;
+
+/// Default base ref used when none is supplied on the command line. Always
+/// plain `origin/main`; `verify-commits` may instead pick a closer
+/// `origin/release/*` base (see its `detect_base`).
+pub(crate) const DEFAULT_BASE: &str = "origin/main";
 
 /// The workspace dependency graph, reduced to what selection needs: each
 /// member's source directory (workspace-relative, `/`-separated) and the
@@ -113,30 +129,30 @@ pub fn reverse_closure(
     result
 }
 
-/// Markdown files an xtask test reads directly. Each belongs in this list,
-/// in ci.yml's `rust` paths-filter bucket, and in the "doc an xtask test
-/// reads" sentence in `docs/testing.md` —
-/// `forces_full_workspace_docs_are_in_the_rust_filter` (workflow_contract.rs)
-/// checks this list against ci.yml's copy.
-///
-/// Without a file also being in `forces_full_workspace` below, `is_ignorable`
-/// would mark it as ordinary Markdown and an edit to it alone would resolve
-/// to `Selection::Empty`; without the matching ci.yml filter entry, the
-/// rust-gated jobs don't run at all for that edit. Either way the test that
-/// reads the file silently never runs:
-/// - `MANIFEST.md`: clippy runs `xtask manifest --check` against it, and it
-///   carries the cargo-about pin that
-///   `pinned_tool_versions_match_across_docs_and_workflows` (xtask) reads.
-/// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
-///   test reads.
-/// - `docs/ci-hardware-testing.md` and `tests/e2e-cucumber/README.md`: both
-///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask).
-pub(crate) const XTASK_READ_DOCS: &[&str] = &[
-    "MANIFEST.md",
-    "CONTRIBUTING.md",
-    "docs/ci-hardware-testing.md",
-    "tests/e2e-cucumber/README.md",
-];
+/// Markdown files an xtask test reads directly. This list is the one place
+/// they are named for selection: `forces_full_workspace` below reads it, so an
+/// edit to one of them alone selects the whole workspace instead of being
+/// dropped by `is_ignorable` as ordinary Markdown (which would resolve to
+/// `Selection::Empty`). Each also belongs in the `rust` path filter of
+/// `.github/actions/classify-changes/action.yml`, or the rust-gated jobs do not
+/// run at all for that edit. For every entry in this list,
+/// `every_cross_crate_read_is_in_the_rust_filter` (workflow_contract.rs) checks
+/// the filter and `each_doc_an_xtask_test_reads_selects_the_whole_workspace`
+/// checks the selection; both iterate the list, so neither notices an entry
+/// that was dropped. A dropped entry is caught by
+/// `every_cross_crate_read_selects_its_reader` (cross_crate_reads.rs), and only
+/// for a read it can see as a path written out at the call (`include_str!`, a
+/// manifest-relative or `repo_root().join("...")` literal), as the
+/// `MANIFEST.md` read in `manifest_downloads_contract.rs` is; a read through a
+/// const or a computed path is held in place by this list alone. With an entry
+/// missing, the test that reads the file silently never runs for an edit to it:
+/// - `MANIFEST.md`: clippy runs `xtask manifest --check` against it, and
+///   `manifest_downloads_contract` (xtask) reads it.
+/// - `tests/e2e-cucumber/README.md`: read by
+///   `e2e_readme_lane_lists_match_the_workflows` and
+///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
+///   (both xtask).
+pub(crate) const XTASK_READ_DOCS: &[&str] = &["MANIFEST.md", "tests/e2e-cucumber/README.md"];
 
 /// True for changed files that force a full-workspace run: anything that can
 /// affect resolution, the build for every crate, CI itself, or a doc an xtask
@@ -146,11 +162,28 @@ fn forces_full_workspace(file: &str) -> bool {
         || file == "Cargo.toml" // workspace root manifest
         || XTASK_READ_DOCS.contains(&file)
         || file.starts_with("rust-toolchain")
+        || file == "clippy.toml" // configures the lints for every crate
         || file.starts_with(".github/workflows/")
 }
 
-/// True for changed files that cannot affect any Rust crate's build or tests, so
-/// they neither select a crate nor force a full run.
+/// The workspace member whose tests include the proptest seed guard
+/// (`every_proptest_regression_file_belongs_to_a_property_test_that_reads_it`
+/// in `proptest_regressions_contract.rs`). That guard reads the whole tree, so
+/// a change in another crate can fail it: moving a `proptest!` block inside
+/// `apps/rocm` leaves its seed behind in `apps/rocm/proptest-regressions/`, and
+/// nothing in the reverse-dependency closure of `apps/rocm` runs the guard.
+const PROPTEST_GUARD_CRATE: &str = "xtask";
+
+/// True for a file under a `proptest-regressions` directory: the saved-failure
+/// files the guard above checks.
+fn is_proptest_seed_file(file: &str) -> bool {
+    file.split('/')
+        .any(|segment| segment == "proptest-regressions")
+}
+
+/// True for changed files that no crate's build reads, so they neither select a
+/// crate by directory nor force a full run. A test can still read one from
+/// outside its crate; [`select_with_readers`] adds those readers back.
 fn is_ignorable(file: &str) -> bool {
     let is_markdown = std::path::Path::new(file)
         .extension()
@@ -158,7 +191,16 @@ fn is_ignorable(file: &str) -> bool {
     is_markdown || file.starts_with("docs/") || file == "LICENSE" || file.starts_with("LICENSE.")
 }
 
-/// Pure selection logic: turn the changed-file list into a [`Selection`].
+/// Pure directory-based selection logic: turn the changed-file list into a
+/// [`Selection`]. Callers select through [`select_with_readers`].
+///
+/// A changed file under a `proptest-regressions` directory adds `xtask` to the
+/// selection so the seed guard runs on the pull request instead of only in the
+/// merge queue. When the graph has no `xtask` member the guard cannot be
+/// selected, so the answer is the whole workspace. A changed Rust file (one
+/// that moved a `proptest!` block, say) is not handled here: the `*.rs` entry
+/// of [`cross_crate_reads::CROSS_CRATE_READS`] adds `xtask` for it in
+/// [`select_with_readers`].
 ///
 /// Order matters — a single force-full file (e.g. `Cargo.lock`) outweighs any
 /// number of crate-attributable files. Files owned by a crate seed the changed
@@ -171,6 +213,17 @@ pub fn select(changed_files: &[String], graph: &Graph) -> Selection {
     for file in changed_files {
         if forces_full_workspace(file) {
             return Selection::Workspace;
+        }
+        if is_proptest_seed_file(file) {
+            if !graph
+                .crate_dirs
+                .iter()
+                .any(|(name, _)| name == PROPTEST_GUARD_CRATE)
+            {
+                return Selection::Workspace;
+            }
+            changed_crates.insert(PROPTEST_GUARD_CRATE.to_string());
+            saw_relevant = true;
         }
         if let Some(owner) = owning_crate(file, &graph.crate_dirs) {
             changed_crates.insert(owner.to_string());
@@ -188,6 +241,23 @@ pub fn select(changed_files: &[String], graph: &Graph) -> Selection {
         return Selection::Empty;
     }
     Selection::Packages(reverse_closure(&changed_crates, &graph.rev_deps))
+}
+
+/// The selection CI's `cargo xtask affected` and the pre-push hook use:
+/// [`select`], widened with the crates whose tests read a
+/// changed file from outside their own directory, and their dependents
+/// ([`cross_crate_reads::widen`] over [`cross_crate_reads::CROSS_CRATE_READS`]).
+///
+/// [`select`] alone treats Markdown and `docs/` as unable
+/// to affect any crate, so a pull request that edits only a doc a test reads
+/// would test nothing.
+pub fn select_with_readers(changed_files: &[String], graph: &Graph) -> Selection {
+    cross_crate_reads::widen(
+        select(changed_files, graph),
+        changed_files,
+        graph,
+        cross_crate_reads::CROSS_CRATE_READS,
+    )
 }
 
 // ---- I/O edges -------------------------------------------------------------
@@ -308,14 +378,54 @@ fn build_graph(metadata: &Metadata) -> Graph {
     }
 }
 
-/// List files changed in `base...HEAD` (three-dot: relative to the merge base,
-/// the same "what this branch changed" diff layer one filters on).
-fn changed_files(base: &str) -> Result<Vec<String>> {
-    let range = format!("{base}...HEAD");
-    let output = Command::new("git")
-        .args(["diff", "--name-only", &range])
-        .output()
-        .context("failed to run `git diff`")?;
+/// List files changed in `base...head`.
+///
+/// `--no-renames` makes a moved file list both its old and its new path.
+/// Without it git reports only the new path, so a file moved out of one crate
+/// into another would select the destination crate and miss the one that lost
+/// the file.
+pub(crate) fn changed_files_between(base: &str, head: &str) -> Result<Vec<String>> {
+    diff_name_only(None, base, head)
+}
+
+/// The variables git reads to pick a repository. git exports an absolute
+/// `GIT_DIR` to a hook run from a linked worktree, so a child that runs
+/// `git -C <other repo>` must not inherit them, or it talks to the outer repo.
+const GIT_REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+/// Clear [`GIT_REPO_ENV`] from `cmd`, for a git run against an explicit directory.
+pub(crate) fn scrub_git_env(cmd: &mut Command) -> &mut Command {
+    for var in GIT_REPO_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// [`changed_files_between`] in `dir` (the current directory when `None`).
+fn diff_name_only(dir: Option<&std::path::Path>, base: &str, head: &str) -> Result<Vec<String>> {
+    diff_names(dir, base, head)
+}
+
+/// `git diff --name-only --no-renames base...head` in `dir` (the current
+/// directory when `None`).
+fn diff_names(dir: Option<&Path>, base: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{base}...{head}");
+    let mut git = Command::new("git");
+    if let Some(dir) = dir {
+        scrub_git_env(&mut git).arg("-C").arg(dir);
+    }
+    git.args(["diff", "--name-only", "--no-renames"])
+        .arg(&range);
+    let output = git.output().context("failed to run `git diff`")?;
     if !output.status.success() {
         bail!(
             "`git diff {range}` failed: {}",
@@ -334,15 +444,26 @@ fn changed_files(base: &str) -> Result<Vec<String>> {
 pub fn run(base: Option<String>) -> Result<()> {
     let base = base.unwrap_or_else(|| DEFAULT_BASE.to_string());
     let graph = load_graph()?;
-    let files = changed_files(&base)?;
-    let selection = select(&files, &graph);
-    println!("{}", selection.to_cargo_args());
+    println!("{}", printed_selection(None, &base, &graph)?);
     Ok(())
+}
+
+/// The line [`run`] prints for the repository in `dir` (the current
+/// directory when `None`): the cargo flags for the files changed in
+/// `base...HEAD` (three-dot: relative to the merge base, what this branch
+/// changed), selected through [`select_with_readers`].
+fn printed_selection(dir: Option<&Path>, base: &str, graph: &Graph) -> Result<String> {
+    let files = diff_name_only(dir, base, "HEAD")?;
+    Ok(select_with_readers(&files, graph).to_cargo_args())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(pkgs: &[&str]) -> BTreeSet<String> {
+        pkgs.iter().map(|p| (*p).to_string()).collect()
+    }
 
     fn graph() -> Graph {
         // A small stand-in for the real workspace: core <- protocol <- engine,
@@ -353,6 +474,7 @@ mod tests {
             ("engine".to_string(), "engines/engine".to_string()),
             ("leaf".to_string(), "crates/leaf".to_string()),
             ("app".to_string(), "apps/app".to_string()),
+            ("xtask".to_string(), "xtask".to_string()),
         ];
         // forward: protocol->core, engine->{core,protocol}, app->{engine,leaf}
         // reverse: core->{protocol,engine}, protocol->{engine}, engine->{app}, leaf->{app}
@@ -362,6 +484,7 @@ mod tests {
         rev_deps.insert("engine".into(), vec!["app".into()]);
         rev_deps.insert("leaf".into(), vec!["app".into()]);
         rev_deps.insert("app".into(), vec![]);
+        rev_deps.insert("xtask".into(), vec![]);
         Graph {
             crate_dirs,
             rev_deps,
@@ -458,43 +581,31 @@ mod tests {
             Selection::Workspace
         );
         assert_eq!(
+            select(&["clippy.toml".to_string()], &g),
+            Selection::Workspace
+        );
+        assert_eq!(
             select(&[".github/workflows/ci.yml".to_string()], &g),
             Selection::Workspace
         );
     }
 
+    /// `clippy.toml` configures the lints of every crate. As an unattributed
+    /// root file it already selects the whole workspace through the fallback in
+    /// [`select_with_proptest_sources`]; naming it keeps that so if root-level
+    /// config files are ever made ignorable.
     #[test]
-    fn select_contributing_md_forces_workspace() {
-        // CONTRIBUTING.md carries the hawkeye/cargo-about pins that
-        // pinned_tool_versions_match_across_docs_and_workflows asserts against;
-        // unlike ordinary Markdown (see select_docs_only_is_empty) it must
-        // force a full run, not resolve to `Selection::Empty`.
-        let g = graph();
-        assert_eq!(
-            select(&["CONTRIBUTING.md".to_string()], &g),
-            Selection::Workspace
-        );
-    }
-
-    #[test]
-    fn select_hardware_testing_docs_forces_workspace() {
-        // docs/ci-hardware-testing.md is read by
-        // hardware_testing_docs_cover_all_self_hosted_platforms; unlike
-        // ordinary docs/ Markdown (see select_docs_only_is_empty) it must
-        // force a full run, not resolve to `Selection::Empty`.
-        let g = graph();
-        assert_eq!(
-            select(&["docs/ci-hardware-testing.md".to_string()], &g),
-            Selection::Workspace
-        );
+    fn clippy_config_is_a_named_full_workspace_input() {
+        assert!(forces_full_workspace("clippy.toml"));
     }
 
     #[test]
     fn select_e2e_cucumber_readme_forces_workspace() {
-        // tests/e2e-cucumber/README.md is read by the same
-        // hardware_testing_docs_cover_all_self_hosted_platforms test as
-        // docs/ci-hardware-testing.md above, for its lane lists; it must get
-        // the same treatment, not resolve to `Selection::Empty`.
+        // tests/e2e-cucumber/README.md is read by
+        // e2e_readme_lane_lists_match_the_workflows for its lane lists and by
+        // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
+        // unlike ordinary Markdown (see select_docs_only_is_empty) it must
+        // force a full run, not resolve to `Selection::Empty`.
         let g = graph();
         assert_eq!(
             select(&["tests/e2e-cucumber/README.md".to_string()], &g),
@@ -533,6 +644,280 @@ mod tests {
         );
         let want: BTreeSet<String> = ["engine", "app"].into_iter().map(String::from).collect();
         assert_eq!(sel, Selection::Packages(want));
+    }
+
+    /// A graph with the crates whose tests read docs and skills from outside
+    /// their own directory, and crates that read none of them (`rocm-core`, a
+    /// leaf): a declared reader the graph does not know widens the selection to
+    /// the whole workspace, so leaving `rocm` or `xtask` out would fail these
+    /// tests against `Selection::Workspace` instead of the package set they
+    /// name -- a confusing failure about this fixture rather than about the
+    /// behaviour under test.
+    fn reader_graph() -> Graph {
+        let crate_dirs = vec![
+            ("rocm".to_string(), "apps/rocm".to_string()),
+            ("rocm-core".to_string(), "crates/rocm-core".to_string()),
+            ("xtask".to_string(), "xtask".to_string()),
+            ("leaf".to_string(), "crates/leaf".to_string()),
+        ];
+        let rev_deps = crate_dirs
+            .iter()
+            .map(|(name, _)| (name.clone(), Vec::new()))
+            .collect();
+        Graph {
+            crate_dirs,
+            rev_deps,
+        }
+    }
+
+    /// What `cargo xtask affected` prints is [`select_with_readers`]. A pull
+    /// request that edits only a doc or a skill a test reads selected nothing
+    /// there, so CI's `Test (affected crates)` job skipped the `rocm` and
+    /// `xtask` tests that read it (`docs/testing.md` is read by
+    /// `every_page_of_the_testing_guide_is_within_its_size_limit`, and
+    /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file).
+    #[test]
+    fn a_doc_or_skill_a_test_reads_selects_its_readers_in_ci() {
+        for path in [
+            "README.md",
+            "docs/testing.md",
+            "skills/rocm-cli-assistant/SKILL.md",
+        ] {
+            assert_eq!(
+                select_with_readers(&[path.to_string()], &reader_graph()),
+                Selection::Packages(names(&["rocm", "xtask"])),
+                "{path}"
+            );
+        }
+    }
+
+    /// The widening adds to the directory-based selection and keeps its other
+    /// rules: a crate's own change still selects it, and a force-full file
+    /// still runs the whole workspace.
+    #[test]
+    fn select_with_readers_adds_readers_to_the_directory_selection() {
+        let files = [
+            "crates/leaf/src/lib.rs".to_string(),
+            "docs/a.md".to_string(),
+        ];
+        assert_eq!(
+            select_with_readers(&files, &reader_graph()),
+            Selection::Packages(names(&["leaf", "rocm", "xtask"]))
+        );
+        let forced = ["docs/a.md".to_string(), "Cargo.lock".to_string()];
+        assert_eq!(
+            select_with_readers(&forced, &reader_graph()),
+            Selection::Workspace
+        );
+        // Markdown no test reads still selects nothing.
+        assert_eq!(
+            select_with_readers(&["CHANGELOG.md".to_string()], &reader_graph()),
+            Selection::Empty
+        );
+    }
+
+    /// Run `git` in `dir` with a fixed identity and no signing, for the
+    /// throwaway repositories below.
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let mut git = Command::new("git");
+        let status = scrub_git_env(&mut git)
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+    }
+
+    /// A hook run from a linked worktree has `GIT_DIR` set; a git run against a
+    /// throwaway repository must not inherit it or it would act on the outer one.
+    #[test]
+    fn scrub_git_env_clears_every_repo_selecting_variable() {
+        let mut git = Command::new("git");
+        git.env("GIT_DIR", "/outer/.git").env("GIT_INDEX_FILE", "x");
+        scrub_git_env(&mut git);
+        let envs: std::collections::BTreeMap<_, _> = git
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_none()))
+            .collect();
+        for var in GIT_REPO_ENV {
+            assert_eq!(envs.get(*var), Some(&true), "{var} is not cleared");
+        }
+    }
+
+    /// The loop above only checks the variables [`GIT_REPO_ENV`] lists, so it
+    /// cannot notice one missing from the list. This one runs git: with the
+    /// repository-selecting variables a hook exports pointing at another
+    /// repository, a scrubbed `git -C <repo>` must still resolve to `<repo>`.
+    #[test]
+    fn scrubbed_git_ignores_a_repository_a_hook_exported() {
+        let outer = tempfile::tempdir().expect("outer repo");
+        let inner = tempfile::tempdir().expect("inner repo");
+        git_in(outer.path(), &["init", "-q"]);
+        git_in(inner.path(), &["init", "-q"]);
+        let resolve = |arg: &str| {
+            let mut git = Command::new("git");
+            git.env("GIT_DIR", outer.path().join(".git"))
+                .env("GIT_WORK_TREE", outer.path());
+            scrub_git_env(&mut git);
+            let output = git
+                .arg("-C")
+                .arg(inner.path())
+                .args(["rev-parse", arg])
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git rev-parse {arg} failed");
+            std::fs::canonicalize(String::from_utf8_lossy(&output.stdout).trim())
+                .expect("git printed an existing path")
+        };
+        let inner_root = std::fs::canonicalize(inner.path()).expect("inner path");
+        assert_eq!(resolve("--show-toplevel"), inner_root);
+        assert_eq!(resolve("--absolute-git-dir"), inner_root.join(".git"));
+    }
+
+    /// A file moved from one crate to another must select both crates. With git's
+    /// default rename detection only the new path is listed, the crate that lost
+    /// the file is not selected, and a push that breaks it is not checked.
+    #[test]
+    fn changed_files_between_lists_both_paths_of_a_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git_in(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.join("crates/a/src")).expect("mkdir a");
+        std::fs::create_dir_all(root.join("crates/b/src")).expect("mkdir b");
+        std::fs::write(root.join("crates/a/src/moved.rs"), "pub fn f() {}\n").expect("write");
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "base"]);
+        git_in(root, &["checkout", "-q", "-b", "feature"]);
+        git_in(
+            root,
+            &["mv", "crates/a/src/moved.rs", "crates/b/src/moved.rs"],
+        );
+        git_in(root, &["commit", "-q", "-m", "move"]);
+
+        let mut files = diff_name_only(Some(root), "main", "feature").expect("git diff");
+        files.sort();
+        assert_eq!(files, ["crates/a/src/moved.rs", "crates/b/src/moved.rs"]);
+    }
+
+    #[test]
+    fn a_changed_proptest_seed_file_selects_the_xtask_guard() {
+        // The seed guard lives in xtask and reads every crate's seeds; `app`
+        // has no edge to xtask, so without this rule a seed edit in `app`
+        // selects only `app`. Both the seed's own crate and the guard run.
+        let sel = select(
+            &["apps/app/proptest-regressions/a/b.txt".to_string()],
+            &graph(),
+        );
+        assert_eq!(sel, Selection::Packages(names(&["app", "xtask"])));
+        assert_eq!(sel.to_cargo_args(), "-p app -p xtask");
+    }
+
+    /// The seed guard's only route from a changed Rust file: no rule in
+    /// [`select`] adds `xtask` for one, so moving a `proptest!` block inside
+    /// `app` (whose seed stays behind) runs the guard only because the `*.rs`
+    /// entry of [`cross_crate_reads::CROSS_CRATE_READS`] selects `xtask`.
+    #[test]
+    fn a_changed_rust_file_selects_the_proptest_guard_through_the_readers() {
+        let files = [
+            "apps/app/src/old.rs".to_string(),
+            "apps/app/src/new.rs".to_string(),
+        ];
+        assert_eq!(
+            select(&files, &graph()),
+            Selection::Packages(names(&["app"]))
+        );
+        assert_eq!(
+            select_with_readers(&files, &graph()),
+            Selection::Packages(names(&["app", "xtask"]))
+        );
+        // Without an `xtask` member the reader cannot be selected, so the
+        // answer is the whole workspace rather than a skipped guard.
+        let mut g = graph();
+        g.crate_dirs.retain(|(name, _)| name != "xtask");
+        g.rev_deps.remove("xtask");
+        assert_eq!(select_with_readers(&files, &g), Selection::Workspace);
+    }
+
+    #[test]
+    fn a_proptest_change_without_an_xtask_member_runs_the_workspace() {
+        // Nothing to select the guard with, so fall back rather than skip it.
+        let mut g = graph();
+        g.crate_dirs.retain(|(name, _)| name != "xtask");
+        g.rev_deps.remove("xtask");
+        let seed = ["apps/app/proptest-regressions/x.txt".to_string()];
+        assert_eq!(select(&seed, &g), Selection::Workspace);
+    }
+
+    #[test]
+    fn only_a_proptest_regressions_directory_counts_as_a_seed_path() {
+        assert!(is_proptest_seed_file(
+            "apps/rocm/proptest-regressions/main.txt"
+        ));
+        assert!(is_proptest_seed_file(
+            "crates/c/proptest-regressions/ui/format.txt"
+        ));
+        // A file merely named alike, or a Rust file, is not a seed.
+        assert!(!is_proptest_seed_file(
+            "apps/rocm/proptest-regressions-notes.md"
+        ));
+        assert!(!is_proptest_seed_file(
+            "apps/rocm/src/proptest-regressions.rs"
+        ));
+        assert!(!is_proptest_seed_file("apps/rocm/src/main.rs"));
+        // Unrelated crate changes still leave xtask out.
+        assert_eq!(
+            select(&["apps/app/src/lib.rs".to_string()], &graph()),
+            Selection::Packages(names(&["app"]))
+        );
+    }
+
+    /// An edit to any doc in [`XTASK_READ_DOCS`] alone runs the whole
+    /// workspace through [`select_with_readers`]. The loop visits each entry
+    /// of the list itself, so this keeps the list wired into
+    /// `forces_full_workspace`; it does not notice an entry that was dropped
+    /// from the list. That is caught by
+    /// `every_cross_crate_read_selects_its_reader` in `cross_crate_reads.rs`,
+    /// for reads written as paths at the call (see [`XTASK_READ_DOCS`]).
+    #[test]
+    fn each_doc_an_xtask_test_reads_selects_the_whole_workspace() {
+        for doc in XTASK_READ_DOCS {
+            assert_eq!(
+                select_with_readers(&[(*doc).to_string()], &graph()),
+                Selection::Workspace,
+                "an edit to {doc} alone"
+            );
+        }
+    }
+
+    /// What `cargo xtask affected` prints for a branch that edits only a doc
+    /// a test reads: CI's `Test (affected crates)` job runs those flags, so the
+    /// readers must be in them, not just in [`select_with_readers`]. This
+    /// drives [`printed_selection`], which builds the whole line [`run`]
+    /// prints; `run` itself only loads the real graph and prints that line.
+    #[test]
+    fn the_printed_selection_for_a_doc_only_branch_names_its_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs/testing.md"), "a\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(repo.join("docs/testing.md"), "b\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "doc"]);
+
+        let printed = printed_selection(Some(repo), "main", &reader_graph()).expect("selection");
+        assert_eq!(printed, "-p rocm -p xtask");
     }
 
     #[test]

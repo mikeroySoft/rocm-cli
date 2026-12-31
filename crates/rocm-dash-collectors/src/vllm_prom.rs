@@ -5,7 +5,7 @@
 //! vLLM Prometheus `/metrics` scraper.
 //!
 //! Field paths and the kv-cache 0..1 → 0..100 scaling are vendored from
-//! instinct-dash `VllmMetricsService.ts`. See `../../wiki/entities/vllm.md`.
+//! instinct-dash `VllmMetricsService.ts`.
 //!
 //! Sync `InstanceMetrics::fetch` returns `Unsupported` (the underlying client
 //! is async); call `fetch_async` from the runner.
@@ -20,6 +20,15 @@ use tracing::warn;
 
 const KEY_RUNNING: &str = "vllm:num_requests_running";
 const KEY_WAITING: &str = "vllm:num_requests_waiting";
+// vLLM renamed these series; the current name is read first and the old one is
+// the fallback for older servers. Names checked against `vllm/v1/metrics/loggers.py`:
+// - KV cache: `kv_cache_usage_perc` (since v0.9.2) replaced `gpu_cache_usage_perc`,
+//   which is hidden by default in v0.11.x and gone in v0.12.0.
+// - Per-token latency: `inter_token_latency_seconds` (since v0.10.2) replaced
+//   `time_per_output_token_seconds`, which is hidden by default from v0.12.0 and
+//   gone in v0.15.0. Both are per-token-interval histograms, so Δsum/Δcount keeps
+//   its meaning. `request_time_per_output_token_seconds` is a per-request mean, a
+//   different quantity, and is deliberately not read.
 const KEY_KV_CACHE: &str = "vllm:kv_cache_usage_perc";
 const KEY_KV_CACHE_LEGACY: &str = "vllm:gpu_cache_usage_perc";
 const KEY_GEN_TOKENS: &str = "vllm:generation_tokens_total";
@@ -28,10 +37,8 @@ const KEY_GEN_TOKENS: &str = "vllm:generation_tokens_total";
 // (Δsum/Δcount), mirroring the `generation_tokens_total` → `gen_tps` path.
 const KEY_TTFT_SUM: &str = "vllm:time_to_first_token_seconds_sum";
 const KEY_TTFT_COUNT: &str = "vllm:time_to_first_token_seconds_count";
-const KEY_TPOT_SUM: &str = "vllm:inter_token_latency_seconds_sum";
-const KEY_TPOT_COUNT: &str = "vllm:inter_token_latency_seconds_count";
-const KEY_TPOT_SUM_LEGACY: &str = "vllm:time_per_output_token_seconds_sum";
-const KEY_TPOT_COUNT_LEGACY: &str = "vllm:time_per_output_token_seconds_count";
+const KEY_TPOT: &str = "vllm:inter_token_latency_seconds";
+const KEY_TPOT_LEGACY: &str = "vllm:time_per_output_token_seconds";
 
 #[derive(Debug, Clone)]
 pub struct VllmPrometheusCollector {
@@ -111,8 +118,7 @@ pub(crate) fn parse(text: &str) -> InstanceSample {
     // Cumulative latency histograms; the runner windows them into avg ms.
     let ttft_sum_s = extract(text, KEY_TTFT_SUM);
     let ttft_count = extract(text, KEY_TTFT_COUNT);
-    let tpot_sum_s = extract(text, KEY_TPOT_SUM).or_else(|| extract(text, KEY_TPOT_SUM_LEGACY));
-    let tpot_count = extract(text, KEY_TPOT_COUNT).or_else(|| extract(text, KEY_TPOT_COUNT_LEGACY));
+    let (tpot_sum_s, tpot_count) = extract_histogram(text, KEY_TPOT, KEY_TPOT_LEGACY);
     if running.is_none() && waiting.is_none() && kv.is_none() && gen_tokens_total.is_none() {
         warn!("vllm metrics payload had none of the expected keys");
     }
@@ -130,12 +136,26 @@ pub(crate) fn parse(text: &str) -> InstanceSample {
     }
 }
 
+/// Read a histogram's `_sum` / `_count` pair from one metric family: `current`
+/// if it exposes both, else `legacy`. The two series are never taken from
+/// different families, since Δsum/Δcount across families would be meaningless.
+fn extract_histogram(text: &str, current: &str, legacy: &str) -> (Option<f64>, Option<f64>) {
+    for base in [current, legacy] {
+        let sum = extract(text, &format!("{base}_sum"));
+        let count = extract(text, &format!("{base}_count"));
+        if sum.is_some() && count.is_some() {
+            return (sum, count);
+        }
+    }
+    (None, None)
+}
+
 /// Extract the first sample value for a Prometheus metric.
 ///
 /// Matches lines of the form `metric_name{labels...} <value>` or
 /// `metric_name <value>`, skipping `# HELP` / `# TYPE` headers. Returns the
 /// first matching numeric value, or `None` if absent / unparseable.
-fn extract(text: &str, metric: &str) -> Option<f64> {
+pub(crate) fn extract(text: &str, metric: &str) -> Option<f64> {
     for line in text.lines() {
         let line = line.trim_start();
         if line.starts_with('#') {
@@ -166,6 +186,7 @@ fn extract(text: &str, metric: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    // Legacy (vLLM <= 0.11) series names, kept to prove the fallback.
     const SAMPLE: &str = "\
 # HELP vllm:num_requests_running Number of requests currently running on GPU.
 # TYPE vllm:num_requests_running gauge
@@ -190,37 +211,104 @@ vllm:time_per_output_token_seconds_sum{model=\"deepseek-r1\"} 30.0
 vllm:time_per_output_token_seconds_count{model=\"deepseek-r1\"} 1500.0
 ";
 
-    const MODERN_SAMPLE: &str = "\
-# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+    // Series and label shapes as vLLM >= 0.15 serves them (`vllm/v1/metrics/loggers.py`
+    // at v0.15.0 and v0.26.0): the legacy KV-cache and per-output-token names are
+    // gone, `vllm:request_time_per_output_token_seconds` is a different quantity
+    // (a per-request mean) and must not be picked up as TPOT.
+    const SAMPLE_CURRENT: &str = "\
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 4.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 1.0
+# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
 # TYPE vllm:kv_cache_usage_perc gauge
-vllm:kv_cache_usage_perc{model=\"deepseek-r1\"} 0.4231
-# HELP vllm:inter_token_latency_seconds Histogram of time between output tokens.
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.5
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine=\"0\",model_name=\"m\"} 8000.0
+# HELP vllm:time_to_first_token_seconds Histogram of time to first token in seconds.
+# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_sum{engine=\"0\",model_name=\"m\"} 10.0
+vllm:time_to_first_token_seconds_count{engine=\"0\",model_name=\"m\"} 40.0
+# HELP vllm:inter_token_latency_seconds Histogram of inter-token latency in seconds.
 # TYPE vllm:inter_token_latency_seconds histogram
-vllm:inter_token_latency_seconds_sum{model=\"deepseek-r1\"} 30.0
-vllm:inter_token_latency_seconds_count{model=\"deepseek-r1\"} 1500.0
+vllm:inter_token_latency_seconds_bucket{engine=\"0\",le=\"0.01\",model_name=\"m\"} 10.0
+vllm:inter_token_latency_seconds_sum{engine=\"0\",model_name=\"m\"} 16.0
+vllm:inter_token_latency_seconds_count{engine=\"0\",model_name=\"m\"} 800.0
+# HELP vllm:request_time_per_output_token_seconds Histogram of time_per_output_token_seconds per request.
+# TYPE vllm:request_time_per_output_token_seconds histogram
+vllm:request_time_per_output_token_seconds_sum{engine=\"0\",model_name=\"m\"} 99.0
+vllm:request_time_per_output_token_seconds_count{engine=\"0\",model_name=\"m\"} 7.0
+";
+
+    // vLLM 0.9.2 to 0.11.x serves both generations of the series: the deprecated
+    // KV-cache gauge until 0.11 hides it, and the deprecated TPOT one until 0.12.
+    // Distinct values per generation let the test tell which one was read.
+    const SAMPLE_TRANSITION: &str = "\
+vllm:num_requests_running{model_name=\"m\"} 2.0
+vllm:kv_cache_usage_perc{model_name=\"m\"} 0.25
+vllm:gpu_cache_usage_perc{model_name=\"m\"} 0.75
+vllm:time_per_output_token_seconds_sum{model_name=\"m\"} 111.0
+vllm:time_per_output_token_seconds_count{model_name=\"m\"} 222.0
+vllm:inter_token_latency_seconds_sum{model_name=\"m\"} 3.0
+vllm:inter_token_latency_seconds_count{model_name=\"m\"} 300.0
 ";
 
     #[test]
-    fn parses_modern_kv_cache_and_tpot_metrics() {
-        let s = parse(MODERN_SAMPLE);
-        let kv = s.kv_cache_usage_pct.unwrap();
-        assert!((kv - 42.31).abs() < 0.01, "kv was {kv}");
-        assert_eq!(s.tpot_sum_s, Some(30.0));
-        assert_eq!(s.tpot_count, Some(1500.0));
+    fn parses_current_vllm_names() {
+        let s = parse(SAMPLE_CURRENT);
+        assert_eq!(s.running_reqs, Some(4));
+        assert_eq!(s.kv_cache_usage_pct, Some(50.0));
+        assert_eq!(s.tpot_sum_s, Some(16.0));
+        assert_eq!(s.tpot_count, Some(800.0));
+        assert_eq!(s.ttft_sum_s, Some(10.0));
+        assert_eq!(s.ttft_count, Some(40.0));
     }
 
     #[test]
-    fn modern_metric_names_take_precedence_over_legacy_names() {
-        let text = format!(
-            "{MODERN_SAMPLE}vllm:gpu_cache_usage_perc 0.1\n\
-             vllm:time_per_output_token_seconds_sum 10.0\n\
-             vllm:time_per_output_token_seconds_count 500.0\n"
-        );
-        let s = parse(&text);
-        let kv = s.kv_cache_usage_pct.unwrap();
-        assert!((kv - 42.31).abs() < 0.01, "kv was {kv}");
+    fn current_names_win_when_both_generations_are_served() {
+        let s = parse(SAMPLE_TRANSITION);
+        assert_eq!(s.kv_cache_usage_pct, Some(25.0));
+        assert_eq!(s.tpot_sum_s, Some(3.0));
+        assert_eq!(s.tpot_count, Some(300.0));
+    }
+
+    #[test]
+    fn tpot_pair_is_never_mixed_across_families() {
+        // A current `_sum` with no current `_count` must not be paired with the
+        // legacy `_count`: the pair falls back whole.
+        let text = "\
+vllm:inter_token_latency_seconds_sum 3.0
+vllm:time_per_output_token_seconds_sum 30.0
+vllm:time_per_output_token_seconds_count 1500.0
+";
+        let s = parse(text);
         assert_eq!(s.tpot_sum_s, Some(30.0));
         assert_eq!(s.tpot_count, Some(1500.0));
+        // Neither family complete: nothing is reported rather than half a pair.
+        let s = parse("vllm:inter_token_latency_seconds_sum 3.0\n");
+        assert_eq!(s.tpot_sum_s, None);
+        assert_eq!(s.tpot_count, None);
+    }
+
+    #[test]
+    fn per_request_tpot_histogram_is_not_read_as_tpot() {
+        let text = "\
+vllm:request_time_per_output_token_seconds_sum 99.0
+vllm:request_time_per_output_token_seconds_count 7.0
+";
+        let s = parse(text);
+        assert_eq!(s.tpot_sum_s, None);
+        assert_eq!(s.tpot_count, None);
+    }
+
+    #[test]
+    fn kv_cache_current_name_scales_into_pct() {
+        let s = parse("vllm:kv_cache_usage_perc 0.4231\n");
+        let kv = s.kv_cache_usage_pct.unwrap();
+        assert!((kv - 42.31).abs() < 0.01, "kv was {kv}");
     }
 
     #[test]

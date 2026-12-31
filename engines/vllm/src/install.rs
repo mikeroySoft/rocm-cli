@@ -3,263 +3,31 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, anyhow, bail};
+use rocm_core::rocm_install::{rocm_sdk_series_matches, rocm_series};
+use rocm_core::torch_stack::VersionPin;
 use rocm_core::{
-    AppPaths, DependencyViolation, check_dependencies, command_failure_detail, ensure_uv_binary,
-    split_local_version, uv_command_env, uv_pip_freeze_args, uv_pip_install_base,
-    violation_subject, violations_requiring,
+    AppPaths, TENSORIZER_PYTHON314_FIX, command_failure_detail, ensure_uv_binary,
+    split_local_version, tensorizer_override_requirement, uv_command_env, uv_pip_freeze_args,
+    uv_pip_install_base,
 };
 use rocm_engine_protocol::{InstallRequest, InstallResponse};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
-use crate::ENGINE_NAME;
+use crate::discover_builds::{TorchStack, VllmRocmDiscoverBuild, vllm_rocm_discover_build};
+use crate::flash_attn_smoke::{
+    FlashAttnInstall, existing_flash_attn, flash_attn_pin, smoke_test_flash_attn,
+};
+use crate::repair::{RepairAssessment, assess_runtime_repair};
 use crate::runtime::{
-    ROCM_SDK_10_0, ROCM_SDK_10_1, VllmRuntime, assessed_python_for_repair,
-    describe_skipped_managed_runtimes, recorded_sdk_torch_build, resolve_managed_runtime_python,
-    resolve_vllm_runtime, rocm_sdk_series_matches, runtime_is_managed, vllm_runtime_warnings,
+    VllmRuntime, assessed_python_for_repair, describe_skipped_managed_runtimes,
+    recorded_sdk_index_url, resolve_managed_runtime_python, resolve_vllm_runtime,
+    runtime_is_managed, vllm_runtime_warnings,
 };
 use crate::state::runtime_lock_hash;
-
-/// Known-good `(ROCm SDK version, vLLM version, ABI tag)` combinations for
-/// `uv pip install vllm`, keyed by the ROCm SDK version recorded in the
-/// runtime manifest (see [`crate::runtime::rocm_sdk_version_from_manifest`]).
-///
-/// Add a row only once wheels.vllm.ai actually publishes a build for that
-/// ROCm SDK version — see `docs/vllm.md` for AMD's current ROCm X guidance
-/// when this table has no matching row.
-struct VllmRocmBuild {
-    rocm_sdk_version: &'static str,
-    vllm_version: &'static str,
-    abi: &'static str,
-}
-
-const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
-    rocm_sdk_version: "7.2.3",
-    vllm_version: "0.26.0",
-    abi: "rocm723",
-}];
-/// Prefix shared by every published vLLM ROCm wheel index.
-///
-/// Release indexes are `{VLLM_ROCM_INDEX_PREFIX}/<version>/<abi>`, which is
-/// what lets [`vllm_rocm_build_from_index_url`] recover the build a custom
-/// index serves and keep the requirement pinned to it.
-const VLLM_ROCM_INDEX_PREFIX: &str = "https://wheels.vllm.ai/rocm";
-/// How a [`VllmRocmDiscoverBuild`] row constrains the release discovery may
-/// resolve for one package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiscoverVersion {
-    /// `{pkg}=={series}.*`: the newest release in the series.
-    Series(&'static str),
-    /// `{pkg}=={release}`: exactly this release. Under PEP 440 a specifier
-    /// without a local version still matches any `+rocm…` local version of
-    /// it, but not a longer release such as `{release}.2`. Needed where AMD
-    /// publishes rebuilds as extra release segments (torchaudio
-    /// `2.11.0`/`2.11.0.2`/`2.11.0.3`, each paired with a different torch), so
-    /// a series match would pick the rebuild for the wrong torch.
-    Exact(&'static str),
-}
-impl DiscoverVersion {
-    /// The requirement handed to `uv` for `pkg`.
-    fn requirement(self, pkg: &str) -> String {
-        match self {
-            Self::Series(series) => format!("{pkg}=={series}.*"),
-            Self::Exact(release) => format!("{pkg}=={release}"),
-        }
-    }
-}
-/// A ROCm SDK version whose vLLM/flash-attn/amd-aiter wheels aren't published
-/// under a fixed filename (AMD rotates the dev-tag suffix constantly), so the
-/// exact wheel must be discovered from the index at install time instead of
-/// pinned in [`VLLM_ROCM_BUILD_TABLE`].
-pub(crate) struct VllmRocmDiscoverBuild {
-    rocm_sdk_version: &'static str,
-    /// PEP 425 interpreter tag this row's wheels are published for. AMD builds
-    /// ROCm 10.x `vllm`, `flash-attn` and `amd-aiter` for exactly one CPython
-    /// version, so a venv on any other interpreter resolves nothing at all.
-    python_tag: &'static str,
-    /// Index publishing this row's rotating-dev-tag vLLM/flash-attn/amd-aiter
-    /// wheels. Per-row because ROCm 10.1 frameworks are staged on a different
-    /// host than 10.0's.
-    vllm_index_url: &'static str,
-    /// Index publishing this row's torch build.
-    torch_index_url: &'static str,
-    vllm_version_prefix: &'static str,
-    flash_attn_version_prefix: &'static str,
-    amd_aiter_version_prefix: &'static str,
-    torch_version_prefix: &'static str,
-    /// torchvision's version prefix is always the ROCm "Next" torch minor
-    /// plus 15 (torch 2.12 pairs with torchvision 0.27); torchaudio has no
-    /// such rule and is hardcoded per row to whatever AMD has actually
-    /// published for it. Both are discovered fresh alongside torch rather
-    /// than trusted from a pre-install snapshot, so the triplet installed
-    /// here is always coherent with the torch version this row actually pins
-    /// (see `install_vllm_rocm10_discover`).
-    torchvision_version_prefix: &'static str,
-    /// [`DiscoverVersion::Exact`] wherever the row's index publishes more than
-    /// one rebuild of a torchaudio series, which `whl-next` does (`2.11.0`,
-    /// `2.11.0.2`, `2.11.0.3`, each paired with a different torch): a series
-    /// match takes the newest, i.e. the rebuild for some *other* row's torch.
-    /// [`DiscoverVersion::Series`] is only safe on an index that serves one
-    /// build per series.
-    ///
-    /// An [`DiscoverVersion::Exact`] torchaudio is also the hardware-verified
-    /// build for the row's ROCm line, and `rocm install sdk` pins it too, via
-    /// [`verified_torchaudio_release`]: set one only for a build confirmed to
-    /// load against the row's torch on real hardware, never as a guess.
-    torchaudio_version: DiscoverVersion,
-}
-
-const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
-    VllmRocmDiscoverBuild {
-        rocm_sdk_version: ROCM_SDK_10_0,
-        python_tag: "cp314",
-        vllm_index_url: "https://rocm.frameworks.amd.com/whl-multi-arch/vllm/",
-        torch_index_url: "https://stable.repo.amd.com/rocm/whl-next/",
-        vllm_version_prefix: "0.27",
-        flash_attn_version_prefix: "2.8",
-        amd_aiter_version_prefix: "0.1",
-        torch_version_prefix: "2.12",
-        torchvision_version_prefix: "0.27",
-        // Still a series match, unlike the 10.1 row below, and unverified
-        // against `whl-next` now that both rows read from it: that index is
-        // flat across ROCm lines, so a series match here can resolve a
-        // `+rocm10.1.0` wheel, which `ensure_rocm_local_version_matches`
-        // rejects. Left as-is rather than pinned blind -- which torchaudio
-        // rebuild pairs with 10.0's torch 2.12 needs a live 10.0 box to
-        // establish, and this row has no coverage on the self-hosted lanes.
-        // `rocm install sdk` reads this field too: see `torchaudio_version`.
-        torchaudio_version: DiscoverVersion::Series("2.11"),
-    },
-    VllmRocmDiscoverBuild {
-        rocm_sdk_version: ROCM_SDK_10_1,
-        python_tag: "cp314",
-        vllm_index_url: "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/",
-        // Torch stack from `whl-next`, not staging: it is the index
-        // `rocm install sdk` resolves the 10.1 SDK's own `+rocm10.1.0` torch
-        // stack from, so vLLM realigns onto the same builds rather than
-        // staging's `rc` ones.
-        torch_index_url: "https://stable.repo.amd.com/rocm/whl-next/",
-        vllm_version_prefix: "0.29",
-        flash_attn_version_prefix: "2.8",
-        amd_aiter_version_prefix: "0.1",
-        // 2.13, not 2.12: AMD's own `rocm/vllm:rocm10.1.0_..._vllm-0.29.0`
-        // image (whose Dockerfile build args pin `TORCH_VERSION=2.13.0`,
-        // `TORCHVISION_VERSION=0.28.0`) builds this exact vllm release
-        // against torch 2.13, not 2.12. `vllm` 0.29's own `_rocm_C.abi3.so`
-        // needs a `c10::NotImplementedError` constructor symbol torch
-        // 2.12.0+rocm10.1.0 does not export; 2.13 is published on this same
-        // `whl-next` index and matches what vllm was actually built against.
-        torch_version_prefix: "2.13",
-        torchvision_version_prefix: "0.28",
-        // Exact, not `2.11.*`: `whl-next` publishes three `+rocm10.1.0`
-        // torchaudio builds, `2.11.0`, `2.11.0.2` and `2.11.0.3`. `2.11.0` is
-        // a CPU-only rebuild (no `libamdhip64`/`libc10_hip`/`libtorch_hip`
-        // in its `.so`s) that predates torch's stable-ABI split and does not
-        // reference the `torch_exception_get_what` / `torch_new_stable_ivalue`
-        // symbols torch 2.13 exports. `2.11.0.2` and `2.11.0.3` are both HIP
-        // builds against that same stable ABI (confirmed on a live Strix Halo
-        // box: torch 2.13.0+rocm10.1.0 exports both symbols as `T`, and
-        // torchaudio 2.11.0.2 imports them as `U`); a series match would
-        // resolve the newest, `2.11.0.3`, so pin the lower of the two
-        // confirmed-working builds instead. `rocm install sdk` pins this same
-        // build for the 10.1 line: see `torchaudio_version`.
-        torchaudio_version: DiscoverVersion::Exact("2.11.0.2"),
-    },
-];
-/// Looks up the discovery build recipe for a ROCm SDK version, if any.
-///
-/// Matched on `major.minor`, ignoring patch and any dev/pre-release suffix. A
-/// discover row is a live resolver recipe rather than one pinned filename, so
-/// it does span a release line, but only a `major.minor` one: 10.0 and 10.1
-/// publish genuinely different wheels (vLLM `0.27` from
-/// `rocm.frameworks.amd.com` versus `0.29` from the staging host), so a
-/// major-only row would serve one SDK's wheels to the other. Patch is still
-/// ignored, because AMD does rotate the patch and dev tag within a line
-/// (`whl-multi-arch/torch/` carries `+rocm7.13.0`, `+rocm7.14.0` and
-/// `+rocm7.14.1` as coexisting builds) and a row keyed to an exact string
-/// would silently stop matching. An unknown line matches nothing and fails
-/// closed in [`resolve_vllm_install_target`] rather than falling back to a
-/// stale static pin.
-pub(crate) fn vllm_rocm_discover_build(
-    rocm_sdk_version: &str,
-) -> Option<&'static VllmRocmDiscoverBuild> {
-    VLLM_ROCM_DISCOVER_BUILD_TABLE
-        .iter()
-        .find(|build| rocm_sdk_series_matches(rocm_sdk_version, build.rocm_sdk_version))
-}
-/// The torchaudio release confirmed on hardware for `rocm_sdk_version`'s ROCm
-/// `major.minor` line: the row's [`DiscoverVersion::Exact`] torchaudio, if it
-/// has one. `None` for a line with no row, or whose row still matches a series,
-/// because nothing has verified which build of that series works.
-///
-/// Read by `rocm install sdk` as well as by this crate's discovery, so the SDK
-/// and its vLLM install pin the same torchaudio from this one table.
-pub(crate) fn verified_torchaudio_release(rocm_sdk_version: &str) -> Option<&'static str> {
-    match vllm_rocm_discover_build(rocm_sdk_version)?.torchaudio_version {
-        DiscoverVersion::Exact(release) => Some(release),
-        DiscoverVersion::Series(_) => None,
-    }
-}
-/// Whether `recorded` (a runtime manifest's live `rocm_sdk.__version__` probe)
-/// and `table_key` (a literal key in [`VLLM_ROCM_DISCOVER_BUILD_TABLE`]) share
-/// a ROCm SDK major version, ignoring minor, patch, and any dev/pre-release
-/// suffix. Major-only on purpose: it is broader than the `major.minor` row
-/// lookup [`vllm_rocm_discover_build`] uses, so a 10.x line with no discover
-/// row fails closed here instead of falling through to the default static
-/// pin.
-fn rocm_sdk_major_matches(recorded: &str, table_key: &str) -> bool {
-    fn major(version: &str) -> Option<u64> {
-        version.trim().split('.').next()?.parse().ok()
-    }
-    major(recorded).is_some() && major(recorded) == major(table_key)
-}
-/// Whether `recorded` (a runtime manifest's live `rocm_sdk.__version__` probe)
-/// is the same release as `table_key` (a literal key in [`VLLM_ROCM_BUILD_TABLE`]),
-/// ignoring any dev/pre-release suffix.
-///
-/// Real probes routinely carry a suffix the table keys never do (e.g.
-/// `7.13.0a20260423`), and that suffix is not valid semver pre-release syntax
-/// (no leading `-`), so comparing by exact string, or even by a semver parse,
-/// would reject a matching release. Comparing by leading `major.minor.patch`
-/// instead matches the release the table row actually covers.
-fn rocm_sdk_version_matches(recorded: &str, table_key: &str) -> bool {
-    fn release_triple(version: &str) -> Option<(u64, u64, u64)> {
-        let mut parts = version.trim().split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch: String = parts
-            .next()?
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        Some((major, minor, patch.parse().ok()?))
-    }
-    release_triple(recorded).is_some_and(|version| Some(version) == release_triple(table_key))
-}
-/// How [`install_vllm_with_uv`] should install vLLM for a given target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VllmInstallRoute {
-    /// Pin from [`VLLM_ROCM_BUILD_TABLE`] (or a caller-supplied index override).
-    Static,
-    /// Discover the current wheels for a [`VLLM_ROCM_DISCOVER_BUILD_TABLE`] row.
-    RocmDiscover,
-}
-/// Picks the install route for a vLLM install. A caller-supplied index
-/// override always wins (it means the caller already knows exactly which
-/// wheels to use), otherwise a known ROCm SDK version routes through
-/// discovery, and everything else falls back to the static pin table.
-pub(crate) fn vllm_install_route(
-    index_override: Option<&str>,
-    rocm_sdk_version: Option<&str>,
-) -> VllmInstallRoute {
-    if index_override.is_some() {
-        return VllmInstallRoute::Static;
-    }
-    match rocm_sdk_version.and_then(vllm_rocm_discover_build) {
-        Some(_) => VllmInstallRoute::RocmDiscover,
-        None => VllmInstallRoute::Static,
-    }
-}
+use crate::wheel_builds::{
+    VllmInstallRoute, VllmInstallTarget, vllm_install_route, vllm_install_target,
+};
 
 pub(crate) fn install_response(request: InstallRequest) -> Result<InstallResponse> {
     // Resolve regardless of `reinstall`. Resolution answers *which* interpreter holds
@@ -286,6 +54,11 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
         None => (None, RepairAssessment::default(), None),
     };
     let mut discover_pins: Vec<String> = Vec::new();
+    let mut discover_notes: Vec<String> = Vec::new();
+    let mut flash_attn: Option<FlashAttnInstall> = None;
+    // True whenever this run installed vLLM: a first install, `--reinstall` or a
+    // repair pass. Only a runtime that was resolved as already installed skips it.
+    let installed_vllm_now = already_installed.is_none();
     let runtime = if let Some(runtime) = already_installed {
         runtime
     } else {
@@ -310,11 +83,14 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
                 },
             )?,
         };
-        discover_pins = install_vllm_with_uv(
+        let outcome = install_vllm_with_uv(
             &managed.python_executable,
             request.reinstall,
             managed.rocm_sdk_version.as_deref(),
         )?;
+        discover_pins = outcome.pins;
+        discover_notes = outcome.notes;
+        flash_attn = outcome.flash_attn;
         resolve_vllm_runtime(Some(&managed.runtime_id)).with_context(|| {
             format!(
                 "vLLM install completed in {}, but runtime `{}` still could not be resolved",
@@ -323,6 +99,18 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
             )
         })?
     };
+    discover_notes.extend(ensure_runtime_tensorizer(&runtime, installed_vllm_now)?);
+    // After the tensorizer step: that one can fail on the same import of torch.
+    // Also on a runtime this run did not install into: a failed check leaves vLLM
+    // installed, so without it the next plain install would find the environment
+    // satisfied and report success with the broken wheel still in it.
+    let flash_attn = flash_attn.or_else(|| existing_flash_attn(&runtime));
+    if let Some(install) = flash_attn.filter(|_| runtime_is_managed(&runtime)) {
+        match smoke_test_flash_attn(&runtime, &install) {
+            Ok(notes) => discover_notes.extend(notes),
+            Err(err) => return Err(with_fallback_notes(err, &discover_notes)),
+        }
+    }
     let env_path = runtime
         .command
         .parent()
@@ -353,6 +141,7 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
             .notes
             .into_iter()
             .chain(vllm_runtime_warnings(&runtime))
+            .chain(discover_notes)
             .chain((!discover_pins.is_empty()).then(|| {
                 format!(
                     "vLLM ROCm 10.x discovery pinned: {}",
@@ -362,216 +151,307 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
             .collect(),
     })
 }
-/// Whether a resolvable vLLM environment still needs an install pass, and what to tell
-/// the user about why.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct RepairAssessment {
-    /// The environment holds vLLM but not the dependencies vLLM declares, so the
-    /// install must run even though `reinstall` was not requested.
-    needed: bool,
-    /// Findings to surface with the install response.
-    notes: Vec<String>,
+/// What the tensorizer import probe found.
+#[derive(Debug, PartialEq, Eq)]
+enum TensorizerProbe {
+    /// `tensorizer` imports, is not installed (vLLM guards that case itself), or
+    /// the import failed for a reason that is not tensorizer's (a torch or
+    /// shared-library failure, which the runtime device check reports).
+    Usable,
+    /// `tensorizer` is installed and raises on import; carries the exception line.
+    Broken(String),
 }
-/// Decide whether an already-resolvable vLLM environment must be reinstalled.
-///
-/// Only managed environments are assessed. An external environment belongs to the user:
-/// rocm-cli reports on it but does not rewrite its packages, which is the very failure
-/// mode this check exists to catch.
-fn assess_runtime_repair(runtime: &VllmRuntime) -> RepairAssessment {
-    if !runtime_is_managed(runtime) {
-        return RepairAssessment::default();
-    }
-    let Some(python) = runtime.python_executable.as_ref() else {
-        return RepairAssessment::default();
-    };
-    let paths = match AppPaths::discover() {
-        Ok(paths) => paths,
-        Err(error) => return unverified_repair(&error.to_string()),
-    };
-    match check_dependencies(&paths, python) {
-        Ok(violations) => repair_from_violations(
-            &violations,
-            recorded_sdk_torch_build(&runtime.runtime_id).as_deref(),
-            torch_alignment_disabled(),
-        ),
-        // An unusable `uv` or an offline host must not block an install that would
-        // otherwise succeed; report that the check did not run and carry on as before.
-        Err(error) => unverified_repair(&error.to_string()),
-    }
-}
-/// The package whose build the SDK and the engine both have an opinion about.
-const TORCH_PACKAGE: &str = "torch";
-/// Whether the user has opted out of rocm-cli choosing this runtime's torch.
-///
-/// The CLI's own opt-out is the same call, not a matching one: the engine cannot
-/// call into the binary that owns the alignment, and a duplicated read is a
-/// contract that drifts. [`rocm_core::torch_alignment_disabled`] carries the rest.
-fn torch_alignment_disabled() -> bool {
-    rocm_core::torch_alignment_disabled()
-}
-/// Whether this violation is the torch divergence rocm-cli deliberately leaves behind.
-///
-/// After an engine install, rocm-cli puts back the SDK's *build* of the torch release
-/// the engine pins, because the engine's build cannot open a device against the
-/// installed SDK libraries. The engine's metadata pins an exact version and cannot
-/// express "same release, the SDK's build", so `uv pip check` reports the result as
-/// unsatisfied forever. Treating that as a defect makes the two mechanisms fight: the
-/// engine reinstalls torch to its own build, rocm-cli puts the SDK's back, and the
-/// next invocation starts over — two full torch-stack flips a run, and a warning
-/// claiming a repair that undid the intended state.
-///
-/// With the alignment disabled the rule is simply "any torch pin": see below.
-///
-/// Otherwise three conditions, all required, and they are exactly the rule rocm-cli
-/// applies: take the *release* from the engine's pin and the *build* from the SDK.
-///
-/// The violation must be about torch — any other unmet requirement is real. The
-/// installed release must be the one the engine pins; an SDK torch of a *different*
-/// release is the separate bug where the engine cannot accept what the SDK installed,
-/// and a reinstall is the right answer there. And the installed build must be the one
-/// the runtime's manifest records for the SDK; a torch from neither side is the
-/// breakage this check exists to catch. Miss any one and the engine either fights the
-/// alignment or silently accepts a runtime that cannot serve.
-fn is_intended_torch_divergence(
-    detail: &str,
-    sdk_torch_build: Option<&str>,
-    torch_alignment_disabled: bool,
-) -> bool {
-    let Some(subject) = violation_subject(detail) else {
-        return false;
-    };
-    if !subject.package.eq_ignore_ascii_case(TORCH_PACKAGE) {
-        return false;
-    }
-    // Opted out, so rocm-cli does not choose this runtime's torch and no build it
-    // holds can be wrong *here*: the pin is unmet because the user meant it to be.
-    // The build and release tests below are the aligned-case rule — asking a
-    // hand-installed torch to match the SDK's build would fail every time, and the
-    // reinstall that followed would install the engine's build over exactly the torch
-    // the opt-out exists to keep. Only torch is spared: the check above already
-    // rejected every other package, so an unrelated vLLM-owned defect still repairs.
-    if torch_alignment_disabled {
-        return true;
-    }
-    let Some(sdk_torch_build) = sdk_torch_build else {
-        return false;
-    };
-    let (Some(required), Some(installed)) =
-        (subject.required.as_deref(), subject.installed.as_deref())
-    else {
-        return false;
-    };
-    let (installed_release, Some(installed_build)) = split_local_version(installed) else {
-        return false;
-    };
-    installed_build == sdk_torch_build && installed_release == split_local_version(required).0
-}
-/// The repair decision for a set of violations found in the environment.
-///
-/// `sdk_torch_build` is the build identifier the runtime's manifest records for the
-/// SDK's torch, or `None` when it cannot be determined — in which case nothing is
-/// treated as intended and the previous behaviour stands.
-///
-/// `torch_alignment_disabled` is the user's opt-out. It changes which violations count
-/// as defects, never whether defects are acted on: a torch pin stops being one, and
-/// everything else vLLM requires is assessed exactly as before. Returning early on the
-/// opt-out instead would hide a broken torchvision behind an unrelated preference.
-fn repair_from_violations(
-    violations: &[DependencyViolation],
-    sdk_torch_build: Option<&str>,
-    torch_alignment_disabled: bool,
-) -> RepairAssessment {
-    let owned = violations_requiring(violations, ENGINE_NAME);
-    if owned.is_empty() {
-        return RepairAssessment::default();
-    }
-    let (intended, defects): (Vec<&DependencyViolation>, Vec<&DependencyViolation>) =
-        owned.into_iter().partition(|violation| {
-            is_intended_torch_divergence(
-                &violation.detail,
-                sdk_torch_build,
-                torch_alignment_disabled,
-            )
-        });
 
-    if defects.is_empty() {
-        // Nothing to repair. Reinstalling here would replace that torch with the
-        // engine's build and hand back a runtime nobody asked for.
-        //
-        // Which sentence is true depends on whose torch this is. Under the alignment it
-        // is the SDK's and rocm-cli put it there; under the opt-out it is the user's and
-        // rocm-cli never touched it. Reusing the first line for the second case would
-        // tell a user who hand-installed torch that the CLI had installed it for them.
-        let headline = if torch_alignment_disabled {
-            "torch alignment is disabled by ROCM_CLI_DISABLE_TORCH_ALIGNMENT; the torch this runtime holds is the user's and a reinstall would replace it"
+/// How long the import probe and the upgrade may run before they are abandoned.
+const TENSORIZER_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// The path of the last `File "..."` frame in a Python traceback.
+fn last_traceback_frame(stderr: &str) -> Option<&str> {
+    stderr.lines().rev().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("File \"")?;
+        rest.split_once('"').map(|(path, _)| path)
+    })
+}
+
+/// Whether `path` lies inside a `tensorizer` package directory, with either
+/// path separator.
+fn path_is_in_tensorizer_package(path: &str) -> bool {
+    path.contains("/tensorizer/") || path.contains("\\tensorizer\\")
+}
+
+/// Judges the stderr of a failed `import tensorizer.serialization`.
+///
+/// The import pulls in torch, so a torch or shared-library failure has tensorizer
+/// frames in its traceback too. A failure is tensorizer's own when the last frame
+/// before the exception is inside the tensorizer package and the exception is not
+/// a library-load or missing-module error (`ImportError`, `OSError`): that is the
+/// shape of the Python 3.14 `KeyError` and of any other tensorizer code that does
+/// not run on this interpreter. Everything else is left to the device check.
+fn classify_tensorizer_failure(stderr: &str) -> TensorizerProbe {
+    // Python 3.13+ colourises tracebacks under `FORCE_COLOR` even when piped, which
+    // wraps the quoted path in `File "..."` in escapes and defeats the frame
+    // parser. The probe asks for no colour; this is the second line of defence.
+    let stderr = stderr
+        .lines()
+        .map(rocm_core::strip_terminal_control_sequences)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stderr = stderr.as_str();
+    let Some(exception) = stderr.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return TensorizerProbe::Usable;
+    };
+    let exception = exception.trim();
+    let kind = exception.split([':', ' ']).next().unwrap_or_default();
+    let is_load_failure = kind.ends_with("ImportError")
+        || kind.ends_with("OSError")
+        || kind == "ModuleNotFoundError"
+        || exception.contains("shared object file")
+        || exception.contains("DLL load failed");
+    let in_tensorizer = last_traceback_frame(stderr).is_some_and(path_is_in_tensorizer_package);
+    if in_tensorizer && !is_load_failure {
+        TensorizerProbe::Broken(exception.to_owned())
+    } else {
+        TensorizerProbe::Usable
+    }
+}
+
+/// The command that imports what vLLM imports from `tensorizer` in `python`.
+///
+/// Colour is switched off (a forced-colour environment makes the interpreter wrap
+/// the traceback's quoted paths in escape codes), and with `runtime` the command
+/// carries the environment the server is launched with (SDK library path,
+/// `PYTHONPATH` for a ROCm 10.x discover build, and the rest), so a runtime that
+/// needs it to import torch is judged as it will run.
+fn tensorizer_probe_command(
+    python: &Path,
+    runtime: Option<&VllmRuntime>,
+) -> Result<ProcessCommand> {
+    let mut command = ProcessCommand::new(python);
+    // Not `-I`: that implies `-E` and would drop the `PYTHONPATH` (and the rest of
+    // the `PYTHON*` environment) the launch sets for a ROCm 10.x discover build,
+    // so a module the server finds would read as missing. `-s` keeps the user's
+    // site directory out, and `PYTHONSAFEPATH` keeps the working directory off
+    // `sys.path` (Python 3.11+; older interpreters ignore it).
+    command
+        .args(["-s", "-c", "import tensorizer.serialization"])
+        .env("PYTHONSAFEPATH", "1");
+    if let Some(runtime) = runtime {
+        // A launch environment that cannot be built is a failure of the check, not
+        // a runtime that imports: probing without it could read as `Usable` a
+        // failure the server would not have.
+        crate::process::apply_therock_env(&mut command, runtime)
+            .context("could not build the environment the server is launched with")?;
+    }
+    command
+        .env_remove("FORCE_COLOR")
+        .env("NO_COLOR", "1")
+        .env("PYTHON_COLORS", "0");
+    Ok(command)
+}
+
+/// Imports what vLLM imports from `tensorizer` in `python`.
+///
+/// vLLM's model loader imports `tensorizer.serialization` at startup and only
+/// guards `ImportError`, so any other exception raised inside tensorizer ends
+/// the engine core. With `runtime`, the probe runs under the environment the
+/// server is launched with (SDK library path and the rest), so a runtime that
+/// needs it to import torch is judged as it will run.
+fn probe_tensorizer_import(
+    python: &Path,
+    runtime: Option<&VllmRuntime>,
+) -> Result<TensorizerProbe> {
+    probe_tensorizer_import_within(python, runtime, TENSORIZER_STEP_TIMEOUT)
+}
+
+/// [`probe_tensorizer_import`] with the deadline as a parameter, so a test can
+/// exercise the timeout without waiting minutes.
+fn probe_tensorizer_import_within(
+    python: &Path,
+    runtime: Option<&VllmRuntime>,
+    limit: std::time::Duration,
+) -> Result<TensorizerProbe> {
+    let command = tensorizer_probe_command(python, runtime)?;
+    let output = rocm_core::process::run_with_timeout(command, limit, "tensorizer import probe")
+        .with_context(|| format!("failed to import tensorizer with {}", python.display()))?;
+    if output.status.success() {
+        return Ok(TensorizerProbe::Usable);
+    }
+    Ok(classify_tensorizer_failure(&String::from_utf8_lossy(
+        &output.stderr,
+    )))
+}
+
+/// Installs the fixed tensorizer over vLLM's pin, leaving everything else as it is.
+fn upgrade_tensorizer(uv: &Path, paths: &AppPaths, python: &Path) -> Result<()> {
+    upgrade_tensorizer_within(uv, paths, python, TENSORIZER_STEP_TIMEOUT)
+}
+
+/// [`upgrade_tensorizer`] with the deadline as a parameter, so a test can
+/// exercise the timeout without waiting minutes.
+fn upgrade_tensorizer_within(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    limit: std::time::Duration,
+) -> Result<()> {
+    let mut args = uv_pip_install_base(python);
+    args.push("--no-deps".to_owned());
+    args.push(tensorizer_override_requirement());
+    let mut command = ProcessCommand::new(uv);
+    command.args(&args).envs(uv_command_env(paths));
+    let output =
+        rocm_core::process::run_with_timeout(command, limit, "uv pip install for tensorizer")
+            .context("failed to run uv pip install for tensorizer")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    bail!(
+        "`uv {}` failed: {}",
+        args.join(" "),
+        command_failure_detail(&output)
+    )
+}
+
+/// The decision behind [`ensure_runtime_tensorizer`], with the probe and the
+/// upgrade injected.
+///
+/// Only a managed runtime is rocm-cli's to change, so an external one is not
+/// probed at all. The probe runs first so an interpreter the pinned release works
+/// on keeps exactly what vLLM asked for.
+///
+/// Three things can go wrong after a broken tensorizer is found: the upgrade
+/// fails, the probe cannot run, or the upgrade leaves tensorizer unimportable.
+/// Each is an error when `fatal` (this run installed vLLM, whether a first
+/// install, `--reinstall` or a repair, so the runtime would be left unable to
+/// serve or unchecked) and otherwise a note carrying the same facts, so a no-op
+/// install on a runtime this run did not touch (an offline host, say) stays one.
+/// Returns the note describing what was done, if anything.
+fn tensorizer_step(
+    managed: bool,
+    fatal: bool,
+    mut probe: impl FnMut() -> Result<TensorizerProbe>,
+    upgrade: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    if !managed {
+        return Ok(None);
+    }
+    // A probe that cannot run (spawn failure, timeout) is a failure of the check,
+    // not a finding. It fails when this run installed vLLM, which must not report
+    // a runtime it could not look at. On a runtime it did not touch it is a note,
+    // so a host where the check cannot run keeps the no-op install it had before.
+    let unchecked = |error: anyhow::Error| -> Result<Option<String>> {
+        if fatal {
+            Err(error)
         } else {
-            "the runtime holds the SDK's build of the torch vLLM pins; that divergence is intended and a reinstall would undo it"
-        };
-        let mut notes = vec![headline.to_owned()];
-        notes.extend(
-            intended
-                .iter()
-                .map(|violation| format!("expected divergence: {}", violation.detail)),
+            Ok(Some(format!(
+                "could not check whether vLLM's tensorizer imports: {error:#}"
+            )))
+        }
+    };
+    let reason = match probe() {
+        Ok(TensorizerProbe::Broken(reason)) => reason,
+        Ok(TensorizerProbe::Usable) => return Ok(None),
+        Err(error) => return unchecked(error),
+    };
+    let requirement = tensorizer_override_requirement();
+    if let Err(error) = upgrade() {
+        let message = format!(
+            "vLLM's pinned tensorizer cannot be imported ({reason}) and upgrading it to \
+             {requirement} failed: {error:#}"
         );
-        return RepairAssessment {
-            needed: false,
-            notes,
+        return if fatal {
+            Err(anyhow::anyhow!("vLLM was installed, but {message}"))
+        } else {
+            Ok(Some(format!("{message}; vLLM would fail at startup")))
         };
     }
-
-    let mut notes = vec![
-        "the runtime environment did not satisfy vLLM's pinned dependencies; vLLM was reinstalled to restore them".to_owned(),
-    ];
-    // One note per violation rather than one joined line. The real failure is the whole
-    // torch stack — torch, torchvision and torchaudio move together when the SDK writes
-    // over the engine's pins — so joining them produced a single ~380-character line that
-    // is unreadable in a terminal. Mirrors the per-finding `violation:` lines the
-    // CLI-side renderer already emits.
-    notes.extend(
-        defects
-            .iter()
-            .map(|violation| format!("violation: {}", violation.detail)),
-    );
-    // An intended divergence alongside a real one is still worth naming, so the reader
-    // is not left thinking the reinstall was about torch when it was not.
-    notes.extend(
-        intended
-            .iter()
-            .map(|violation| format!("expected divergence: {}", violation.detail)),
-    );
-    // The hint blames `rocm install sdk` for writing the SDK torch stack over vLLM's
-    // pins, which stops being a live theory once the manifest names the SDK's build:
-    // the alignment then identifies that stack and settles it, so a defect surviving
-    // to here is something else. It stays on under the opt-out, which spares only the
-    // package named `torch` — a `torchvision` or `torchaudio` defect is still the SDK
-    // stack written over vLLM's pins, and the opt-out has turned off the step that
-    // would have corrected it, so the hint is more use there rather than less.
-    if sdk_torch_build.is_none() {
-        notes.push(
-            "if this recurs after `rocm install sdk`, the SDK torch stack is being written over vLLM's pinned torch".to_owned(),
-        );
-    }
-    RepairAssessment {
-        needed: true,
-        notes,
+    let after = match probe() {
+        Ok(after) => after,
+        Err(error) => return unchecked(error),
+    };
+    match after {
+        TensorizerProbe::Usable => Ok(Some(format!(
+            "vLLM pins a tensorizer that cannot be imported under this Python ({reason}); \
+             upgraded it to {TENSORIZER_PYTHON314_FIX}, so `uv pip check` reports vLLM's pin as \
+             unmet on purpose"
+        ))),
+        TensorizerProbe::Broken(after) => {
+            // An upgrade can fail to help (the exception is not the one 2.12.1
+            // fixes). When this run installed vLLM that leaves a runtime that
+            // cannot serve, so it fails; on a runtime this run did not touch the
+            // install used to be a no-op and stays one, with the same facts as a note.
+            let message = format!(
+                "tensorizer still cannot be imported after upgrading it to {requirement}: \
+                 {after}. vLLM would fail at startup, so this runtime cannot serve with vLLM."
+            );
+            if fatal {
+                bail!("vLLM was installed, but {message}")
+            }
+            Ok(Some(message))
+        }
     }
 }
 
-fn unverified_repair(reason: &str) -> RepairAssessment {
-    RepairAssessment {
-        needed: false,
-        notes: vec![format!(
-            "vLLM's pinned dependencies could not be verified in this environment: {reason}"
-        )],
-    }
+/// Makes sure vLLM's `tensorizer` dependency imports in `runtime`, upgrading it
+/// when it does not.
+///
+/// vLLM's wheel pins `tensorizer==2.10.1`, which raises
+/// `KeyError: 'crypto_stream_salsa20_NONCEBYTES'` at import under Python 3.14
+/// (its constants metaclass reads annotations from the class namespace, where
+/// 3.14 no longer puts them; fixed in tensorizer 2.12.1). The ROCm 10.1.0 vLLM
+/// build exists for Python 3.14 only, so the pin cannot be avoided by choosing
+/// another Python, and an install that reports success would end in an engine
+/// core crash at the first `rocm serve`. Runs after an install pass (`installed_now`)
+/// and on an existing runtime, so one installed before this check existed is
+/// repaired by the next `rocm engines install vllm`.
+fn ensure_runtime_tensorizer(runtime: &VllmRuntime, installed_now: bool) -> Result<Option<String>> {
+    ensure_runtime_tensorizer_with(runtime, installed_now, |python| {
+        let paths = AppPaths::discover()?;
+        let uv =
+            ensure_uv_binary(&paths).context("failed to acquire uv binary for vLLM install")?;
+        upgrade_tensorizer(&uv, &paths, python)
+    })
 }
-/// Installs vLLM into `python`, returning any resolved pins worth surfacing
-/// to the caller as install warnings (empty for the static-pin route).
+
+/// [`ensure_runtime_tensorizer`] with the upgrade injected, so a test can drive
+/// the real probe (and its launch environment) against a stand-in interpreter.
+fn ensure_runtime_tensorizer_with(
+    runtime: &VllmRuntime,
+    installed_now: bool,
+    upgrade: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Option<String>> {
+    // The managed check lives in `tensorizer_step`, once, so the rule has one home.
+    let Some(python) = runtime.python_executable.as_deref() else {
+        return Ok(None);
+    };
+    tensorizer_step(
+        runtime_is_managed(runtime),
+        installed_now,
+        || probe_tensorizer_import(python, Some(runtime)),
+        || upgrade(python),
+    )
+}
+
+/// What a vLLM install route resolved: the pins worth surfacing as an install
+/// warning, and a note for each place the route fell back from its first choice:
+/// a weaker companion build, or a lower vLLM build than the series' highest
+/// because the higher ones were for another ROCm line. Both are empty for the
+/// static-pin route.
+#[derive(Debug, Default)]
+struct VllmInstallOutcome {
+    pins: Vec<String>,
+    notes: Vec<String>,
+    /// The `flash-attn` the route installed, which [`smoke_test_flash_attn`] checks
+    /// once the runtime resolves. `None` for the static-pin route, which installs none.
+    flash_attn: Option<FlashAttnInstall>,
+}
+/// Installs vLLM into `python`, returning the pins and fallback notes worth
+/// surfacing to the caller as install warnings.
 fn install_vllm_with_uv(
     python: &Path,
     reinstall: bool,
     rocm_sdk_version: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<VllmInstallOutcome> {
     let index_override = std::env::var("ROCM_CLI_VLLM_ROCM_INDEX_URL").ok();
     let index_override = index_override
         .as_deref()
@@ -583,11 +463,14 @@ fn install_vllm_with_uv(
             let paths = AppPaths::discover()?;
             let uv =
                 ensure_uv_binary(&paths).context("failed to acquire uv binary for vLLM install")?;
-            // Unwrap is safe: `vllm_install_route` only returns `RocmDiscover`
-            // when `rocm_sdk_version` looks up a build in the table.
-            let build = rocm_sdk_version.and_then(vllm_rocm_discover_build).expect(
-                "vllm_install_route returned RocmDiscover without a matching discover build",
-            );
+            // `vllm_install_route` only returns `RocmDiscover` when
+            // `rocm_sdk_version` looks up a build in the table, so this
+            // context is unreachable; it keeps that invariant from panicking.
+            let build = rocm_sdk_version
+                .and_then(vllm_rocm_discover_build)
+                .context(
+                    "vLLM install route chose the ROCm discover index without a matching build",
+                )?;
             install_vllm_rocm10_discover(&uv, &paths, python, reinstall, build)
         }
         VllmInstallRoute::Static => {
@@ -615,7 +498,7 @@ fn install_vllm_with_uv(
                 .output()
                 .context("failed to launch uv pip install for vLLM")?;
             if output.status.success() {
-                return Ok(Vec::new());
+                return Ok(VllmInstallOutcome::default());
             }
             let detail = command_failure_detail(&output);
             bail!(
@@ -629,7 +512,7 @@ fn install_vllm_with_uv(
     }
 }
 /// Resolves the exact requirement `uv` would install for `pkg` constrained
-/// by `version` (see [`DiscoverVersion::requirement`]) from `index_url`,
+/// by `version` (see [`VersionPin::requirement`]) from `index_url`,
 /// without installing anything.
 ///
 /// `uv` has no `pip download` command (and never has — it's a declined
@@ -651,9 +534,22 @@ fn discover_pinned_requirement(
     python: &Path,
     index_url: &str,
     pkg: &str,
-    version: DiscoverVersion,
+    version: VersionPin,
 ) -> Result<String> {
-    let requirement = version.requirement(pkg);
+    discover_pinned_requirement_for(uv, paths, python, index_url, pkg, &version.requirement(pkg))
+}
+
+/// [`discover_pinned_requirement`] for a requirement already spelled out, so a
+/// version learned at run time (not only a [`VersionPin`] baked into a
+/// build row) can be confirmed against `index_url` the same way.
+fn discover_pinned_requirement_for(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    index_url: &str,
+    pkg: &str,
+    requirement: &str,
+) -> Result<String> {
     let output = ProcessCommand::new(uv)
         .args([
             "pip",
@@ -666,7 +562,7 @@ fn discover_pinned_requirement(
         .arg(index_url)
         .args(["--prerelease", "allow", "--python"])
         .arg(python)
-        .arg(&requirement)
+        .arg(requirement)
         .envs(uv_command_env(paths))
         .output()
         .with_context(|| format!("failed to launch uv pip install --dry-run for {pkg}"))?;
@@ -694,6 +590,383 @@ fn discover_pinned_requirement(
             )
         })
 }
+/// The row's torch, torchvision and torchaudio pins, in that order.
+///
+/// A [`TorchStack::Discover`] row resolves them from its index. A
+/// [`TorchStack::FromInstalledSdk`] row takes them from the runtime the SDK
+/// install already resolved, because the index it realigns from serves
+/// several ROCm lines at once and a series such as `torch==2.14.*` would pick
+/// the newest line's build (see [`TorchStack`]).
+fn torch_stack_pins(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    build: &VllmRocmDiscoverBuild,
+) -> Result<Vec<String>> {
+    match build.torch_stack {
+        TorchStack::Discover => build
+            .torch_pins()?
+            .packages()
+            .into_iter()
+            .map(|(pkg, version)| {
+                discover_pinned_requirement(uv, paths, python, build.torch_index_url, pkg, version)
+            })
+            .collect(),
+        TorchStack::FromInstalledSdk => {
+            let output = ProcessCommand::new(uv)
+                .args(uv_pip_freeze_args(python))
+                .envs(uv_command_env(paths))
+                .output()
+                .context("failed to launch `uv pip freeze` to read the SDK's torch stack")?;
+            if !output.status.success() {
+                bail!(
+                    "`uv pip freeze` failed for {}: {}",
+                    python.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            installed_torch_stack_pins(&String::from_utf8_lossy(&output.stdout), build)
+        }
+    }
+}
+
+/// Whether an installed `release` (a `uv pip freeze` version, with any `+local` part)
+/// satisfies `wanted`: a series takes any release inside it, an exact pin takes that
+/// release and no longer one, with the same meaning as PEP 440 `==release`.
+fn stack_release_matches(release: &str, wanted: VersionPin) -> bool {
+    match wanted {
+        VersionPin::Series(series) => release.starts_with(&format!("{series}.")),
+        VersionPin::Exact(exact) => split_local_version(release).0 == exact,
+    }
+}
+/// [`torch_stack_pins`] for a [`TorchStack::FromInstalledSdk`] row, from the
+/// `uv pip freeze` output of the SDK runtime.
+///
+/// Each pin must belong to the row's torch, torchvision and torchaudio series
+/// and be built for the row's ROCm line, so a runtime whose torch is not the
+/// one the vLLM wheel was built against is refused instead of silently kept.
+fn installed_torch_stack_pins(freeze: &str, build: &VllmRocmDiscoverBuild) -> Result<Vec<String>> {
+    check_installed_stack(freeze, build, build.torch_pins()?.packages())
+}
+
+/// [`installed_torch_stack_pins`] against an explicit `wanted` trio.
+fn check_installed_stack(
+    freeze: &str,
+    build: &VllmRocmDiscoverBuild,
+    wanted: [(&'static str, VersionPin); 3],
+) -> Result<Vec<String>> {
+    wanted
+        .into_iter()
+        .map(|(pkg, wanted_release)| {
+            let prefix = format!("{pkg}==");
+            let pin = freeze
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with(&prefix))
+                .with_context(|| {
+                    format!(
+                        "the ROCm SDK runtime has no `{pkg}` installed; vLLM for ROCm {} reuses \
+                         the SDK's own torch stack, so reinstall the SDK with `rocm install sdk`",
+                        build.rocm_sdk_version
+                    )
+                })?;
+            let release = &pin[prefix.len()..];
+            if !stack_release_matches(release, wanted_release) {
+                bail!(
+                    "the ROCm SDK runtime has `{pin}`, but vLLM for ROCm {} needs `{pkg}` {}",
+                    build.rocm_sdk_version,
+                    match wanted_release {
+                        VersionPin::Series(series) => format!("{series}.x"),
+                        VersionPin::Exact(release) => release.to_owned(),
+                    }
+                );
+            }
+            ensure_rocm_local_version_matches(pin, build.rocm_sdk_version)?;
+            Ok(pin.to_owned())
+        })
+        .collect()
+}
+/// Runs the dependency-resolving `uv pip install --dry-run` for the discovered
+/// vLLM pin and returns uv's report, without installing anything.
+///
+/// vLLM's wheel declares exact versions of the sibling wheels it was built
+/// against (`amd-aiter==<dev build>`), and the index keeps publishing newer
+/// siblings that those vLLM builds do not accept. Picking each package's newest
+/// release independently, as the series match does, can therefore name a
+/// combination the vLLM wheel itself rules out; the resolver's own answer for
+/// vLLM is the source of truth for what pairs with it. The resolution uses the
+/// same default index and the same 403-tolerant config file as the real install
+/// that follows, but not the same flags (`--reinstall` for the whole set, and no
+/// torch pins), so it is a close approximation of that install, not a guarantee
+/// about it. Only the companion lines of its output are consumed.
+fn resolve_vllm_dependencies(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    vllm_pin: &str,
+    config_file: &Path,
+) -> Result<String> {
+    let mut args = uv_pip_install_base(python);
+    args.extend(
+        [
+            "--dry-run",
+            "--reinstall",
+            "--prerelease",
+            "allow",
+            "--config-file",
+        ]
+        .map(str::to_owned),
+    );
+    args.push(config_file.display().to_string());
+    args.push(vllm_pin.to_owned());
+    let output = ProcessCommand::new(uv)
+        .args(&args)
+        .envs(uv_command_env(paths))
+        .output()
+        .context("failed to launch uv pip install --dry-run to resolve vLLM's dependencies")?;
+    if !output.status.success() {
+        bail!(
+            "`uv {}` failed: {}",
+            args.join(" "),
+            command_failure_detail(&output)
+        );
+    }
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    ))
+}
+
+/// The pin for a package that ships alongside vLLM (`flash-attn`,
+/// `amd-aiter`): the version vLLM's own dependencies resolve to when the vLLM
+/// index serves that exact build, otherwise the newest release of `series`.
+///
+/// The resolver's answer is only taken after the vLLM index is asked for that
+/// exact version on its own (`--index-url`, no PyPI): an unpinned dependency
+/// can resolve to a public PyPI release, which is the non-ROCm build this
+/// whole route exists to avoid, and such an answer falls through to the series
+/// match as before.
+///
+/// `vllm_resolution` is `None` when the resolve probe itself failed. A
+/// resolved pin the vLLM index does not confirm is not fatal either, but the
+/// reason comes back with the pin: a transient uv or network failure looks the
+/// same as "the index does not serve it", and both end in the series pin. The
+/// confirm call is tried twice, because on ROCm 10.1 the series pin is the pair
+/// that cannot be installed together, so a single transient failure should not
+/// be enough to land on it.
+fn discover_vllm_companion_pin(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    build: &VllmRocmDiscoverBuild,
+    vllm_resolution: Option<&str>,
+    pkg: &str,
+    series: VersionPin,
+) -> Result<(String, Option<String>)> {
+    let mut fallback_note = None;
+    let mut discovered_pin = None;
+    if let Some(requirement) =
+        vllm_resolution.and_then(|resolved| dry_run_resolved_pin(resolved, pkg))
+    {
+        let confirm = || {
+            discover_pinned_requirement_for(
+                uv,
+                paths,
+                python,
+                build.vllm_index_url,
+                pkg,
+                &requirement,
+            )
+        };
+        match confirm().or_else(|_| confirm()) {
+            Ok(pin) => discovered_pin = Some(pin),
+            Err(err) => {
+                fallback_note = Some(format!(
+                    "vLLM's dependencies resolve {pkg} to `{requirement}`, but the vLLM index \
+                     did not confirm that build ({err:#}); using the newest {pkg} of its series \
+                     instead"
+                ));
+            }
+        }
+    }
+    let pin = match discovered_pin {
+        Some(pin) => pin,
+        None => discover_pinned_requirement(uv, paths, python, build.vllm_index_url, pkg, series)?,
+    };
+    recover_cross_line_local_pin(
+        uv,
+        paths,
+        python,
+        build.vllm_index_url,
+        build.rocm_sdk_version,
+        &pin,
+        fallback_note,
+    )
+}
+
+/// If `pin` names a different ROCm line via local version (for example
+/// `flash-attn==2.8.3+rocm10.1.0` on a 10.2 SDK), tries the exact same base
+/// release without local version (`flash-attn===2.8.3`) from the same index.
+///
+/// This keeps the fail-closed guard in place while allowing an index that
+/// simultaneously publishes both a cross-line local wheel and a plain wheel to
+/// recover to the plain one.
+fn recover_cross_line_local_pin(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    index_url: &str,
+    rocm_sdk_version: &str,
+    pin: &str,
+    existing_note: Option<String>,
+) -> Result<(String, Option<String>)> {
+    let Some((pkg, requirement)) =
+        strict_no_local_requirement_for_cross_line(pin, rocm_sdk_version)
+    else {
+        return Ok((pin.to_owned(), existing_note));
+    };
+    let Ok(recovered) =
+        discover_pinned_requirement_for(uv, paths, python, index_url, &pkg, &requirement)
+    else {
+        return Ok((pin.to_owned(), existing_note));
+    };
+    if ensure_rocm_local_version_matches(&recovered, rocm_sdk_version).is_err() {
+        return Ok((pin.to_owned(), existing_note));
+    }
+    let note = Some(match existing_note {
+        Some(note) => format!(
+            "{note} Replaced cross-line `{pin}` with `{recovered}` from `{requirement}` on the \
+             same index."
+        ),
+        None => format!(
+            "Replaced cross-line `{pin}` with `{recovered}` from `{requirement}` on the same \
+             index."
+        ),
+    });
+    // The resolver reports `name==release` even for a `name===release` query.
+    // Keep arbitrary equality for the real install: `==release` would also
+    // accept the cross-line local wheel that triggered this recovery.
+    Ok((requirement, note))
+}
+
+/// How many vLLM builds whose local version names another ROCm line
+/// [`discover_vllm_pin_for_line`] steps past before it gives up. Each step is one
+/// more `--no-deps` dry-run, and so one more request for the index page:
+/// [`discover_pinned_requirement_for`] passes `--reinstall`, which makes `uv`
+/// revalidate the page rather than reuse a cached copy.
+const MAX_CROSS_LINE_VLLM_BUILDS: usize = 64;
+
+/// Discovers the highest vLLM version of `build`'s series that
+/// [`ensure_rocm_local_version_matches`] accepts for `build`'s ROCm line, stepping
+/// past higher builds whose local version names another line. Returns the pin,
+/// and one note naming the builds it stepped past when there were any.
+///
+/// One index can publish two ROCm lines inside one vLLM series: the staging host
+/// publishes `.rocm103` builds (`0.32.1.devN+g<sha>.d<date>.rocm103`) beside the
+/// 10.2 row's `.rocm102` ones, and the series match (`vllm==0.32.*`) takes the
+/// highest version of them. PEP 440 has no local-version wildcard, but `!=` with
+/// a local version excludes exactly that build, so each such build found is
+/// excluded and the series asked again. Once anything was excluded, only a pin
+/// whose `rocm` local version names `build`'s line is accepted
+/// ([`local_rocm_matches`] is `Some(true)`); a pin with no `rocm` segment (`+cpu`,
+/// a git-only local version, or none at all) is refused, as the series match
+/// refused the excluded build before this existed, rather than installed in the
+/// place of a ROCm build. The guard still checks every pin before the install.
+///
+/// Errors carry `uv`'s cause and the excluded builds in their own message, not as
+/// an `anyhow` context: the engine sends an error to the CLI with plain `{}`,
+/// which shows only the outermost context.
+fn discover_vllm_pin_for_line(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    build: &VllmRocmDiscoverBuild,
+) -> Result<(String, Option<String>)> {
+    let mut requirement = VersionPin::Series(build.vllm_version_prefix).requirement("vllm");
+    let mut skipped: Vec<String> = Vec::new();
+    loop {
+        let pin = match discover_pinned_requirement_for(
+            uv,
+            paths,
+            python,
+            build.vllm_index_url,
+            "vllm",
+            &requirement,
+        ) {
+            Ok(pin) => pin,
+            Err(err) if skipped.is_empty() => return Err(err),
+            Err(err) => bail!(
+                "after excluding the vLLM builds whose local version does not name ROCm {} \
+                 ({}), looking for one that does failed: {err:#}",
+                build.rocm_sdk_version,
+                skipped.join(", ")
+            ),
+        };
+        let Err(err) = ensure_rocm_local_version_matches(&pin, build.rocm_sdk_version) else {
+            if skipped.is_empty() {
+                return Ok((pin, None));
+            }
+            let names_this_line = pin
+                .split_once("==")
+                .and_then(|(_, version)| split_local_version(version).1)
+                .and_then(|local| local_rocm_matches(local, build.rocm_sdk_version))
+                == Some(true);
+            if !names_this_line {
+                bail!(
+                    "after excluding the vLLM builds whose local version does not name ROCm {} \
+                     ({}), `uv` resolved `{pin}`, which names no ROCm line; refusing it rather \
+                     than installing a build that may not be for ROCm",
+                    build.rocm_sdk_version,
+                    skipped.join(", ")
+                );
+            }
+            let note = format!(
+                "Skipped vLLM {}, whose local version does not name ROCm {}; installing \
+                 `{pin}`.",
+                skipped.join(", "),
+                build.rocm_sdk_version
+            );
+            return Ok((pin, Some(note)));
+        };
+        let quoted = format!("`{pin}`");
+        if skipped.contains(&quoted) {
+            bail!("`uv` resolved {quoted} again although `{requirement}` excludes it: {err:#}");
+        }
+        if skipped.len() == MAX_CROSS_LINE_VLLM_BUILDS {
+            bail!(
+                "stopped after excluding {} vLLM builds whose local version does not name \
+                 ROCm {}: {err:#}",
+                skipped.len(),
+                build.rocm_sdk_version
+            );
+        }
+        // The guard refuses only a pin it could split at `==`, so this always splits.
+        let Some((_, version)) = pin.split_once("==") else {
+            return Err(err);
+        };
+        requirement.push_str(",!=");
+        requirement.push_str(version);
+        skipped.push(quoted);
+    }
+}
+
+/// For a `name==release+local` pin whose local `rocm` tag names another SDK
+/// line, returns `(name, name===release)` as a candidate recovery requirement.
+fn strict_no_local_requirement_for_cross_line(
+    pin: &str,
+    rocm_sdk_version: &str,
+) -> Option<(String, String)> {
+    let (pkg, version) = pin.split_once("==")?;
+    let (release, local) = split_local_version(version);
+    let local = local?;
+    let matches = local_rocm_matches(local, rocm_sdk_version)?;
+    if matches {
+        return None;
+    }
+    Some((pkg.to_owned(), format!("{pkg}==={release}")))
+}
+
 /// Parses the ` + {pkg}==<version>` line `uv pip install --dry-run` prints
 /// for each package it would install, returning it as a `{pkg}==<version>`
 /// requirement.
@@ -703,6 +976,32 @@ fn dry_run_resolved_pin(stdout: &str, pkg: &str) -> Option<String> {
         let version = line.trim_start().strip_prefix(&prefix)?;
         (!version.is_empty()).then(|| format!("{pkg}=={version}"))
     })
+}
+/// `err` with the fallbacks this install used appended, so a failure on a fallback
+/// names it. The cause comes first, so plain `{}` display leads with the uv failure and
+/// not with a note about how the pins or the index were chosen.
+fn with_fallback_notes(err: anyhow::Error, notes: &[String]) -> anyhow::Error {
+    if notes.is_empty() {
+        err
+    } else {
+        anyhow!(
+            "{err:#}\n\nFallbacks used during this install: {}",
+            notes.join(" ")
+        )
+    }
+}
+/// The index the torch stack is fetched from for `build`.
+///
+/// A [`TorchStack::FromInstalledSdk`] row reuses the SDK's own builds, so it asks for
+/// them from the index the SDK came from (`recorded`, from the runtime manifest) rather
+/// than the row's fixed one: the row serves nightly and release SDKs alike, and each
+/// one's torch lives only on its own index. A manifest that recorded none, and every
+/// row that discovers its stack, keeps the row's `torch_index_url`.
+fn torch_index_url_for(build: &VllmRocmDiscoverBuild, recorded: Option<&str>) -> String {
+    match (build.torch_stack, recorded) {
+        (TorchStack::FromInstalledSdk, Some(url)) => url.to_owned(),
+        _ => build.torch_index_url.to_owned(),
+    }
 }
 /// Builds the `uv pip install` argv for pinned torch alone, scoped to only
 /// `torch_index_url`.
@@ -733,7 +1032,7 @@ fn dry_run_resolved_pin(stdout: &str, pkg: &str) -> Option<String> {
 fn vllm_rocm10_discover_torch_install_args(
     python: &Path,
     reinstall: bool,
-    build: &VllmRocmDiscoverBuild,
+    torch_index_url: &str,
     torch_pin: &str,
 ) -> Vec<String> {
     let mut args = uv_pip_install_base(python);
@@ -746,18 +1045,17 @@ fn vllm_rocm10_discover_torch_install_args(
     args.push("--prerelease".to_owned());
     args.push("allow".to_owned());
     args.push("--index-url".to_owned());
-    args.push(build.torch_index_url.to_owned());
+    args.push(torch_index_url.to_owned());
     args
 }
 /// Builds the `uv pip install` argv that realigns torch, torchvision and
 /// torchaudio back to `pins` after the full-dependency install, all
 /// `--no-deps` and scoped to `torch_index_url`.
 ///
-/// `pins` is always the torch/torchvision/torchaudio trio discovered fresh
-/// from this row's `torch_index_url`, so they are guaranteed coherent with
-/// each other even when they weren't with whatever the SDK install resolved
-/// first. A single call realigns the whole stack together rather than one
-/// `uv` invocation per package.
+/// `pins` is the torch/torchvision/torchaudio trio returned by `torch_stack_pins`:
+/// discovered from the row's index or retained from the SDK after checking its
+/// series and ROCm line. A single call realigns the whole stack together rather
+/// than one `uv` invocation per package.
 ///
 /// Uses `--index-url`, for the same reason
 /// [`vllm_rocm10_discover_torch_install_args`] does: torch's pin always
@@ -768,7 +1066,7 @@ fn vllm_rocm10_discover_torch_install_args(
 /// exists to prevent.
 fn vllm_rocm10_discover_realign_install_args(
     python: &Path,
-    build: &VllmRocmDiscoverBuild,
+    torch_index_url: &str,
     pins: &[String],
 ) -> Vec<String> {
     let mut args = uv_pip_install_base(python);
@@ -783,7 +1081,7 @@ fn vllm_rocm10_discover_realign_install_args(
     args.push("--prerelease".to_owned());
     args.push("allow".to_owned());
     args.push("--index-url".to_owned());
-    args.push(build.torch_index_url.to_owned());
+    args.push(torch_index_url.to_owned());
     args
 }
 /// Builds the `uv pip install` argv for pinned vllm/flash-attn/amd-aiter,
@@ -833,8 +1131,7 @@ fn vllm_rocm10_discover_remaining_install_args(
 /// need the same `ignore-error-codes` treatment here. There is no CLI flag or
 /// env var for it, only this config file.
 fn write_vllm_index_uv_config(paths: &AppPaths, build: &VllmRocmDiscoverBuild) -> Result<PathBuf> {
-    std::fs::create_dir_all(&paths.cache_dir)
-        .with_context(|| format!("failed to create {}", paths.cache_dir.display()))?;
+    rocm_core::create_marked_root(&paths.cache_dir)?;
     let path = paths.cache_dir.join("vllm-rocm10-uv.toml");
     let contents = format!(
         "[[index]]\nurl = \"{}\"\nignore-error-codes = [403]\n",
@@ -866,11 +1163,13 @@ fn run_uv_pip_install(uv: &Path, paths: &AppPaths, python: &Path, args: Vec<Stri
 /// Rejects a discovered pin whose `+rocm<version>` local version names a
 /// different ROCm line than the SDK being installed for.
 ///
-/// Discovery constrains the *release* (`vllm==0.29.*`) but cannot constrain the
+/// Discovery constrains the *release* (`vllm==0.29.*`) but cannot ask for a
 /// local version, because PEP 440 has no local-version wildcard. Both discovery
-/// indexes serve more than one ROCm line at once (staging carries 10.0 and 10.1
-/// vLLM side by side), so without this a mis-stocked or re-pointed index could
-/// resolve a 10.0 wheel onto a 10.1 SDK and only fail at import time.
+/// indexes serve more than one ROCm line at once (staging carries several ROCm
+/// lines' vLLM side by side), so without this a mis-stocked or re-pointed index
+/// could resolve another line's wheel onto this SDK and only fail at import time.
+/// vLLM discovery steps past such builds first ([`discover_vllm_pin_for_line`]);
+/// this is the check every pin still passes before the install.
 /// `flash-attn` and `amd-aiter` publish no rocm local version at all, so a pin
 /// without one passes.
 fn ensure_rocm_local_version_matches(pin: &str, rocm_sdk_version: &str) -> Result<()> {
@@ -880,16 +1179,49 @@ fn ensure_rocm_local_version_matches(pin: &str, rocm_sdk_version: &str) -> Resul
     let Some(local) = split_local_version(version).1 else {
         return Ok(());
     };
-    let Some(local_rocm) = local.strip_prefix("rocm") else {
+    let Some(matches) = local_rocm_matches(local, rocm_sdk_version) else {
         return Ok(());
     };
-    if rocm_sdk_series_matches(local_rocm, rocm_sdk_version) {
+    if matches {
         return Ok(());
     }
     bail!(
         "discovered `{pin}` for ROCm SDK {rocm_sdk_version}, but its `+{local}` build targets a \
          different ROCm release; the index for this ROCm line is serving another SDK's wheels"
     )
+}
+/// Whether the ROCm line a local version names is `rocm_sdk_version`'s, or `None` when
+/// it has no `rocm` segment at all. A dotted `rocm10.2.0` is read from its first `rocm` segment to the end
+/// of the local version, wherever it sits; a compact `rocm102` is the digits of that
+/// segment alone, so `rocm102` as the whole local version and `d20261110.rocm102` after
+/// other segments are both read.
+fn local_rocm_matches(local: &str, rocm_sdk_version: &str) -> Option<bool> {
+    let segments: Vec<&str> = local.split('.').collect();
+    let at = segments
+        .iter()
+        .position(|segment| segment.starts_with("rocm"))?;
+    let dotted = segments[at..].join(".");
+    if let Some(recorded) = dotted.strip_prefix("rocm")
+        && rocm_series(recorded).is_some()
+    {
+        return Some(rocm_sdk_series_matches(recorded, rocm_sdk_version));
+    }
+    // `.rocm102` names 10.2 with no dot between major and minor. A `rocm` segment
+    // that is neither spelling (`+rocm`, `+rocmabc`) names no line this SDK can be
+    // matched to, so it is a mismatch, not a pass.
+    Some(compact_rocm_local_segment(local).is_some_and(|compact| {
+        rocm_series(rocm_sdk_version)
+            .is_some_and(|(major, minor)| compact == format!("{major}{minor}"))
+    }))
+}
+/// The digits of a `rocm<digits>` segment in a dotted local version, e.g.
+/// `102` for `g5df63a720.d20261110.rocm102`: the spelling the 10.2 vLLM wheels
+/// use, with no dot between the ROCm major and minor.
+fn compact_rocm_local_segment(local: &str) -> Option<&str> {
+    local
+        .split('.')
+        .filter_map(|segment| segment.strip_prefix("rocm"))
+        .find(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 /// The PEP 425 interpreter tag of `python`, e.g. `cp314`.
 fn python_interpreter_tag(python: &Path) -> Result<String> {
@@ -965,69 +1297,92 @@ fn is_amd_device_package_for(name: &str, base_pkg: &str) -> bool {
 /// Discovers and installs the current vLLM/flash-attn/amd-aiter wheels for a
 /// [`VllmRocmDiscoverBuild`] row, pinning each to the exact version `uv pip
 /// install --dry-run` resolved so the real install can never silently drift
-/// to a different (or non-ROCm) build. Returns the pins actually installed.
+/// to a different (or non-ROCm) build. Returns the pins actually installed,
+/// and the notes [`install_vllm_rocm10_discover_collecting`] gathered on the way.
 fn install_vllm_rocm10_discover(
     uv: &Path,
     paths: &AppPaths,
     python: &Path,
     reinstall: bool,
     build: &VllmRocmDiscoverBuild,
+) -> Result<VllmInstallOutcome> {
+    let mut notes: Vec<String> = Vec::new();
+    // Every failure after a fallback was taken names it, wherever it happens: a note
+    // kept only for the success path would be lost exactly when the fallback it
+    // describes is what failed.
+    match install_vllm_rocm10_discover_collecting(uv, paths, python, reinstall, build, &mut notes) {
+        Ok(pins) => Ok(VllmInstallOutcome {
+            flash_attn: flash_attn_pin(&pins).map(|pin| FlashAttnInstall {
+                pin: pin.to_owned(),
+                index_url: build.vllm_index_url.to_owned(),
+                just_installed: true,
+            }),
+            pins,
+            notes,
+        }),
+        Err(err) => Err(with_fallback_notes(err, &notes)),
+    }
+}
+/// [`install_vllm_rocm10_discover`]'s sequence, recording each fallback it takes in
+/// `notes` as it goes and returning the pins installed.
+fn install_vllm_rocm10_discover_collecting(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    reinstall: bool,
+    build: &VllmRocmDiscoverBuild,
+    notes: &mut Vec<String>,
 ) -> Result<Vec<String>> {
     ensure_discover_python_tag(python, build)?;
-    let torch = discover_pinned_requirement(
+    // Discovered (or read from the SDK runtime) together, as one coherent set,
+    // rather than snapshotted from whatever the SDK install resolved earlier
+    // for a row that discovers: that snapshot can pair with a *different*
+    // torch version than the one this row pins, producing an ABI-incompatible
+    // triplet at realign time.
+    let mut torch_stack = torch_stack_pins(uv, paths, python, build)?.into_iter();
+    let (torch, torchvision, torchaudio) = (
+        torch_stack.next().context("torch pin")?,
+        torch_stack.next().context("torchvision pin")?,
+        torch_stack.next().context("torchaudio pin")?,
+    );
+    let (vllm, vllm_note) = discover_vllm_pin_for_line(uv, paths, python, build)?;
+    notes.extend(vllm_note);
+    let config_file = write_vllm_index_uv_config(paths, build)?;
+    // The probe only improves on the series match, so a probe that fails does
+    // not fail the install: the real install below is the authority, and it
+    // reports its own error. The reason is kept, because the series match is
+    // exactly the choice this probe exists to improve on.
+    let vllm_resolution = match resolve_vllm_dependencies(uv, paths, python, &vllm, &config_file) {
+        Ok(resolution) => Some(resolution),
+        Err(err) => {
+            notes.push(format!(
+                "could not resolve the dependencies of {vllm} ({err:#}); flash-attn and \
+                 amd-aiter use the newest release of their series, which may not be the \
+                 build this vLLM was made against"
+            ));
+            None
+        }
+    };
+    let (flash_attn, flash_attn_note) = discover_vllm_companion_pin(
         uv,
         paths,
         python,
-        build.torch_index_url,
-        "torch",
-        DiscoverVersion::Series(build.torch_version_prefix),
-    )?;
-    // Discovered fresh from the same index and row as torch, rather than
-    // snapshotted from whatever the SDK install resolved earlier: that
-    // snapshot can pair with a *different* torch version than the one this
-    // row pins (the SDK's own install is unpinned and may have picked the
-    // newest torch/torchvision/torchaudio available, independently of each
-    // other), producing an ABI-incompatible triplet at realign time.
-    let torchvision = discover_pinned_requirement(
-        uv,
-        paths,
-        python,
-        build.torch_index_url,
-        "torchvision",
-        DiscoverVersion::Series(build.torchvision_version_prefix),
-    )?;
-    let torchaudio = discover_pinned_requirement(
-        uv,
-        paths,
-        python,
-        build.torch_index_url,
-        "torchaudio",
-        build.torchaudio_version,
-    )?;
-    let vllm = discover_pinned_requirement(
-        uv,
-        paths,
-        python,
-        build.vllm_index_url,
-        "vllm",
-        DiscoverVersion::Series(build.vllm_version_prefix),
-    )?;
-    let flash_attn = discover_pinned_requirement(
-        uv,
-        paths,
-        python,
-        build.vllm_index_url,
+        build,
+        vllm_resolution.as_deref(),
         "flash-attn",
-        DiscoverVersion::Series(build.flash_attn_version_prefix),
+        VersionPin::Series(build.flash_attn_version_prefix),
     )?;
-    let amd_aiter = discover_pinned_requirement(
+    let (amd_aiter, amd_aiter_note) = discover_vllm_companion_pin(
         uv,
         paths,
         python,
-        build.vllm_index_url,
+        build,
+        vllm_resolution.as_deref(),
         "amd-aiter",
-        DiscoverVersion::Series(build.amd_aiter_version_prefix),
+        VersionPin::Series(build.amd_aiter_version_prefix),
     )?;
+    notes.extend(flash_attn_note);
+    notes.extend(amd_aiter_note);
 
     let pins = vec![torch, torchvision, torchaudio, vllm, flash_attn, amd_aiter];
     for pin in &pins {
@@ -1037,12 +1392,31 @@ fn install_vllm_rocm10_discover(
     // Two separate `uv pip install` calls, each scoped to exactly one index:
     // see `vllm_rocm10_discover_torch_install_args` for why combining both
     // indexes into one call is unsafe.
-    let torch_args = vllm_rocm10_discover_torch_install_args(python, reinstall, build, &pins[0]);
+    let torch_index_url = if build.torch_stack == TorchStack::FromInstalledSdk {
+        let recorded_index = recorded_sdk_index_url(paths, python);
+        match &recorded_index {
+            Ok(Some(_)) => {}
+            Ok(None) => notes.push(format!(
+                "no runtime manifest for this interpreter records a wheel index; the torch stack is \
+                 fetched from {}, which may not be the index the SDK was installed from",
+                build.torch_index_url
+            )),
+            Err(err) => notes.push(format!(
+                "could not read the runtime registry ({err:#}); the torch stack is fetched \
+                 from {}, which may not be the index the SDK was installed from",
+                build.torch_index_url
+            )),
+        }
+        torch_index_url_for(build, recorded_index.ok().flatten().as_deref())
+    } else {
+        build.torch_index_url.to_owned()
+    };
+    let torch_args =
+        vllm_rocm10_discover_torch_install_args(python, reinstall, &torch_index_url, &pins[0]);
     run_uv_pip_install(uv, paths, python, torch_args)?;
 
     let mut remaining_args =
         vllm_rocm10_discover_remaining_install_args(python, reinstall, &pins[3..]);
-    let config_file = write_vllm_index_uv_config(paths, build)?;
     remaining_args.push("--config-file".to_owned());
     remaining_args.push(config_file.display().to_string());
     run_uv_pip_install(uv, paths, python, remaining_args)?;
@@ -1052,7 +1426,8 @@ fn install_vllm_rocm10_discover(
     // force the whole stack back to the coherent trio discovered above. This
     // must run unconditionally, before the device-plugin discovery below: a
     // `uv pip freeze` failure there must not skip restoring the trio too.
-    let trio_realign_args = vllm_rocm10_discover_realign_install_args(python, build, &pins[..3]);
+    let trio_realign_args =
+        vllm_rocm10_discover_realign_install_args(python, &torch_index_url, &pins[..3]);
     run_uv_pip_install(uv, paths, python, trio_realign_args)?;
 
     // The full-dependency resolve can also pull in an AMD device-kernel
@@ -1081,7 +1456,7 @@ fn install_vllm_rocm10_discover(
     }
     if !device_pins.is_empty() {
         let device_realign_args =
-            vllm_rocm10_discover_realign_install_args(python, build, &device_pins);
+            vllm_rocm10_discover_realign_install_args(python, &torch_index_url, &device_pins);
         run_uv_pip_install(uv, paths, python, device_realign_args)?;
     }
 
@@ -1089,683 +1464,526 @@ fn install_vllm_rocm10_discover(
     pins.extend(device_pins);
     Ok(pins)
 }
-/// Wheel index and exact requirement for one `uv pip install vllm`.
-///
-/// The two are always derived from the same `<version>+<abi>` build, so the
-/// install can never be pinned to something the index does not serve — and can
-/// never be left unpinned, which would let the resolver fall through to PyPI's
-/// non-ROCm build.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VllmInstallTarget {
-    index_url: String,
-    requirement: String,
-}
-/// Index URL and requirement for the given runtime's recorded ROCm SDK version.
-fn vllm_install_target(rocm_sdk_version: Option<&str>) -> Result<VllmInstallTarget> {
-    resolve_vllm_install_target(
-        std::env::var("ROCM_CLI_VLLM_ROCM_INDEX_URL").ok(),
-        rocm_sdk_version,
-    )
-}
-/// Resolve the wheel index and the exact requirement to install from it.
-///
-/// With `ROCM_CLI_VLLM_ROCM_INDEX_URL` set to a non-blank value, the build is
-/// recovered from the URL when it has the published
-/// `{VLLM_ROCM_INDEX_PREFIX}/<version>/<abi>` shape — so pointing at another
-/// release of the same index works *and* stays pinned, with no extra
-/// configuration. A URL of any other shape cannot be pinned automatically, and
-/// dropping the pin is not an option: the install passes `--extra-index-url`,
-/// so PyPI stays in play and a bare `vllm` can silently resolve to the
-/// non-ROCm build. Such a URL is therefore rejected rather than installed
-/// unpinned.
-///
-/// Without an override, `rocm_sdk_version` (the ROCm SDK version recorded in
-/// the target runtime's manifest) is looked up in [`VLLM_ROCM_BUILD_TABLE`].
-/// A version with no row falls back to the table's first (default) row,
-/// matching the single unconditional pin `rocm-cli` used before per-version
-/// rows existed, rather than leaving an unrecognized version uninstallable,
-/// *unless* the version's major release matches a
-/// [`VLLM_ROCM_DISCOVER_BUILD_TABLE`] row (see [`vllm_rocm_discover_build`]),
-/// in which case guessing the default row's wheel would very likely install
-/// an ABI-incompatible build, so that case fails closed instead. In practice
-/// callers route such a version through discovery before ever reaching this
-/// function (see [`vllm_install_route`]); this is a safety net for the case
-/// where they don't.
-fn resolve_vllm_install_target(
-    index_override: Option<String>,
-    rocm_sdk_version: Option<&str>,
-) -> Result<VllmInstallTarget> {
-    let index_override = index_override
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-
-    if let Some(index_url) = index_override {
-        let (version, abi) = vllm_rocm_build_from_index_url(&index_url).ok_or_else(|| {
-            anyhow!(
-                "cannot determine which vLLM build `{index_url}` serves: it is not a published \
-                 release index of the form `{VLLM_ROCM_INDEX_PREFIX}/<version>/<abi>`. Installing \
-                 an unpinned `vllm` instead would let the resolver fall back to PyPI's non-ROCm \
-                 build, so point ROCM_CLI_VLLM_ROCM_INDEX_URL at a release index, or unset it to \
-                 use the built-in one."
-            )
-        })?;
-
-        return Ok(VllmInstallTarget {
-            index_url,
-            requirement: format!("vllm=={version}+{abi}"),
-        });
-    }
-
-    let rocm_sdk_version = rocm_sdk_version.ok_or_else(|| {
-        anyhow!(
-            "cannot install vLLM: the target runtime's ROCm SDK version could not be determined \
-             from its manifest, so no compatible vLLM build can be selected. Set \
-             ROCM_CLI_VLLM_ROCM_INDEX_URL to a published release index to install anyway."
-        )
-    })?;
-
-    let default_build = VLLM_ROCM_BUILD_TABLE
-        .first()
-        .ok_or_else(|| anyhow!("VLLM_ROCM_BUILD_TABLE has no default row"))?;
-    let build = match VLLM_ROCM_BUILD_TABLE
-        .iter()
-        .find(|build| rocm_sdk_version_matches(rocm_sdk_version, build.rocm_sdk_version))
-    {
-        Some(build) => build,
-        None if VLLM_ROCM_DISCOVER_BUILD_TABLE
-            .iter()
-            .any(|build| rocm_sdk_major_matches(rocm_sdk_version, build.rocm_sdk_version)) =>
-        {
-            bail!(
-                "cannot install vLLM: ROCm SDK version `{rocm_sdk_version}` has no static \
-                 build pin, and its major release is only known to `rocm-cli` via live wheel \
-                 discovery, not a static pin; guessing the default \
-                 vllm=={}+{} build would very likely install an incompatible wheel. Set \
-                 ROCM_CLI_VLLM_ROCM_INDEX_URL to a published release index to install anyway.",
-                default_build.vllm_version,
-                default_build.abi,
-            );
-        }
-        None => default_build,
-    };
-
-    Ok(VllmInstallTarget {
-        index_url: format!(
-            "{VLLM_ROCM_INDEX_PREFIX}/{}/{}",
-            build.vllm_version, build.abi
-        ),
-        requirement: format!("vllm=={}+{}", build.vllm_version, build.abi),
-    })
-}
-/// Recover the `<version>+<abi>` build a published release index serves.
-///
-/// Returns `None` for anything that is not
-/// `{VLLM_ROCM_INDEX_PREFIX}/<version>/<abi>`, including the rolling top-level
-/// index, which is latest-only and therefore not a pin.
-fn vllm_rocm_build_from_index_url(index_url: &str) -> Option<(String, String)> {
-    let valid = |segment: &str| {
-        !segment.is_empty()
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    };
-    let rest = index_url
-        .trim_end_matches('/')
-        .strip_prefix(VLLM_ROCM_INDEX_PREFIX)?
-        .strip_prefix('/')?;
-    let (version, abi) = rest.split_once('/')?;
-    (valid(version) && valid(abi)).then(|| (version.to_owned(), abi.to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{
-        ROCM_DISCOVER_BUILD_VERSIONS, RocmSdkRuntimeProbe, TheRockRuntimeManifest,
-        sdk_torch_build_from_manifest,
-    };
+    const KEY_ERROR_UNIX: &str = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/venv/lib/python3.14/site-packages/tensorizer/serialization.py\", line 40, in <module>\n    from . import _crypt\n  File \"/venv/lib/python3.14/site-packages/tensorizer/_crypt/_encryption.py\", line 367, in __new__\n    type, NamedTuple(name, **{k: annotations[k] for k in entries})\nKeyError: 'crypto_stream_salsa20_NONCEBYTES'\n";
 
     #[test]
-    fn vllm_rocm_discover_build_table_matches_the_discover_version_list() {
-        // `ROCM_DISCOVER_BUILD_VERSIONS` (runtime.rs) and
-        // `VLLM_ROCM_DISCOVER_BUILD_TABLE` (here) are two separate pieces of data that
-        // must name the same ROCm SDK versions — the list drives launch-time env setup
-        // (`apply_therock_env`), the table drives install routing, and a row present in
-        // only one of them means a runtime gets installed one way and launched another.
-        // See the doc comment on `ROCM_DISCOVER_BUILD_VERSIONS` for why nothing but this
-        // test enforces the agreement.
-        for build in VLLM_ROCM_DISCOVER_BUILD_TABLE {
-            assert!(
-                ROCM_DISCOVER_BUILD_VERSIONS.contains(&build.rocm_sdk_version),
-                "{} is a VLLM_ROCM_DISCOVER_BUILD_TABLE row but missing from \
-                 ROCM_DISCOVER_BUILD_VERSIONS; launch-time env setup would silently skip it",
-                build.rocm_sdk_version
+    fn the_python_314_key_error_is_a_broken_tensorizer() {
+        assert_eq!(
+            classify_tensorizer_failure(KEY_ERROR_UNIX),
+            TensorizerProbe::Broken("KeyError: 'crypto_stream_salsa20_NONCEBYTES'".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_windows_style_tensorizer_path_is_recognised() {
+        let stderr = "Traceback (most recent call last):\n  File \"C:\\venv\\Lib\\site-packages\\tensorizer\\_crypt\\_encryption.py\", line 367, in __new__\nKeyError: 'x'\n";
+        assert!(matches!(
+            classify_tensorizer_failure(stderr),
+            TensorizerProbe::Broken(_)
+        ));
+    }
+
+    #[test]
+    fn a_torch_failure_with_tensorizer_frames_is_not_a_broken_tensorizer() {
+        // `import tensorizer.serialization` imports torch, so a missing HIP library
+        // has tensorizer frames above the torch ones.
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/venv/lib/python3.14/site-packages/tensorizer/serialization.py\", line 12, in <module>\n    import torch\n  File \"/venv/lib/python3.14/site-packages/torch/__init__.py\", line 300, in <module>\n    _load_global_deps()\nOSError: libamdhip64.so.7: cannot open shared object file: No such file or directory\n";
+        assert_eq!(classify_tensorizer_failure(stderr), TensorizerProbe::Usable);
+    }
+
+    #[test]
+    fn a_non_load_exception_raised_below_tensorizer_is_not_a_broken_tensorizer() {
+        // Tensorizer frames above, but the exception comes from torch and is not a
+        // library-load error, so only the last-frame rule can acquit tensorizer.
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/venv/lib/python3.14/site-packages/tensorizer/serialization.py\", line 12, in <module>\n    import torch\n  File \"/venv/lib/python3.14/site-packages/torch/_utils.py\", line 80, in helper\n    return table[key]\nKeyError: 'gfx1151'\n";
+        assert_eq!(classify_tensorizer_failure(stderr), TensorizerProbe::Usable);
+    }
+
+    /// Each case raises its exception with tensorizer as the LAST frame, so only
+    /// the library-load rule can acquit it, and each carries exactly one of the
+    /// rule's markers: the exception type or the message.
+    #[test]
+    fn each_library_load_marker_alone_acquits_a_tensorizer_frame() {
+        let cases = [
+            (
+                "OSError type alone",
+                "OSError: [Errno 2] No such file or directory: 'libsodium.so'",
+            ),
+            (
+                "ImportError type alone",
+                "ImportError: cannot import name 'x' from 'y'",
+            ),
+            (
+                "ModuleNotFoundError type alone",
+                "ModuleNotFoundError: No module named 'redis'",
+            ),
+            (
+                "'shared object file' alone, wrapped in another type",
+                "RuntimeError: libamdhip64.so.7: cannot open shared object file",
+            ),
+            (
+                "'DLL load failed' alone, wrapped in another type",
+                "RuntimeError: DLL load failed while importing _tensorizer: The specified module could not be found.",
+            ),
+        ];
+        for (what, exception) in cases {
+            let stderr = format!(
+                "Traceback (most recent call last):\n  File \"/venv/site-packages/tensorizer/serialization.py\", line 3, in <module>\n{exception}\n"
+            );
+            assert_eq!(
+                classify_tensorizer_failure(&stderr),
+                TensorizerProbe::Usable,
+                "{what}"
             );
         }
-        for version in ROCM_DISCOVER_BUILD_VERSIONS {
-            assert!(
-                VLLM_ROCM_DISCOVER_BUILD_TABLE
-                    .iter()
-                    .any(|build| build.rocm_sdk_version == *version),
-                "{version} is in ROCM_DISCOVER_BUILD_VERSIONS but has no \
-                 VLLM_ROCM_DISCOVER_BUILD_TABLE row; install routing has nothing to install \
-                 for a runtime launch-time env setup now treats as a discover build"
-            );
-        }
+        // The same frame with a non-load exception is tensorizer's own failure.
+        let broken = "Traceback (most recent call last):\n  File \"/venv/site-packages/tensorizer/serialization.py\", line 3, in <module>\nKeyError: 'x'\n";
+        assert!(matches!(
+            classify_tensorizer_failure(broken),
+            TensorizerProbe::Broken(_)
+        ));
     }
 
-    fn install_target(
-        index: Option<&str>,
-        rocm_sdk_version: Option<&str>,
-    ) -> Result<VllmInstallTarget> {
-        resolve_vllm_install_target(index.map(ToOwned::to_owned), rocm_sdk_version)
-    }
-    fn violation(requiring: &str, detail: &str) -> DependencyViolation {
-        DependencyViolation {
-            requiring: requiring.to_owned(),
-            detail: detail.to_owned(),
-        }
-    }
-    /// The build identifier the SDK recorded in the runtimes used by these tests.
-    const SDK_BUILD: &str = "rocm7.13.0";
-    /// `repair_from_violations`'s opt-out argument, named at the call sites so a bare
-    /// `false`/`true` does not have to be decoded against the signature.
-    const ALIGNED: bool = false;
-    const OPTED_OUT: bool = true;
     #[test]
-    fn a_consistent_environment_is_not_reinstalled() {
-        // The other settled state: the SDK published no build of the release vLLM
-        // pins, so the runtime kept the engine's own build and the exact pin is
-        // satisfied. `uv pip check` reports nothing at all, and the recorded SDK
-        // build must not manufacture a finding out of that silence.
+    fn an_absent_tensorizer_or_empty_stderr_is_not_a_finding() {
+        let absent = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nModuleNotFoundError: No module named 'tensorizer'\n";
+        assert_eq!(classify_tensorizer_failure(absent), TensorizerProbe::Usable);
+        assert_eq!(classify_tensorizer_failure(""), TensorizerProbe::Usable);
+    }
+
+    fn broken() -> TensorizerProbe {
+        TensorizerProbe::Broken("KeyError".to_owned())
+    }
+
+    #[test]
+    fn an_unmanaged_runtime_is_never_probed_or_changed() -> Result<()> {
+        let note = tensorizer_step(
+            false,
+            true,
+            || panic!("an environment rocm-cli does not own must not be probed"),
+            || panic!("an environment rocm-cli does not own must not be changed"),
+        )?;
+        assert_eq!(note, None);
+        let runtime = VllmRuntime {
+            source: "environment python".to_owned(),
+            python_executable: Some(PathBuf::from("/nonexistent/python")),
+            ..VllmRuntime::for_test()
+        };
+        assert!(!runtime_is_managed(&runtime));
+        assert_eq!(ensure_runtime_tensorizer(&runtime, true)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_usable_tensorizer_is_left_alone() -> Result<()> {
+        let note = tensorizer_step(
+            true,
+            true,
+            || Ok(TensorizerProbe::Usable),
+            || panic!("a usable tensorizer must not be upgraded"),
+        )?;
+        assert_eq!(note, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_tensorizer_is_upgraded_once_and_probed_again() -> Result<()> {
+        let mut probes = vec![TensorizerProbe::Usable, broken()];
+        let mut upgrades = 0;
+        let note = tensorizer_step(
+            true,
+            true,
+            || Ok(probes.pop().expect("probed more often than expected")),
+            || {
+                upgrades += 1;
+                Ok(())
+            },
+        )?
+        .expect("an override is reported");
+        assert_eq!(upgrades, 1);
+        assert!(probes.is_empty(), "the upgrade must be probed again");
+        assert!(
+            note.contains("2.12.1") && note.contains("on purpose"),
+            "{note}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_upgrade_that_does_not_help_fails_an_install_this_run_made_and_only_warns_otherwise()
+    -> Result<()> {
+        let note = tensorizer_step(true, false, || Ok(broken()), || Ok(()))?
+            .expect("a runtime this run did not install into gets a note");
+        assert!(note.contains("still cannot be imported"), "{note}");
+        assert!(
+            !note.contains("was installed"),
+            "no install ran on that runtime: {note}"
+        );
+        let error = tensorizer_step(true, true, || Ok(broken()), || Ok(()))
+            .expect_err("an install whose tensorizer still cannot import must not succeed");
+        assert!(
+            format!("{error:#}").contains("vLLM was installed, but tensorizer still cannot"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_upgrade_fails_an_install_but_only_warns_on_an_existing_runtime() -> Result<()> {
+        let fail = || -> Result<()> { bail!("network unreachable") };
+        let error = tensorizer_step(true, true, || Ok(broken()), fail)
+            .expect_err("an install must not leave an unusable runtime");
+        // The message already carries the cause once; chaining the error as a
+        // source as well would print it twice under `{:#}`.
         assert_eq!(
-            repair_from_violations(&[], Some(SDK_BUILD), ALIGNED),
-            RepairAssessment::default()
-        );
-    }
-    #[test]
-    fn a_torch_of_the_wrong_release_still_forces_a_reinstall() {
-        // The other direction of the same problem: the SDK installed a torch
-        // *release* the engine does not accept. The build is the SDK's, but the
-        // release is not the engine's, so this is not the intended divergence and
-        // the reinstall that restores the engine's release must still happen.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torch==2.10.0+git8514f05`, but `2.9.1+rocm7.14.0a20260611` is installed",
-            )],
-            Some("rocm7.14.0a20260611"),
-            ALIGNED,
-        );
-
-        assert!(assessment.needed);
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .any(|note| note.contains("2.10.0+git8514f05")),
-            "the reported note names the pin that was violated: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn the_intended_torch_divergence_alone_does_not_force_a_reinstall() {
-        // The steady state this change exists to stop churning. rocm-cli put the
-        // SDK's build of the release vLLM pins back after the engine install; the
-        // engine's exact pin cannot express that, so `uv pip check` reports it
-        // forever. Reinstalling would replace it with the build that opens no
-        // device, and the next invocation would do the whole thing again.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.11.0+rocm7.13.0` is installed",
-            )],
-            Some(SDK_BUILD),
-            ALIGNED,
-        );
-
-        assert!(
-            !assessment.needed,
-            "the intended divergence must not trigger a reinstall: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .all(|note| !note.contains("was reinstalled")),
-            "no note may claim a repair that did not happen: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn a_torch_from_neither_side_still_forces_a_reinstall() {
-        // Same release the engine pins, but a build belonging to neither the SDK nor
-        // the engine — someone installed a torch by hand, or a resolver picked one
-        // off PyPI. Nothing about that is intended.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.11.0+cpu` is installed",
-            )],
-            Some(SDK_BUILD),
-            ALIGNED,
-        );
-
-        assert!(assessment.needed);
-    }
-    #[test]
-    fn an_unidentified_sdk_build_keeps_the_previous_behaviour() {
-        // Without a recorded build there is no way to tell the intended divergence
-        // from a defect, and guessing in the permissive direction would leave a
-        // genuinely broken runtime alone. Fall back to repairing.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.11.0+rocm7.13.0` is installed",
-            )],
-            None,
-            ALIGNED,
-        );
-
-        assert!(assessment.needed);
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .any(|note| note.contains("rocm install sdk")),
-            "the SDK-overwrite hint belongs to exactly this un-identifiable case: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn the_whole_replaced_torch_stack_is_reported_one_finding_per_line() {
-        // What the failure looks like on hardware right after `rocm install sdk`:
-        // the SDK moves torch, torchvision and torchaudio together, so all three
-        // pins are violated at once. Joining them into a single note produced one
-        // ~380-character line; each finding gets its own so a terminal can show it.
-        //
-        // Only torch is realigned, so only torch's divergence is intended. The other
-        // two are genuine and still drive the reinstall — which is what restores all
-        // three to the engine's builds before rocm-cli puts torch back.
-        let assessment = repair_from_violations(
-            &[
-                violation(
-                    "vllm",
-                    "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.11.0+rocm7.13.0` is installed",
-                ),
-                violation(
-                    "vllm",
-                    "The package `vllm` requires `torchvision==0.24.1+d801a34`, but `0.26.0+rocm7.13.0` is installed",
-                ),
-                violation(
-                    "vllm",
-                    "The package `vllm` requires `torchaudio==2.9.0+eaa9e4e`, but `2.11.0+rocm7.13.0` is installed",
-                ),
-            ],
-            Some(SDK_BUILD),
-            ALIGNED,
-        );
-
-        assert!(assessment.needed);
-        let violation_notes: Vec<&String> = assessment
-            .notes
-            .iter()
-            .filter(|note| note.starts_with("violation: "))
-            .collect();
-        assert_eq!(
-            violation_notes.len(),
-            2,
-            "every genuinely violated pin gets its own note: {:?}",
-            assessment.notes
-        );
-        for package in ["torchvision==", "torchaudio=="] {
-            assert!(
-                violation_notes.iter().any(|note| note.contains(package)),
-                "{package} is missing from the reported notes: {:?}",
-                assessment.notes
-            );
-        }
-        assert!(
-            violation_notes
-                .iter()
-                .all(|note| !note.contains("torch==2.11.0")),
-            "the realigned torch is a divergence, not a violation: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .any(|note| note.starts_with("expected divergence: ")
-                    && note.contains("torch==2.11.0+gitd0c8b1f")),
-            "the intended divergence is still named, so the reader is not left \
-             thinking the reinstall was about torch: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment.notes.iter().all(|note| note.len() < 200),
-            "no note should be a wall of joined findings: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn an_sdk_built_torchvision_is_still_a_violation() {
-        // The SDK writes the whole torch stack, so torchvision can carry the same
-        // build as torch and — when the releases happen to line up — look exactly
-        // like the intended divergence. rocm-cli realigns torch and nothing else, so
-        // this is a real violation the engine must repair. The stack test above
-        // cannot catch a regression here: its torchvision release differs too, so
-        // the release check alone would still reject it.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torchvision==0.24.1+d801a34`, but `0.24.1+rocm7.13.0` is installed",
-            )],
-            Some(SDK_BUILD),
-            ALIGNED,
-        );
-
-        assert!(
-            assessment.needed,
-            "only torch is realigned; another package at the SDK's build is a genuine violation: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn unrelated_upstream_conflicts_do_not_force_a_reinstall() {
-        // These environments routinely carry conflicts between third-party packages.
-        // Reinstalling vLLM would not resolve them, so they must not trigger one.
-        let assessment = repair_from_violations(
-            &[
-                violation(
-                    "tilelang",
-                    "The package `tilelang` requires `cloudpickle>=3.0`, but `2.2.1` is installed",
-                ),
-                violation(
-                    "torch",
-                    "The package `torch` requires `sympy>=1.13`, but `1.12` is installed",
-                ),
-            ],
-            Some(SDK_BUILD),
-            ALIGNED,
-        );
-
-        assert_eq!(assessment, RepairAssessment::default());
-    }
-    #[test]
-    fn an_opted_out_custom_torch_alone_does_not_force_a_reinstall() {
-        // The runtime the opt-out exists to produce: the user set
-        // ROCM_CLI_DISABLE_TORCH_ALIGNMENT, rocm-cli left their torch alone, and the
-        // engine's exact pin is therefore unmet. The build belongs to neither the SDK
-        // nor the engine — it is whatever the user chose — so the aligned-case rule
-        // would call it a defect and reinstall vLLM, which installs the engine's torch
-        // over the one the opt-out was set to keep. That is the CLI-side fight moved
-        // into the engine, and it would make the opt-out worthless on any managed
-        // runtime.
-        let assessment = repair_from_violations(
-            &[violation(
-                "vllm",
-                "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.9.1+cu128` is installed",
-            )],
-            Some(SDK_BUILD),
-            OPTED_OUT,
-        );
-
-        assert!(
-            !assessment.needed,
-            "the opt-out must spare a hand-installed torch: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .all(|note| !note.contains("was reinstalled")),
-            "no note may claim a repair that did not happen: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .any(|note| note.contains("ROCM_CLI_DISABLE_TORCH_ALIGNMENT")),
-            "the reason given must be the opt-out, not a divergence rocm-cli produced: {:?}",
-            assessment.notes
-        );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .all(|note| !note.contains("the runtime holds the SDK's build")),
-            "rocm-cli did not install this torch and must not say it did: {:?}",
-            assessment.notes
-        );
-    }
-    #[test]
-    fn an_opted_out_custom_torch_still_repairs_an_unrelated_defect() {
-        // The opt-out is about torch, not about the environment. A vLLM-owned pin that
-        // has nothing to do with torch is broken the same way it was before, and
-        // reinstalling vLLM is still what fixes it. Returning early on the opt-out
-        // would hide this defect behind a preference about a different package, and the
-        // runtime would stay unable to serve with nothing said about why.
-        let assessment = repair_from_violations(
-            &[
-                violation(
-                    "vllm",
-                    "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.9.1+cu128` is installed",
-                ),
-                violation(
-                    "vllm",
-                    "The package `vllm` requires `torchvision==0.24.1+d801a34`, but `0.20.0+cu128` is installed",
-                ),
-            ],
-            Some(SDK_BUILD),
-            OPTED_OUT,
-        );
-
-        assert!(
-            assessment.needed,
-            "an unrelated vLLM pin is still a defect under the opt-out: {:?}",
-            assessment.notes
-        );
-        let violation_notes: Vec<&String> = assessment
-            .notes
-            .iter()
-            .filter(|note| note.starts_with("violation: "))
-            .collect();
-        assert_eq!(
-            violation_notes.len(),
+            format!("{error:#}").matches("network unreachable").count(),
             1,
-            "only the unrelated pin is a violation: {:?}",
-            assessment.notes
+            "{error:#}"
         );
+        let note = tensorizer_step(true, false, || Ok(broken()), fail)?
+            .expect("the failure is reported as a note");
         assert!(
-            violation_notes[0].contains("torchvision=="),
-            "the defect named must be the unrelated one: {:?}",
-            assessment.notes
+            note.contains("network unreachable") && note.contains("would fail at startup"),
+            "{note}"
         );
-        assert!(
-            assessment
-                .notes
-                .iter()
-                .any(|note| note.starts_with("expected divergence: ")
-                    && note.contains("torch==2.11.0+gitd0c8b1f")),
-            "the spared torch is still named, so the reader is not left thinking the \
-             reinstall was about torch: {:?}",
-            assessment.notes
-        );
+        Ok(())
     }
+
+    #[cfg(unix)]
     #[test]
-    fn a_settled_runtime_converges_on_the_build_its_own_manifest_records() {
-        // The convergence proof the tests above cannot give on their own. They hand
-        // the classification a build literal, so a change to what
-        // `sdk_torch_build_from_manifest` yields — `7.13.0` where the local segment
-        // reads `rocm7.13.0`, say — would leave every one of them passing while the
-        // real pipeline churned forever: the engine would call the realigned torch a
-        // defect, reinstall its own build, rocm-cli would put the SDK's back, and the
-        // next invocation would start over. Feeding the classification the value the
-        // manifest actually produces is what ties the two halves together.
-        //
-        // The SDK's own torch release is deliberately not the one vLLM pins, because
-        // that is the case realignment exists for: the release comes from the engine,
-        // only the build comes from the SDK.
-        let settled = violation(
-            "vllm",
-            "The package `vllm` requires `torch==2.11.0+gitd0c8b1f`, but `2.11.0+rocm7.13.0` is installed",
-        );
-        let recorded = TheRockRuntimeManifest {
-            sdk_torch: Some("2.9.1+rocm7.13.0".to_owned()),
-            ..TheRockRuntimeManifest::default()
-        };
-        // Written before `sdk_torch` was recorded. These runtimes are already on real
-        // machines, so they have to settle too rather than churn forever.
-        let reconstructed = TheRockRuntimeManifest {
-            rocm_sdk: Some(RocmSdkRuntimeProbe {
-                rocm_sdk_version: Some("7.13.0".to_owned()),
-                ..RocmSdkRuntimeProbe::default()
-            }),
-            ..TheRockRuntimeManifest::default()
-        };
-
-        for manifest in [recorded, reconstructed] {
-            let build = sdk_torch_build_from_manifest(&manifest)
-                .expect("both manifest generations identify the SDK's build");
-            let assessment =
-                repair_from_violations(std::slice::from_ref(&settled), Some(&build), ALIGNED);
-
-            assert!(
-                !assessment.needed,
-                "the state rocm-cli settles on must survive the engine's own check: {:?}",
-                assessment.notes
-            );
-        }
+    fn the_probe_reads_the_interpreters_traceback() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let python = root.path().join("python");
+        write_fake_executable(
+            &python,
+            format!("#!/bin/sh\ncat >&2 <<'EOF'\n{KEY_ERROR_UNIX}EOF\nexit 1\n"),
+        )?;
+        assert!(matches!(
+            probe_tensorizer_import(&python, None)?,
+            TensorizerProbe::Broken(_)
+        ));
+        Ok(())
     }
-    #[test]
-    fn an_unrunnable_check_reports_itself_without_forcing_a_reinstall() {
-        let assessment = unverified_repair("uv binary is unavailable");
 
-        assert!(!assessment.needed);
-        assert_eq!(assessment.notes.len(), 1);
-        assert!(
-            assessment.notes[0].contains("could not be verified"),
-            "{:?}",
-            assessment.notes
-        );
-    }
+    /// A ROCm 10.x discover runtime whose stand-in interpreter, like a real one,
+    /// does not see `PYTHONPATH` under `-I` (which implies `-E`), and without it
+    /// stops on a missing module before it ever reaches tensorizer.
+    #[cfg(unix)]
     #[test]
-    fn vllm_install_target_resolves_a_known_rocm_sdk_version() {
-        let build = VLLM_ROCM_BUILD_TABLE
-            .first()
-            .expect("build table has at least one row for this test to check");
-        let target = install_target(None, Some(build.rocm_sdk_version))
-            .expect("a table row resolves to a pinned target");
-        assert_eq!(
-            target.index_url,
+    fn the_probe_keeps_the_pythonpath_the_server_launches_with() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let venv = tempfile::tempdir()?;
+        std::fs::create_dir_all(venv.path().join("bin"))?;
+        std::fs::create_dir_all(venv.path().join("lib/python3.14/site-packages"))?;
+        let python = venv.path().join("bin/python");
+        write_fake_executable(
+            &python,
             format!(
-                "{VLLM_ROCM_INDEX_PREFIX}/{}/{}",
-                build.vllm_version, build.abi
-            )
+                "#!/bin/sh\ncase \" $* \" in *\" -I \"*) unset PYTHONPATH ;; esac\nif [ -z \"$PYTHONPATH\" ]; then\n  echo \"ModuleNotFoundError: No module named 'amdsmi'\" >&2\n  exit 1\nfi\ncat >&2 <<'EOF'\n{KEY_ERROR_UNIX}EOF\nexit 1\n"
+            ),
+        )?;
+        let runtime = VllmRuntime {
+            python_executable: Some(python),
+            rocm_sdk_version: Some("10.1.0".to_owned()),
+            ..VllmRuntime::for_test()
+        };
+        assert!(
+            matches!(
+                probe_tensorizer_import(
+                    runtime.python_executable.as_deref().unwrap(),
+                    Some(&runtime)
+                )?,
+                TensorizerProbe::Broken(_)
+            ),
+            "a missing module the server's PYTHONPATH provides must not hide a broken tensorizer"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_upgrade_is_a_no_deps_install_of_the_fixed_release() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let log = root.path().join("uv.log");
+        let uv = root.path().join("uv");
+        write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
+        )?;
+        upgrade_tensorizer(&uv, &paths, Path::new("/venv/bin/python"))?;
+        let calls = std::fs::read_to_string(&log)?;
+        assert!(
+            calls.contains("--no-deps") && calls.contains("tensorizer==2.12.1"),
+            "{calls}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_coloured_traceback_is_still_a_broken_tensorizer() {
+        // What Python 3.13+ writes under FORCE_COLOR: escapes wrap the quoted path.
+        let coloured = "\u{1b}[1;35mTraceback (most recent call last):\u{1b}[0m\n  File \u{1b}[35m\"/venv/lib/python3.14/site-packages/tensorizer/_crypt/_encryption.py\u{1b}[0m\", line \u{1b}[35m367\u{1b}[0m, in \u{1b}[35m__new__\u{1b}[0m\n\u{1b}[1;35mKeyError\u{1b}[0m: \u{1b}[35m'crypto_stream_salsa20_NONCEBYTES'\u{1b}[0m\n";
+        assert_eq!(
+            classify_tensorizer_failure(coloured),
+            TensorizerProbe::Broken("KeyError: 'crypto_stream_salsa20_NONCEBYTES'".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_probe_asks_for_no_colour_and_runs_in_the_launch_environment() {
+        let runtime = VllmRuntime::for_test();
+        let command = tensorizer_probe_command(Path::new("python"), Some(&runtime))
+            .expect("a bare runtime has a launch environment");
+        let env = |key: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(std::ffi::OsStr::to_owned))
+        };
+        assert_eq!(
+            env("FORCE_COLOR"),
+            Some(None),
+            "FORCE_COLOR must be removed"
+        );
+        assert_eq!(env("NO_COLOR"), Some(Some("1".into())));
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            !args.contains(&std::ffi::OsStr::new("-I"))
+                && !args.contains(&std::ffi::OsStr::new("-E")),
+            "-I and -E drop the PYTHON* environment the server launches with: {args:?}"
+        );
+        assert!(
+            args.contains(&std::ffi::OsStr::new("-s")),
+            "the user's site directory must stay out of the probe: {args:?}"
         );
         assert_eq!(
-            target.requirement,
-            format!("vllm=={}+{}", build.vllm_version, build.abi)
+            env("PYTHONSAFEPATH"),
+            Some(Some("1".into())),
+            "the working directory must stay off sys.path"
+        );
+        assert_eq!(env("PYTHON_COLORS"), Some(Some("0".into())));
+        assert_eq!(
+            env("VLLM_TARGET_DEVICE"),
+            Some(Some("rocm".into())),
+            "the probe must carry the environment the server launches with"
+        );
+        let bare =
+            tensorizer_probe_command(Path::new("python"), None).expect("no runtime to build");
+        assert!(
+            bare.get_envs()
+                .all(|(k, _)| k != std::ffi::OsStr::new("VLLM_TARGET_DEVICE"))
+        );
+    }
+
+    #[test]
+    fn a_probe_that_cannot_run_fails_an_install_but_only_warns_on_an_existing_runtime() -> Result<()>
+    {
+        let cannot = || -> Result<TensorizerProbe> { bail!("timed out after 300s") };
+        let error = tensorizer_step(true, true, cannot, || Ok(()))
+            .expect_err("an install must not report a runtime it could not check");
+        assert!(format!("{error:#}").contains("timed out"));
+        let note = tensorizer_step(true, false, cannot, || Ok(()))?
+            .expect("an existing runtime gets a note");
+        assert!(
+            note.contains("could not check") && note.contains("timed out"),
+            "{note}"
         );
 
-        let blank = install_target(Some("  "), Some(build.rocm_sdk_version))
-            .expect("a blank override is ignored");
-        assert_eq!(blank, target);
+        // The second probe, after a successful upgrade, is held to the same rule.
+        let mut calls = 0;
+        let second_fails = || {
+            calls += 1;
+            if calls == 1 {
+                Ok(broken())
+            } else {
+                bail!("spawn failed")
+            }
+        };
+        let note = tensorizer_step(true, false, second_fails, || Ok(()))?
+            .expect("an existing runtime gets a note");
+        assert!(note.contains("could not check"), "{note}");
+        Ok(())
     }
-    #[test]
-    fn vllm_install_target_falls_back_to_the_default_row_for_an_unknown_rocm_sdk_version() {
-        let default_build = VLLM_ROCM_BUILD_TABLE
-            .first()
-            .expect("build table has at least one row for this test to check");
 
-        for unknown_version in ["999.0.0", "7.13.0a20260326", "not-a-version"] {
-            let target = install_target(None, Some(unknown_version))
-                .expect("an unrecognized version still resolves to the default pin");
-            assert_eq!(
-                target.requirement,
-                format!("vllm=={}+{}", default_build.vllm_version, default_build.abi)
-            );
-        }
-    }
-    #[test]
-    fn vllm_install_target_refuses_to_guess_a_static_pin_for_an_unmatched_discover_major() {
-        // `10.1.0a20260822` shares a major with the `VLLM_ROCM_DISCOVER_BUILD_TABLE`
-        // row but does not match any `VLLM_ROCM_BUILD_TABLE` row, so guessing the
-        // ROCm 7.2.3 default here would install an incompatible wheel. Callers
-        // route this version through discovery before reaching this function (see
-        // `vllm_install_route`); this checks the fallback itself fails closed.
-        let error = install_target(None, Some("10.1.0a20260822"))
-            .expect_err("an unmatched version in a known discovery major must not guess")
-            .to_string();
-        assert!(error.contains("10.1.0a20260822"), "{error}");
-        assert!(error.contains("ROCM_CLI_VLLM_ROCM_INDEX_URL"), "{error}");
-    }
-    #[test]
-    fn vllm_install_target_fails_when_no_rocm_sdk_version_is_known() {
-        let error = install_target(None, None)
-            .expect_err("with no override and no version, nothing can be pinned")
-            .to_string();
-        assert!(error.contains("could not be determined"), "{error}");
-    }
-    #[test]
-    fn vllm_install_target_stays_pinned_for_a_same_shape_index_override() {
-        for (index, expected_url) in [
-            (
-                " https://wheels.vllm.ai/rocm/0.27.0/rocm730 ",
-                "https://wheels.vllm.ai/rocm/0.27.0/rocm730",
+    /// A managed runtime whose interpreter is a stand-in that raises the Python
+    /// 3.14 `KeyError` only when launched with the server's environment, and a
+    /// torch-style `OSError` otherwise.
+    #[cfg(unix)]
+    fn runtime_needing_launch_env(root: &Path) -> Result<VllmRuntime> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let python = root.join("python");
+        write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\nif [ \"$VLLM_TARGET_DEVICE\" = rocm ]; then\ncat >&2 <<'EOF'\n{KEY_ERROR_UNIX}EOF\nelse\necho 'OSError: libamdhip64.so.7: cannot open shared object file' >&2\nfi\nexit 1\n"
             ),
-            (
-                "https://wheels.vllm.ai/rocm/0.27.0/rocm730/",
-                "https://wheels.vllm.ai/rocm/0.27.0/rocm730/",
+        )?;
+        Ok(VllmRuntime {
+            python_executable: Some(python),
+            ..VllmRuntime::for_test()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_sees_the_launch_environment_and_the_upgrade_follows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = runtime_needing_launch_env(root.path())?;
+        let mut upgraded = false;
+        // Still broken after the "upgrade": the stand-in never changes, so the
+        // refusal proves the probe ran with the launch environment both times.
+        let error = ensure_runtime_tensorizer_with(&runtime, true, |_| {
+            upgraded = true;
+            Ok(())
+        })
+        .expect_err("the stand-in stays broken");
+        assert!(
+            upgraded,
+            "the Python 3.14 failure was only visible with the launch environment"
+        );
+        assert!(format!("{error:#}").contains("still cannot be imported"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_upgrade_fails_an_install_this_run_made_and_only_warns_on_an_existing_runtime()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = runtime_needing_launch_env(root.path())?;
+        let fail = |_: &Path| -> Result<()> { bail!("network unreachable") };
+        let error = ensure_runtime_tensorizer_with(&runtime, true, fail)
+            .expect_err("an install this run made must fail");
+        assert!(format!("{error:#}").contains("network unreachable"));
+        let note = ensure_runtime_tensorizer_with(&runtime, false, fail)?
+            .expect("an existing runtime only gets a note");
+        assert!(note.contains("network unreachable"), "{note}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_probe_is_abandoned_promptly_and_its_child_killed() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let pid_file = root.path().join("pid");
+        let python = root.path().join("python");
+        write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
             ),
-        ] {
-            let target = install_target(Some(index), None).expect("published index shape resolves");
-            assert_eq!(target.index_url, expected_url);
-            assert_eq!(target.requirement, "vllm==0.27.0+rocm730");
-        }
+        )?;
+        let started = std::time::Instant::now();
+        let error =
+            probe_tensorizer_import_within(&python, None, std::time::Duration::from_millis(300))
+                .expect_err("a hung probe must be abandoned");
+        assert!(format!("{error:#}").contains("exceeded"), "{error:#}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the probe waited out the child: {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pid_file)?;
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "the hung child was left running"
+        );
+        Ok(())
     }
+
+    /// 5 MB on stderr before the real traceback: more than a pipe holds, so an
+    /// undrained pipe would stall the child until the deadline.
+    #[cfg(unix)]
     #[test]
-    fn vllm_install_target_fails_rather_than_unpinning_an_unknown_index() {
-        for index in [
-            "https://example.test/rocm/wheels",
-            // Rolling latest-only index: no version/ABI to pin to.
-            "https://wheels.vllm.ai/rocm/",
-            "https://wheels.vllm.ai/rocm/0.27.0",
-            "https://wheels.vllm.ai/rocm//rocm730",
-            "https://wheels.vllm.ai/rocm/0.27.0/rocm 730",
-        ] {
-            let error = install_target(Some(index), None)
-                .expect_err("an unpinnable index must fail")
-                .to_string();
-            assert!(
-                error.contains(index.trim()),
-                "error for {index} should quote the index URL: {error}"
-            );
-            assert!(
-                error.contains(VLLM_ROCM_INDEX_PREFIX),
-                "error for {index} should show the expected index shape: {error}"
-            );
-        }
+    fn a_probe_that_prints_more_than_a_pipe_holds_is_still_classified() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let python = root.path().join("python");
+        write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' 'x' >&2\necho >&2\ncat >&2 <<'EOF'\n{KEY_ERROR_UNIX}EOF\nexit 1\n"
+            ),
+        )?;
+        let probe =
+            probe_tensorizer_import_within(&python, None, std::time::Duration::from_secs(20))?;
+        assert!(matches!(probe, TensorizerProbe::Broken(_)), "{probe:?}");
+        Ok(())
     }
+
+    #[cfg(unix)]
     #[test]
-    fn every_build_table_row_has_a_self_consistent_index_and_requirement() {
-        for build in VLLM_ROCM_BUILD_TABLE {
-            let index_url = format!(
-                "{VLLM_ROCM_INDEX_PREFIX}/{}/{}",
-                build.vllm_version, build.abi
-            );
-            assert_eq!(
-                vllm_rocm_build_from_index_url(&index_url),
-                Some((build.vllm_version.to_owned(), build.abi.to_owned())),
-                "row for ROCm SDK {} must parse back to its own build",
-                build.rocm_sdk_version
-            );
-        }
+    fn an_upgrade_that_prints_more_than_a_pipe_holds_still_finishes() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let uv = root.path().join("uv");
+        write_fake_executable(&uv, "#!/bin/sh\nhead -c 5000000 /dev/zero >&2\nexit 0\n")?;
+        upgrade_tensorizer_within(
+            &uv,
+            &paths,
+            Path::new("/venv/bin/python"),
+            std::time::Duration::from_secs(20),
+        )
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_upgrade_is_abandoned_promptly_and_its_child_killed() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let pid_file = root.path().join("pid");
+        let uv = root.path().join("uv");
+        write_fake_executable(
+            &uv,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )?;
+        let started = std::time::Instant::now();
+        let error = upgrade_tensorizer_within(
+            &uv,
+            &paths,
+            Path::new("/venv/bin/python"),
+            std::time::Duration::from_millis(300),
+        )
+        .expect_err("a hung upgrade must be abandoned");
+        assert!(format!("{error:#}").contains("exceeded"), "{error:#}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the upgrade waited out the child: {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pid_file)?;
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "the hung child was left running"
+        );
+        Ok(())
+    }
+
     #[test]
     fn dry_run_resolved_pin_parses_a_rotated_dev_tag() {
         let stdout = "Resolved 1 package in 601ms\nWould download 1 package\nWould install 1 package\n + vllm==0.27.1.dev5+rocm10.0.0.gf46a9dfe2.d20260826\n";
@@ -1789,67 +2007,17 @@ mod tests {
         assert_eq!(dry_run_resolved_pin("no solution found", "vllm"), None);
     }
     #[test]
-    fn vllm_rocm_discover_build_looks_up_known_and_unknown_versions() {
-        assert!(vllm_rocm_discover_build("10.0.0").is_some());
-        // AMD tags preview wheels with the real target release (verified via
-        // whl-multi-arch/torch/'s coexisting +rocm7.13.0/7.14.0/7.14.1
-        // builds), so a pre-release suffix on a known major.minor must still
-        // match its row (here the dedicated 10.1.0 one), not just an exact
-        // version string.
-        assert!(vllm_rocm_discover_build("10.1.0a20260822").is_some());
-        assert!(vllm_rocm_discover_build("999.0.0").is_none());
-    }
-    #[test]
-    fn rocm_sdk_version_matches_ignores_dev_suffixes_and_rejects_other_releases() {
-        assert!(rocm_sdk_version_matches("10.0.0", "10.0.0"));
-        assert!(rocm_sdk_version_matches("7.13.0a20260423", "7.13.0"));
-        assert!(rocm_sdk_version_matches("7.2.3.dev0+abc", "7.2.3"));
-        assert!(!rocm_sdk_version_matches("7.14.1", "7.2.3"));
-        assert!(!rocm_sdk_version_matches("garbage", "7.2.3"));
-    }
-    #[test]
-    fn rocm_sdk_major_matches_ignores_minor_patch_and_dev_suffixes() {
-        assert!(rocm_sdk_major_matches("10.0.0", "10.0.0"));
-        assert!(rocm_sdk_major_matches("10.1.0a20260822", "10.0.0"));
-        assert!(rocm_sdk_major_matches("10.99.7.dev0+abc", "10.0.0"));
-        assert!(!rocm_sdk_major_matches("7.13.0", "10.0.0"));
-        assert!(!rocm_sdk_major_matches("garbage", "10.0.0"));
-    }
-    #[test]
-    fn vllm_install_route_prefers_an_index_override_even_for_a_discover_version() {
-        assert_eq!(
-            vllm_install_route(Some("https://example.test/rocm"), Some("10.0.0")),
-            VllmInstallRoute::Static
-        );
-    }
-    #[test]
-    fn vllm_install_route_discovers_for_a_known_discover_version() {
-        assert_eq!(
-            vllm_install_route(None, Some("10.0.0")),
-            VllmInstallRoute::RocmDiscover
-        );
-        // A same-major, different-minor/patch nightly must still route
-        // through discovery rather than falling back to the static table.
-        assert_eq!(
-            vllm_install_route(None, Some("10.1.0a20260822")),
-            VllmInstallRoute::RocmDiscover
-        );
-    }
-    #[test]
-    fn vllm_install_route_falls_back_to_static_for_unknown_or_missing_versions() {
-        assert_eq!(
-            vllm_install_route(None, Some("7.2.3")),
-            VllmInstallRoute::Static
-        );
-        assert_eq!(vllm_install_route(None, None), VllmInstallRoute::Static);
-    }
-    #[test]
     fn vllm_rocm10_discover_torch_install_args_use_only_the_torch_index() {
         let python = PathBuf::from("/opt/venv/bin/python");
         let build = vllm_rocm_discover_build("10.0.0").expect("10.0.0 has a discover row");
         let torch_pin = "torch==2.12.0+rocm10.0.0";
 
-        let args = vllm_rocm10_discover_torch_install_args(&python, false, build, torch_pin);
+        let args = vllm_rocm10_discover_torch_install_args(
+            &python,
+            false,
+            build.torch_index_url,
+            torch_pin,
+        );
         assert!(!args.contains(&"--reinstall".to_owned()));
         assert!(!args.contains(&"--reinstall-package".to_owned()));
         assert!(args.contains(&torch_pin.to_owned()));
@@ -1869,10 +2037,49 @@ mod tests {
              and hit a fatal 403 from a nonexistent sub-path"
         );
 
-        let args = vllm_rocm10_discover_torch_install_args(&python, true, build, torch_pin);
+        let args = vllm_rocm10_discover_torch_install_args(
+            &python,
+            true,
+            build.torch_index_url,
+            torch_pin,
+        );
         assert!(args.contains(&"--reinstall-package".to_owned()));
         assert!(args.contains(&"torch".to_owned()));
         assert!(!args.contains(&"--reinstall".to_owned()));
+    }
+    #[test]
+    fn an_installed_sdk_row_fetches_its_torch_stack_from_the_index_the_sdk_came_from() {
+        let python = PathBuf::from("/opt/venv/bin/python");
+        let release = "https://stable.repo.amd.com/rocm/whl-next";
+        let ten_two = vllm_rocm_discover_build("10.2.0").expect("10.2 has a discover row");
+        assert_eq!(ten_two.torch_stack, TorchStack::FromInstalledSdk);
+
+        // A release SDK's torch is not on the row's nightly index, so the row's own
+        // index must not be the one handed to uv.
+        let index = torch_index_url_for(ten_two, Some(release));
+        assert_eq!(index, release);
+        assert_ne!(index, ten_two.torch_index_url);
+        let pins = vec!["torch==2.14.0+rocm10.2.0".to_owned()];
+        let install = vllm_rocm10_discover_torch_install_args(&python, false, &index, &pins[0]);
+        let realign = vllm_rocm10_discover_realign_install_args(&python, &index, &pins);
+        for args in [&install, &realign] {
+            assert!(args.contains(&release.to_owned()), "{args:?}");
+            assert!(
+                !args.contains(&ten_two.torch_index_url.to_owned()),
+                "{args:?}"
+            );
+        }
+
+        // A manifest that recorded no index keeps the row's fallback index.
+        assert_eq!(torch_index_url_for(ten_two, None), ten_two.torch_index_url);
+        // The 10.1 row also reuses the SDK's own stack and therefore takes
+        // the recorded index when one exists.
+        let ten_one = vllm_rocm_discover_build("10.1.0").expect("10.1 has a discover row");
+        assert_eq!(ten_one.torch_stack, TorchStack::FromInstalledSdk);
+        let nightly = "https://nightly.repo.amd.com/rocm/whl-next";
+        assert_eq!(torch_index_url_for(ten_one, Some(release)), release);
+        assert_eq!(torch_index_url_for(ten_one, Some(nightly)), nightly);
+        assert_eq!(torch_index_url_for(ten_one, None), ten_one.torch_index_url);
     }
     #[test]
     fn vllm_rocm10_discover_remaining_install_args_use_only_the_vllm_index() {
@@ -1914,6 +2121,679 @@ mod tests {
         }
         assert!(!args.contains(&"--reinstall".to_owned()));
     }
+    /// A stand-in `uv` that answers the two kinds of dry-run the discovery makes the
+    /// way AMD's staging index did when ROCm 10.1's vLLM stopped installing: the
+    /// index serves a newer `amd-aiter` (0.1.24.post1) than the one the newest
+    /// vLLM 0.29 wheel declares (a 0.1.22 dev build), and the `--no-deps`
+    /// single-index query serves only builds that index really holds.
+    #[cfg(unix)]
+    fn fake_uv_for_staging_index(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+for last; do :; done
+case "$*" in
+  *--no-deps*)
+    case "$last" in
+      amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002) echo " + $last" >&2 ;;
+      amd-aiter==0.1.\*) echo " + amd-aiter==0.1.24.post1" >&2 ;;
+      flash-attn==2.8.3|flash-attn==2.8.\*) echo " + flash-attn==2.8.3" >&2 ;;
+      *) echo "error: no version of ${last} on this index" >&2; exit 1 ;;
+    esac ;;
+  *) exit 64 ;;
+esac
+"#;
+        let path = dir.join("uv");
+        rocm_core::fake_executable::write_fake_executable(&path, script).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_pins_follow_what_the_discovered_vllm_depends_on() -> Result<()> {
+        // The ROCm 10.1 failure: installing `amd-aiter==0.1.24.post1` (the newest
+        // release in the series) beside a vLLM wheel that depends on the 0.1.22 dev
+        // build made `uv` report the pair unsatisfiable, so the reinstall failed.
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let uv = fake_uv_for_staging_index(root.path());
+        let python = root.path().join("python");
+        let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
+        let resolution = "Resolved 232 packages in 5.33s\n + amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002\n + flash-attn==2.8.3\n + torch==2.14.1\n";
+
+        let (amd_aiter, note) = discover_vllm_companion_pin(
+            &uv,
+            &paths,
+            &python,
+            build,
+            Some(resolution),
+            "amd-aiter",
+            VersionPin::Series(build.amd_aiter_version_prefix),
+        )?;
+        assert_eq!(
+            amd_aiter,
+            "amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002"
+        );
+        assert_eq!(note, None, "a confirmed pin needs no fallback note");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_pin_the_vllm_index_does_not_serve_falls_back_to_the_series() -> Result<()> {
+        // A dependency vLLM leaves unpinned can resolve to a public PyPI release.
+        // The vLLM index does not hold it, so it must not become the pin (that is
+        // the non-ROCm build the discovery route exists to avoid): the series
+        // match decides, as it did before vLLM's own resolution was consulted.
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let uv = fake_uv_for_staging_index(root.path());
+        let python = root.path().join("python");
+        let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
+
+        let (flash_attn, note) = discover_vllm_companion_pin(
+            &uv,
+            &paths,
+            &python,
+            build,
+            Some("Resolved 232 packages\n + flash-attn==9.9.9\n"),
+            "flash-attn",
+            VersionPin::Series(build.flash_attn_version_prefix),
+        )?;
+        assert_eq!(flash_attn, "flash-attn==2.8.3");
+        // The fallback is not silent: the resolved build and the index's answer
+        // are both in the note.
+        let note = note.expect("an unconfirmed pin must leave a note");
+        assert!(
+            note.contains("flash-attn==9.9.9") && note.contains("did not confirm"),
+            "{note}"
+        );
+
+        // And a vLLM that depends on neither sibling leaves the series in charge.
+        let (amd_aiter, note) = discover_vllm_companion_pin(
+            &uv,
+            &paths,
+            &python,
+            build,
+            Some("Resolved 3 packages\n + vllm==0.29.1\n"),
+            "amd-aiter",
+            VersionPin::Series(build.amd_aiter_version_prefix),
+        )?;
+        assert_eq!(amd_aiter, "amd-aiter==0.1.24.post1");
+        assert_eq!(note, None, "nothing was resolved, so nothing was dropped");
+
+        // A probe that failed leaves no resolution at all: the series decides.
+        let (amd_aiter, note) = discover_vllm_companion_pin(
+            &uv,
+            &paths,
+            &python,
+            build,
+            None,
+            "amd-aiter",
+            VersionPin::Series(build.amd_aiter_version_prefix),
+        )?;
+        assert_eq!(amd_aiter, "amd-aiter==0.1.24.post1");
+        assert_eq!(note, None, "the probe failure is reported by the caller");
+        Ok(())
+    }
+
+    /// Runs `install_vllm_rocm10_discover` against a fake `uv` that answers the
+    /// probe, the exact-version confirm and the real installs, and returns what
+    /// it returned together with every `uv` argv it saw.
+    ///
+    /// Unlike the helper-level tests above this drives the real resolve output
+    /// through the whole discovery sequence.
+    #[cfg(unix)]
+    fn run_discover_with_fake_uv(
+        probe_ok: bool,
+        confirm_ok: bool,
+        install_ok: bool,
+    ) -> Result<(Result<VllmInstallOutcome>, Vec<String>)> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let python = root.path().join("python");
+        write_fake_executable(&python, "#!/bin/sh\necho cp314\n")?;
+        plant_manifest(
+            &paths,
+            &python,
+            r#", "index_url":"https://stable.example/whl""#,
+        )?;
+        let log = root.path().join("uv.log");
+        let uv = root.path().join("uv");
+        let probe = if probe_ok {
+            r#"echo "Resolved 232 packages" >&2
+    echo " + amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002" >&2
+    echo " + flash-attn==2.8.3" >&2
+    echo " + vllm==9.9.9" >&2"#
+        } else {
+            r#"echo "error: No solution found when resolving dependencies" >&2
+    exit 2"#
+        };
+        let confirm = if confirm_ok {
+            r#"echo " + ${last}" >&2"#
+        } else {
+            r#"echo "error: connection reset" >&2
+        exit 1"#
+        };
+        let install = if install_ok {
+            "exit 0"
+        } else {
+            "echo 'error: unsatisfiable' >&2; exit 1"
+        };
+        write_fake_executable(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> "{log}"
+last=""
+for a in "$@"; do last="$a"; done
+case "$*" in
+  *--dry-run*--config-file*)
+    {probe}
+    ;;
+  *--dry-run*)
+    pkg=${{last%%==*}}
+    case "$last" in
+      *'*'*) echo " + ${{pkg}}==9.9.9" >&2 ;;
+      amd-aiter==*|flash-attn==*)
+        {confirm}
+        ;;
+      *) echo " + ${{last}}" >&2 ;;
+    esac
+    ;;
+  *--config-file*)
+    {install}
+    ;;
+  *"pip freeze"*)
+            echo "torch==2.13.0+rocm10.1.0"
+            echo "torchvision==0.28.0+rocm10.1.0"
+            echo "torchaudio==2.11.0.2+rocm10.1.0"
+    ;;
+esac
+exit 0
+"#,
+                log = log.display()
+            ),
+        )?;
+        let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
+        let outcome = install_vllm_rocm10_discover(&uv, &paths, &python, true, build);
+        let calls = std::fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((outcome, calls))
+    }
+
+    /// Runs `install_vllm_rocm10_discover` on the 10.2 row against a fake `uv`
+    /// whose `pip freeze` reports a release SDK's torch stack, with `prepare`
+    /// free to set up the runtime registry first. Returns the outcome and every
+    /// `uv` argv.
+    #[cfg(unix)]
+    fn run_ten_two_discover_with_fake_uv(
+        prepare: impl FnOnce(&AppPaths, &Path) -> Result<()>,
+    ) -> Result<(Result<VllmInstallOutcome>, Vec<String>)> {
+        run_discover_row_with_fake_uv("10.2.0", None, prepare)
+    }
+    /// A file `prepare` may write in the parent of `AppPaths::config_dir`: a shell
+    /// snippet the fake `uv` of [`run_discover_row_with_fake_uv`] runs, with the
+    /// requirement in `$last`, to answer vLLM's discovery `--dry-run` in place of
+    /// its default (the dependency probe's `--config-file` dry-run is answered
+    /// before it).
+    #[cfg(unix)]
+    const VLLM_DRY_RUN_ANSWER: &str = "vllm-dry-run";
+    /// [`run_ten_two_discover_with_fake_uv`] for any row, optionally failing the
+    /// `fail_install`th real `uv pip install` (1 torch, 2 remaining deps, 3 trio
+    /// realign, 4 device realign; the dry-runs and `pip freeze` are not counted).
+    #[cfg(unix)]
+    fn run_discover_row_with_fake_uv(
+        row: &str,
+        fail_install: Option<u32>,
+        prepare: impl FnOnce(&AppPaths, &Path) -> Result<()>,
+    ) -> Result<(Result<VllmInstallOutcome>, Vec<String>)> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let python = root.path().join("python");
+        write_fake_executable(&python, "#!/bin/sh\necho cp314\n")?;
+        prepare(&paths, &python)?;
+        let log = root.path().join("uv.log");
+        let uv = root.path().join("uv");
+        let stack = if row == "10.1.0" {
+            "torch==2.13.0+rocm10.1.0\ntorchvision==0.28.0+rocm10.1.0\n\
+             torchaudio==2.11.0.2+rocm10.1.0\namd-torch-device-gfx1151==2.13.0+rocm10.1.0\n"
+        } else {
+            "torch==2.14.0+rocm10.2.0\ntorchvision==0.29.2+rocm10.2.0\n\
+             torchaudio==2.11.1+rocm10.2.0\namd-torch-device-gfx1151==2.14.0+rocm10.2.0\n"
+        };
+        write_fake_executable(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> "{log}"
+last=""
+for a in "$@"; do last="$a"; done
+case "$*" in
+  *--dry-run*|*"pip freeze"*) ;;
+  *)
+    n=$(cat "{count}" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "{count}"
+    if [ "$n" = "{fail_at}" ]; then echo 'error: boom' >&2; exit 1; fi
+    ;;
+esac
+case "$*" in
+  *--dry-run*--config-file*)
+    echo "Resolved 3 packages" >&2
+    ;;
+  *--dry-run*)
+    pkg=${{last%%==*}}
+    if [ "$pkg" = vllm ] && [ -f "{vllm_answer}" ]; then
+      . "{vllm_answer}"
+    else
+      case "$last" in
+        *'*'*) echo " + ${{pkg}}==9.9.9" >&2 ;;
+        *) echo " + ${{last}}" >&2 ;;
+      esac
+    fi
+    ;;
+  *"pip freeze"*)
+            printf '%s' '{stack}'
+    ;;
+esac
+exit 0
+"#,
+                log = log.display(),
+                vllm_answer = root.path().join(VLLM_DRY_RUN_ANSWER).display(),
+                count = root.path().join("uv.count").display(),
+                fail_at = fail_install.unwrap_or(0)
+            ),
+        )?;
+        let build = vllm_rocm_discover_build(row).expect("the row has a discover build");
+        let outcome = install_vllm_rocm10_discover(&uv, &paths, &python, true, build);
+        let calls = std::fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((outcome, calls))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_sdk_on_the_ten_two_row_gets_its_torch_stack_from_its_own_index() -> Result<()> {
+        let release = "https://stable.example/rocm/whl-next";
+        let (outcome, calls) = run_ten_two_discover_with_fake_uv(|paths, python| {
+            let registry = paths.data_dir.join("runtimes").join("registry");
+            std::fs::create_dir_all(&registry)?;
+            std::fs::write(
+                registry.join("release.json"),
+                format!(
+                    r#"{{"python_executable":"{}","index_url":"{release}"}}"#,
+                    python.display()
+                ),
+            )?;
+            Ok(())
+        })?;
+        outcome?;
+        let build = vllm_rocm_discover_build("10.2.0").expect("10.2.0 has a discover row");
+        // The torch install, the trio realign and the device realign are the real
+        // installs that name a torch-stack package; each must ask the SDK's index.
+        let torch_stack_installs: Vec<&String> = calls
+            .iter()
+            .filter(|call| !call.contains("--dry-run") && call.contains("--no-deps"))
+            .filter(|call| call.contains("torch"))
+            .collect();
+        assert_eq!(
+            torch_stack_installs.len(),
+            3,
+            "expected torch install, trio realign and device realign: {calls:?}"
+        );
+        for call in torch_stack_installs {
+            assert!(call.contains(&format!("--index-url {release}")), "{call}");
+            assert!(!call.contains(build.torch_index_url), "{call}");
+        }
+        Ok(())
+    }
+
+    /// Plants a runtime manifest for the interpreter, with `extra` JSON fields.
+    #[cfg(unix)]
+    fn plant_manifest(paths: &AppPaths, python: &Path, extra: &str) -> Result<()> {
+        let registry = paths.data_dir.join("runtimes").join("registry");
+        std::fs::create_dir_all(&registry)?;
+        std::fs::write(
+            registry.join("runtime.json"),
+            format!(r#"{{"python_executable":"{}"{extra}}}"#, python.display()),
+        )?;
+        Ok(())
+    }
+    /// Makes the registry unreadable: a directory where a manifest file belongs
+    /// cannot be read as a file by anyone, root included, unlike a mode-000 registry.
+    #[cfg(unix)]
+    fn make_registry_unreadable(paths: &AppPaths) -> Result<()> {
+        let broken = paths
+            .data_dir
+            .join("runtimes")
+            .join("registry")
+            .join("broken.json");
+        std::fs::create_dir_all(broken)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ten_two_row_says_when_it_falls_back_to_its_own_index() -> Result<()> {
+        let build = vllm_rocm_discover_build("10.2.0").expect("10.2.0 has a discover row");
+        let on_row_index = |calls: &[String]| {
+            calls
+                .iter()
+                .any(|call| call.contains(&format!("--index-url {}", build.torch_index_url)))
+        };
+
+        // A manifest that records no index (an older one, or an adopted runtime):
+        // the row's index, and the install says so.
+        let (outcome, calls) =
+            run_ten_two_discover_with_fake_uv(|paths, python| plant_manifest(paths, python, ""))?;
+        let notes = outcome?.notes;
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("records a wheel index")),
+            "{notes:?}"
+        );
+        assert!(on_row_index(&calls));
+
+        // A registry that cannot be read: the same index, and the install says so.
+        let (outcome, calls) =
+            run_ten_two_discover_with_fake_uv(|paths, _| make_registry_unreadable(paths))?;
+        let notes = outcome?.notes;
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("could not read the runtime registry")),
+            "{notes:?}"
+        );
+        assert!(on_row_index(&calls));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ten_one_row_retains_the_sdk_stack_and_reports_index_fallbacks() -> Result<()> {
+        let build = vllm_rocm_discover_build("10.1.0").expect("10.1 has a row");
+        for mode in ["recorded", "missing", "unreadable"] {
+            let (outcome, calls) =
+                run_discover_row_with_fake_uv("10.1.0", None, |paths, python| match mode {
+                    "recorded" => {
+                        plant_manifest(paths, python, r#", "index_url":"https://sdk.example/whl""#)
+                    }
+                    "missing" => plant_manifest(paths, python, ""),
+                    _ => make_registry_unreadable(paths),
+                })?;
+            let outcome = outcome?;
+            assert_eq!(
+                &outcome.pins[..3],
+                [
+                    "torch==2.13.0+rocm10.1.0",
+                    "torchvision==0.28.0+rocm10.1.0",
+                    "torchaudio==2.11.0.2+rocm10.1.0",
+                ]
+            );
+            assert!(calls[0].starts_with("pip freeze"), "{calls:?}");
+            let index = if mode == "recorded" {
+                "https://sdk.example/whl"
+            } else {
+                build.torch_index_url
+            };
+            let installs: Vec<_> = calls
+                .iter()
+                .filter(|call| !call.contains("--dry-run") && call.contains("--no-deps"))
+                .collect();
+            assert_eq!(installs.len(), 3, "{calls:?}");
+            for install in installs {
+                assert!(
+                    install.contains(&format!("--index-url {index}")),
+                    "{install}"
+                );
+            }
+            match mode {
+                "recorded" => assert!(outcome.notes.is_empty(), "{:?}", outcome.notes),
+                "missing" => assert!(
+                    outcome
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("records a wheel index")),
+                    "{:?}",
+                    outcome.notes
+                ),
+                _ => assert!(
+                    outcome
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("could not read the runtime registry")),
+                    "{:?}",
+                    outcome.notes
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_row_that_discovers_its_stack_never_looks_at_the_registry_or_says_anything_about_it()
+    -> Result<()> {
+        // 10.0's index is fixed by `TorchStack::Discover`, so an unreadable registry or a manifest
+        // with no index is not something its install has a reason to mention.
+        let (outcome, _) = run_discover_row_with_fake_uv("10.0.0", None, |paths, _| {
+            make_registry_unreadable(paths)
+        })?;
+        let notes = outcome?.notes;
+        assert!(
+            notes
+                .iter()
+                .all(|note| !note.contains("registry") && !note.contains("wheel index")),
+            "{notes:?}"
+        );
+        let (outcome, _) = run_discover_row_with_fake_uv("10.0.0", None, |paths, python| {
+            plant_manifest(paths, python, "")
+        })?;
+        assert!(
+            outcome?
+                .notes
+                .iter()
+                .all(|note| !note.contains("wheel index"))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_install_step_on_the_fallback_index_names_the_fallback() -> Result<()> {
+        // Each real install in turn: the torch install, the remaining deps, the trio
+        // realign and the device realign all run after the index fell back.
+        for step in 1..=4 {
+            let (outcome, _) =
+                run_discover_row_with_fake_uv("10.2.0", Some(step), |paths, python| {
+                    plant_manifest(paths, python, "")
+                })?;
+            let err = format!("{:#}", outcome.expect_err("an install step fails"));
+            assert!(err.contains("boom"), "step {step}: {err}");
+            assert!(
+                err.contains("records a wheel index") && err.contains("Fallbacks used"),
+                "step {step}: the uv failure must carry the note about the index it ran \
+                 against: {err}"
+            );
+        }
+
+        // With the SDK's own index recorded there is nothing to add to the failure.
+        let (outcome, _) = run_discover_row_with_fake_uv("10.2.0", Some(1), |paths, python| {
+            plant_manifest(
+                paths,
+                python,
+                r#","index_url":"https://stable.example/whl""#,
+            )
+        })?;
+        let err = format!("{:#}", outcome.expect_err("the torch install fails"));
+        assert!(
+            err.contains("boom") && !err.contains("Fallbacks used"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_installs_the_companions_the_discovered_vllm_depends_on() -> Result<()> {
+        // The real resolve output flows through the whole sequence: the probe
+        // names the 0.1.22 dev build, the index confirms it, and that build (not
+        // the series' newest) is what the real install pins.
+        let (outcome, calls) = run_discover_with_fake_uv(true, true, true)?;
+        let outcome = outcome?;
+        assert!(
+            outcome
+                .pins
+                .contains(&"amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002".to_owned()),
+            "{:?}",
+            outcome.pins
+        );
+        assert!(outcome.pins.contains(&"flash-attn==2.8.3".to_owned()));
+        assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+        let real_install = calls
+            .iter()
+            .find(|call| call.contains("--reinstall-package vllm"))
+            .expect("the real vllm install ran");
+        assert!(
+            real_install.contains("amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002"),
+            "{real_install}"
+        );
+        assert!(!real_install.contains("amd-aiter==9.9.9"), "{real_install}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_confirm_failure_is_retried_once_before_falling_back() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let python = root.path().join("python");
+        let marker = root.path().join("first-call-seen");
+        let uv = root.path().join("uv");
+        // The exact-build confirm fails the first time it is asked and succeeds
+        // the second, like a dropped connection.
+        write_fake_executable(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+for last; do :; done
+if [ -e "{marker}" ]; then
+  echo " + $last" >&2
+else
+  touch "{marker}"
+  echo "error: connection reset" >&2
+  exit 1
+fi
+"#,
+                marker = marker.display()
+            ),
+        )?;
+        let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
+        let resolution =
+            "Resolved 3 packages\n + amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002\n";
+
+        let (pin, note) = discover_vllm_companion_pin(
+            &uv,
+            &paths,
+            &python,
+            build,
+            Some(resolution),
+            "amd-aiter",
+            VersionPin::Series(build.amd_aiter_version_prefix),
+        )?;
+        assert_eq!(pin, "amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002");
+        assert_eq!(note, None, "a retry that succeeds needs no note");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_resolve_probe_falls_back_to_the_series_and_says_why() -> Result<()> {
+        // The probe only improves on the series match; it must not make an
+        // install that worked before fail. The reason is reported, not dropped.
+        let (outcome, _) = run_discover_with_fake_uv(false, true, true)?;
+        let outcome = outcome?;
+        assert!(outcome.pins.contains(&"amd-aiter==9.9.9".to_owned()));
+        assert!(outcome.pins.contains(&"flash-attn==9.9.9".to_owned()));
+        assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+        assert!(
+            outcome.notes[0].contains("could not resolve the dependencies")
+                && outcome.notes[0].contains("No solution found"),
+            "{:?}",
+            outcome.notes
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfirmed_companion_pin_is_reported_and_follows_a_failed_install() -> Result<()> {
+        // A transient index failure on the confirm call ends in the series pin,
+        // which is the pair that can be unsatisfiable. Both the success path
+        // and the failure path must carry the reason.
+        let (outcome, _) = run_discover_with_fake_uv(true, false, true)?;
+        let outcome = outcome?;
+        assert_eq!(outcome.notes.len(), 2, "{:?}", outcome.notes);
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .all(|note| note.contains("connection reset")),
+            "{:?}",
+            outcome.notes
+        );
+
+        let (outcome, _) = run_discover_with_fake_uv(true, false, false)?;
+        let err = outcome.expect_err("the real install was made to fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("unsatisfiable") && rendered.contains("connection reset"),
+            "the failure must name both the install error and the dropped pin: {rendered}"
+        );
+        // Plain display is what a user sees: the uv failure comes first and the
+        // note about the fallback follows it.
+        let plain = err.to_string();
+        let cause_at = plain.find("unsatisfiable").expect("the cause is shown");
+        let note_at = plain.find("connection reset").expect("the note is shown");
+        assert!(cause_at < note_at, "the cause must lead: {plain}");
+
+        // With nothing dropped, the install error is left as it was.
+        let (outcome, _) = run_discover_with_fake_uv(true, true, false)?;
+        let rendered = format!(
+            "{:#}",
+            outcome.expect_err("the real install was made to fail")
+        );
+        assert!(!rendered.contains("did not confirm"), "{rendered}");
+        Ok(())
+    }
+
     #[test]
     fn write_vllm_index_uv_config_writes_an_ignore_error_codes_entry() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1930,6 +2810,34 @@ mod tests {
         assert!(
             contents.contains("ignore-error-codes = [403]"),
             "{contents}"
+        );
+        // It created the cache folder, so it marked it as ROCm CLI's own.
+        assert!(
+            paths
+                .cache_dir
+                .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+                .is_file()
+        );
+        Ok(())
+    }
+
+    /// A cache folder that already existed is not claimed as ROCm CLI's own.
+    #[test]
+    fn write_vllm_index_uv_config_leaves_an_existing_cache_folder_unmarked() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.cache_dir)?;
+        let build = vllm_rocm_discover_build("10.0.0").expect("10.0.0 has a discover row");
+        write_vllm_index_uv_config(&paths, build)?;
+        assert!(
+            !paths
+                .cache_dir
+                .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+                .exists()
         );
         Ok(())
     }
@@ -1958,98 +2866,209 @@ mod tests {
             "torch"
         ));
     }
-    /// A series renders with the `.*` that lets `uv` take the newest release
-    /// in it; an exact release renders bare, so it cannot.
-    #[test]
-    fn discover_version_renders_series_and_exact_requirements() {
-        assert_eq!(
-            DiscoverVersion::Series("2.11").requirement("torchaudio"),
-            "torchaudio==2.11.*"
-        );
-        // No trailing `.*`: that would also admit the `2.11.0.2`/`2.11.0.3`
-        // rebuilds an exact pin exists to exclude.
-        assert_eq!(
-            DiscoverVersion::Exact("2.11.0").requirement("torchaudio"),
-            "torchaudio==2.11.0"
-        );
+    /// What [`discover_vllm_pin_for_line`] returned: the pin and its note.
+    #[cfg(unix)]
+    type DiscoveredVllm = Result<(String, Option<String>)>;
+    /// Runs [`discover_vllm_pin_for_line`] on the 10.2 row against a fake `uv`
+    /// whose `--dry-run` answer is `answer`, a shell snippet that reads the
+    /// requirement in `$last`. Returns the outcome and every requirement asked.
+    #[cfg(unix)]
+    fn discover_ten_two_vllm_with_fake_uv(answer: &str) -> Result<(DiscoveredVllm, Vec<String>)> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let log = root.path().join("uv.log");
+        let uv = root.path().join("uv");
+        write_fake_executable(
+            &uv,
+            format!(
+                "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\n\
+                 echo \"$last\" >> \"{log}\"\n{answer}\n",
+                log = log.display()
+            ),
+        )?;
+        let build = vllm_rocm_discover_build("10.2.0").expect("10.2.0 has a discover row");
+        let outcome = discover_vllm_pin_for_line(&uv, &paths, &root.path().join("python"), build);
+        let asked = std::fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((outcome, asked))
     }
-    /// The 10.1 row must reach the staging host for vLLM, which is only
-    /// published there, but takes its torch stack from `whl-next` just like
-    /// 10.0, the same index `rocm install sdk` resolves its own
-    /// `+rocm10.1.0` torch stack from (though the SDK's resolve and this
-    /// row's discovery are independent: this row pins its own version
-    /// prefixes rather than matching whatever the SDK happened to install).
-    /// Its torchaudio is pinned exactly: a `2.11.*` match resolves the
-    /// newest rebuild, `2.11.0.3`; `2.11.0.2` is the lower of the two builds
-    /// confirmed (on a live Strix Halo box) to load against torch 2.13
-    /// (therock-next-09). 10.0 keeps the production frameworks index for
-    /// vLLM. The live half of this is therock-next-09.
-    #[test]
-    fn discover_rows_select_their_own_indexes() {
-        let ten_zero = vllm_rocm_discover_build("10.0.0").expect("10.0.0 has a discover row");
-        assert_eq!(
-            ten_zero.vllm_index_url,
-            "https://rocm.frameworks.amd.com/whl-multi-arch/vllm/"
-        );
-        assert_eq!(
-            ten_zero.torch_index_url,
-            "https://stable.repo.amd.com/rocm/whl-next/"
-        );
-        assert_eq!(ten_zero.vllm_version_prefix, "0.27");
 
-        // A real probe carries a patch and dev suffix the table key never does.
-        let ten_one = vllm_rocm_discover_build("10.1.0a20260928").expect("10.1 has a discover row");
-        assert_eq!(
-            ten_one.vllm_index_url,
-            "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/"
-        );
-        assert_eq!(
-            ten_one.torch_index_url,
-            "https://stable.repo.amd.com/rocm/whl-next/"
-        );
-        assert_eq!(ten_one.vllm_version_prefix, "0.29");
-        // 2.13/0.28, not 2.12/0.27: the pair AMD's own
-        // `rocm/vllm:...vllm-0.29.0` image builds this vllm release against.
-        assert_eq!(ten_one.torch_version_prefix, "2.13");
-        assert_eq!(ten_one.torchvision_version_prefix, "0.28");
-        // `whl-next` carries `2.11.0`, `2.11.0.2` and `2.11.0.3` for
-        // `+rocm10.1.0`; `2.11.0` is CPU-only, and a series match would
-        // resolve the newest, `2.11.0.3`, not the confirmed-working
-        // `2.11.0.2`, so this must stay exact and never a series.
-        assert_eq!(
-            ten_one.torchaudio_version,
-            DiscoverVersion::Exact("2.11.0.2")
-        );
-
-        // An unpublished line must not borrow another line's wheels.
-        assert!(vllm_rocm_discover_build("10.2.0").is_none());
-        assert!(vllm_rocm_discover_build("7.2.3").is_none());
-    }
-    /// Only an exact torchaudio pin counts as verified: the 10.1 row's
-    /// `2.11.0.2` is, the 10.0 row's `2.11` series is not, and a line with no
-    /// row has nothing to offer. `rocm install sdk` reads this same answer.
+    /// The install itself, not only discovery, lands on the 10.2 build when the
+    /// index's newest vLLM of the series is a 10.3 one, and says so.
+    #[cfg(unix)]
     #[test]
-    fn verified_torchaudio_release_is_only_an_exact_row_pin() {
-        assert_eq!(verified_torchaudio_release("10.1.0"), Some("2.11.0.2"));
-        assert_eq!(
-            verified_torchaudio_release("10.1.0a20260928"),
-            Some("2.11.0.2")
-        );
-        assert_eq!(verified_torchaudio_release("10.0.0"), None);
-        assert_eq!(verified_torchaudio_release("10.2.0"), None);
-        assert_eq!(verified_torchaudio_release("7.2.3"), None);
-    }
-    /// An unknown 10.x line fails closed rather than silently resolving the
-    /// static table's 7.2.3 pin, which is the whole point of keeping
-    /// [`rocm_sdk_major_matches`] alongside the narrower row lookup.
-    #[test]
-    fn unknown_rocm10_line_still_fails_closed() {
-        let err = install_target(None, Some("10.2.0")).expect_err("10.2.0 has no vLLM build");
-        let rendered = format!("{err:#}");
+    fn a_ten_two_install_steps_past_a_newer_ten_three_vllm_build() -> Result<()> {
+        let (outcome, calls) = run_ten_two_discover_with_fake_uv(|paths, _| {
+            let root = paths.config_dir.parent().expect("config dir has a parent");
+            std::fs::write(
+                root.join(VLLM_DRY_RUN_ANSWER),
+                r#"case "$last" in
+  *'!=0.32.1.dev1+g25f4ec829.d20261208.rocm103'*)
+    echo ' + vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102' >&2 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac
+"#,
+            )?;
+            Ok(())
+        })?;
+        let notes = outcome?.notes;
+        let installs: Vec<&String> = calls
+            .iter()
+            .filter(|call| !call.contains("--dry-run") && !call.contains("pip freeze"))
+            .collect();
         assert!(
-            !rendered.contains("7.2.3"),
-            "should not fall back to the static pin: {rendered}"
+            installs
+                .iter()
+                .any(|call| call.contains("vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102")),
+            "{calls:?}"
         );
+        assert!(
+            calls
+                .iter()
+                .filter(|call| !call.contains("vllm==0.32.*"))
+                .all(|call| !call.contains("rocm103")),
+            "only discovery may name the 10.3 build: {calls:?}"
+        );
+        assert!(
+            notes.iter().any(|note| note.contains("Skipped vLLM")
+                && note.contains("vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103")),
+            "{notes:?}"
+        );
+        Ok(())
+    }
+
+    /// The staging index published a 10.3 vLLM build inside the 10.2 row's
+    /// `0.32` series, newer than every 10.2 build, so the series match took it
+    /// and the local-version guard refused the install. Discovery steps past it
+    /// to the newest 10.2 build instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_vllm_build_for_another_rocm_line_is_stepped_past() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"case "$last" in
+  *'!=0.32.1.dev1+g25f4ec829.d20261208.rocm103'*)
+    echo ' + vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102' >&2 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac"#,
+        )?;
+        let (pin, note) = outcome?;
+        assert_eq!(pin, "vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102");
+        let note = note.expect("stepping past a build is reported");
+        assert!(
+            note.contains("`vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103`")
+                && note.contains(&pin),
+            "{note}"
+        );
+        assert_eq!(
+            asked,
+            [
+                "vllm==0.32.*",
+                "vllm==0.32.*,!=0.32.1.dev1+g25f4ec829.d20261208.rocm103",
+            ]
+        );
+        Ok(())
+    }
+
+    /// After an exclusion, a build that names no ROCm line (plain, `+cpu`, or a
+    /// git-only local version) is refused, as the series match refused the
+    /// excluded build before, rather than installed in place of a ROCm build.
+    #[cfg(unix)]
+    #[test]
+    fn a_vllm_build_naming_no_rocm_line_after_a_skip_is_refused() -> Result<()> {
+        for untagged in ["0.32.1", "0.32.0+cpu", "0.32.1.dev0+gfffffff00.d20261210"] {
+            let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(&format!(
+                r#"case "$last" in
+  *'!='*) echo ' + vllm=={untagged}' >&2 ;;
+  *) echo ' + vllm==0.32.1+rocm103' >&2 ;;
+esac"#
+            ))?;
+            let rendered = outcome
+                .expect_err("an untagged build is refused")
+                .to_string();
+            assert!(
+                rendered.contains(&format!(
+                    "`uv` resolved `vllm=={untagged}`, which names no ROCm line"
+                )) && rendered.contains("`vllm==0.32.1+rocm103`"),
+                "{rendered}"
+            );
+            assert_eq!(asked.len(), 2, "{asked:?}");
+        }
+        Ok(())
+    }
+
+    /// With nothing but another line's builds in the series, the error names
+    /// the builds it excluded rather than only `uv`'s empty resolution.
+    #[cfg(unix)]
+    #[test]
+    fn a_series_with_only_another_rocm_lines_vllm_builds_names_them() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"case "$last" in
+  *'!='*) echo 'No solution found when resolving dependencies' >&2; exit 1 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac"#,
+        )?;
+        // Plain `{}`, as the engine sends it to the CLI: the cause from `uv` is in the
+        // message itself, so a network failure is not read as an empty index.
+        let rendered = outcome.expect_err("no 10.2 build is left").to_string();
+        assert!(rendered.contains("No solution found"), "{rendered}");
+        assert!(
+            rendered.contains("does not name ROCm 10.2.0") && rendered.contains("that does failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        Ok(())
+    }
+
+    /// Stepping past cross-line builds is bounded, and the error at the bound
+    /// still carries the local-version guard's own explanation.
+    #[cfg(unix)]
+    #[test]
+    fn stepping_past_another_rocm_lines_vllm_builds_stops_at_its_bound() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"n=$(printf '%s' "$last" | tr -cd '!' | wc -c | tr -d ' ')
+echo " + vllm==0.32.1.dev1+g25f4ec829.d2026120${n}x.rocm103" >&2"#,
+        )?;
+        let rendered = outcome.expect_err("every build is 10.3").to_string();
+        assert!(
+            rendered.contains(&format!(
+                "stopped after excluding {MAX_CROSS_LINE_VLLM_BUILDS} vLLM builds"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("targets a different ROCm release"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), MAX_CROSS_LINE_VLLM_BUILDS + 1, "{asked:?}");
+        Ok(())
+    }
+
+    /// A resolver that ignores the exclusion and answers the same build again
+    /// fails at once, rather than counting one build up to the bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_vllm_build_resolved_again_despite_its_exclusion_fails_at_once() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            "echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2",
+        )?;
+        let rendered = outcome.expect_err("the exclusion was ignored").to_string();
+        assert!(
+            rendered.contains("resolved `vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103` again"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        Ok(())
     }
     #[test]
     fn rocm_local_version_guard_rejects_another_lines_wheel() {
@@ -2067,13 +3086,192 @@ mod tests {
         assert!(rendered.contains("10.1.0"), "{rendered}");
         assert!(rendered.contains("rocm10.0.0"), "{rendered}");
     }
+    /// The 10.2 vLLM wheels spell their ROCm line `.rocm102`, not
+    /// `+rocm10.2.0`; the guard must still compare it.
+    #[test]
+    fn rocm_local_version_guard_compares_the_compact_rocm_spelling() {
+        let ten_two = "vllm==0.32.1.dev0+g5df63a720.d20261110.rocm102";
+        assert!(ensure_rocm_local_version_matches(ten_two, "10.2.0").is_ok());
+        assert!(ensure_rocm_local_version_matches(ten_two, "10.2.0a20261022").is_ok());
+        let err = ensure_rocm_local_version_matches(ten_two, "10.1.0")
+            .expect_err("a 10.2 wheel must not install onto a 10.1 SDK");
+        assert!(format!("{err:#}").contains("rocm102"), "{err:#}");
+        // A tagged release carries the compact spelling as the whole local version.
+        let bare = "vllm==0.32.1+rocm102";
+        assert!(ensure_rocm_local_version_matches(bare, "10.2.0").is_ok());
+        assert!(ensure_rocm_local_version_matches(bare, "10.1.0").is_err());
+        // A `rocm` segment that is neither spelling names no line, so it is no match.
+        for unreadable in [
+            "vllm==0.32.1+rocm",
+            "vllm==0.32.1+rocmabc",
+            "vllm==0.32.1+g5d.rocm.x",
+        ] {
+            assert!(
+                ensure_rocm_local_version_matches(unreadable, "10.2.0").is_err(),
+                "{unreadable}"
+            );
+        }
+        // And the dotted spelling is read as a series wherever its segment sits.
+        let late = "vllm==0.32.1+g5df63a720.rocm10.2.0";
+        assert!(ensure_rocm_local_version_matches(late, "10.2.0").is_ok());
+        assert!(ensure_rocm_local_version_matches(late, "10.3.0").is_err());
+        // And a 10.1 wheel must not slip onto a 10.2 SDK through the dotted spelling.
+        assert!(
+            ensure_rocm_local_version_matches("vllm==0.29.1.dev0+rocm10.1.0.gabc", "10.2.0")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_no_local_requirement_for_cross_line_only_triggers_on_mismatch() {
+        assert_eq!(
+            strict_no_local_requirement_for_cross_line("flash-attn==2.8.3+rocm10.1.0", "10.2.0"),
+            Some(("flash-attn".to_owned(), "flash-attn===2.8.3".to_owned()))
+        );
+        assert_eq!(
+            strict_no_local_requirement_for_cross_line("flash-attn==2.8.3+rocm10.2.0", "10.2.0"),
+            None
+        );
+        // No local version, no recovery requirement.
+        assert_eq!(
+            strict_no_local_requirement_for_cross_line("flash-attn==2.8.3", "10.2.0"),
+            None
+        );
+        // A non-ROCm local tag is not this fallback's responsibility.
+        assert_eq!(
+            strict_no_local_requirement_for_cross_line("flash-attn==2.8.3+gabc", "10.2.0"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_line_recovery_keeps_arbitrary_equality_in_the_real_install() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let uv = root.path().join("uv");
+        let python = root.path().join("python");
+        let index = "https://example.invalid/vllm";
+        for (pkg, release) in [("flash-attn", "2.8.3"), ("amd-aiter", "0.1.24.post1")] {
+            let strict = format!("{pkg}==={release}");
+            let cross_line = format!("{pkg}=={release}+rocm10.1.0");
+            for available in [true, false] {
+                let response = if available {
+                    format!("echo ' + {pkg}=={release}' >&2")
+                } else {
+                    "exit 1".to_owned()
+                };
+                rocm_core::fake_executable::write_fake_executable(
+                    &uv,
+                    format!(
+                        "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = '{strict}' ] || exit 2\n{response}\n"
+                    ),
+                )?;
+                let (pin, note) = recover_cross_line_local_pin(
+                    &uv,
+                    &paths,
+                    &python,
+                    index,
+                    "10.2.0",
+                    &cross_line,
+                    None,
+                )?;
+                if available {
+                    assert_eq!(pin, strict);
+                    assert!(note.expect("recovery is reported").contains(&cross_line));
+                    let args = vllm_rocm10_discover_remaining_install_args(
+                        &python,
+                        true,
+                        &["vllm==0.32.1".to_owned(), pin],
+                    );
+                    assert!(args.contains(&strict), "{args:?}");
+                    assert!(args.contains(&pkg.to_owned()), "{args:?}");
+                    assert!(!args.contains(&format!("{pkg}=={release}")), "{args:?}");
+                } else {
+                    assert_eq!(pin, cross_line);
+                    assert_eq!(note, None);
+                    assert!(ensure_rocm_local_version_matches(&pin, "10.2.0").is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// A 10.2 runtime keeps the torch stack its SDK install resolved; a stack
+    /// from another series or another ROCm line is refused, not kept.
+    #[test]
+    fn installed_torch_stack_pins_reads_and_checks_the_sdk_stack() {
+        let ten_two = vllm_rocm_discover_build("10.2.0").expect("10.2 row");
+        let freeze = "flash-attn==2.8.3\ntorch==2.14.0+rocm10.2.0a20261022\n\
+                      torchaudio==2.11.1+rocm10.2.0a20261022\n\
+                      torchvision==0.29.2+rocm10.2.0a20261022\n";
+        assert_eq!(
+            installed_torch_stack_pins(freeze, ten_two).expect("coherent 10.2 stack"),
+            [
+                "torch==2.14.0+rocm10.2.0a20261022",
+                "torchvision==0.29.2+rocm10.2.0a20261022",
+                "torchaudio==2.11.1+rocm10.2.0a20261022",
+            ]
+        );
+        // The 10.1 torch an unpinned SDK install can leave behind is not 2.14's pair.
+        let old = freeze.replace("2.14.0+rocm10.2.0a20261022", "2.13.0+rocm10.2.0a20261022");
+        let err = installed_torch_stack_pins(&old, ten_two).expect_err("torch 2.13");
+        assert!(
+            format!("{err:#}").contains("needs `torch` 2.14.x"),
+            "{err:#}"
+        );
+        // Another ROCm line is refused by the same guard as every other pin.
+        let other_line = freeze.replace(
+            "torch==2.14.0+rocm10.2.0a20261022",
+            "torch==2.14.0+rocm10.3.0a20261110",
+        );
+        assert!(installed_torch_stack_pins(&other_line, ten_two).is_err());
+        // A runtime with no torch says what to do.
+        let err = installed_torch_stack_pins("flash-attn==2.8.3\n", ten_two).expect_err("no torch");
+        assert!(format!("{err:#}").contains("rocm install sdk"), "{err:#}");
+    }
+    /// An `Exact` torchaudio pin on a row that reuses the SDK's stack means that
+    /// release and no other (PEP 440 `==release`): the `+local` part is not
+    /// compared, and a longer release is not a match.
+    #[test]
+    fn installed_torch_stack_pins_treats_an_exact_pin_as_that_release() {
+        let ten_two = vllm_rocm_discover_build("10.2.0").expect("10.2 row");
+        let pins = ten_two.torch_pins().expect("10.2 pins");
+        let exact = |release: &'static str| {
+            rocm_core::torch_stack::VerifiedTorchStack {
+                torchaudio: VersionPin::Exact(release),
+                ..*pins
+            }
+            .packages()
+        };
+        let freeze = |torchaudio: &str| {
+            format!(
+                "torch==2.14.0+rocm10.2.0a20261022\ntorchvision==0.29.2+rocm10.2.0a20261022\n\
+                 torchaudio=={torchaudio}+rocm10.2.0a20261022\n"
+            )
+        };
+        let accepted = check_installed_stack(&freeze("2.11.0.2"), ten_two, exact("2.11.0.2"))
+            .expect("the exact release with its local version");
+        assert_eq!(accepted[2], "torchaudio==2.11.0.2+rocm10.2.0a20261022");
+        for installed in ["2.11.0.2.9", "2.11.0.3", "2.11.1"] {
+            assert!(
+                check_installed_stack(&freeze(installed), ten_two, exact("2.11.0.2")).is_err(),
+                "{installed} is not the release 2.11.0.2"
+            );
+        }
+        // A shorter pin does not accept the longer rebuild it is a prefix of.
+        assert!(check_installed_stack(&freeze("2.11.0.2"), ten_two, exact("2.11.0")).is_err());
+    }
     /// Pins `install_vllm_rocm10_discover`'s own call sequencing, not just its
     /// arg-builder helpers in isolation: the remaining-deps install must use
     /// `--config-file` (never `--extra-index-url`, which cannot tolerate the
     /// 403 `lm-format-enforcer` needs), and a torch realign call must follow
     /// it so that install's full-dependency resolve cannot leave an
     /// unconstrained torch in place. Runs offline against fake `uv`/`python`
-    /// shims, same pattern as `crates/rocm-core/src/examine.rs`.
+    /// shims, same pattern as `crates/rocm-core/src/examine/framework.rs`.
     #[test]
     #[cfg(unix)]
     fn install_vllm_rocm10_discover_realigns_torch_after_the_config_file_install() -> Result<()> {
@@ -2107,7 +3305,9 @@ case "$*" in
     echo " + ${{pkg}}==9.9.9" >&2
     ;;
   *"pip freeze"*)
-    true
+            echo "torch==2.13.0+rocm10.1.0"
+            echo "torchvision==0.28.0+rocm10.1.0"
+            echo "torchaudio==2.11.0.2+rocm10.1.0"
     ;;
 esac
 exit 0
@@ -2117,7 +3317,7 @@ exit 0
         )?;
 
         let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
-        let pins = install_vllm_rocm10_discover(&uv, &paths, &python, true, build)?;
+        let pins = install_vllm_rocm10_discover(&uv, &paths, &python, true, build)?.pins;
         assert_eq!(pins.len(), 6);
 
         let calls: Vec<Vec<String>> = std::fs::read_to_string(&log)?
@@ -2132,14 +3332,16 @@ exit 0
         assert_eq!(
             discovered,
             [
-                "torch==2.13.*",
-                "torchvision==0.28.*",
-                "torchaudio==2.11.0.2",
                 "vllm==0.29.*",
+                // The resolve probe for the vLLM just discovered, which is
+                // where flash-attn and amd-aiter get their pins when the vLLM
+                // index serves that exact version. The fake uv answers it with
+                // no dependencies, so the series pins below still apply.
+                "vllm==9.9.9",
                 "flash-attn==2.8.*",
                 "amd-aiter==0.1.*",
             ],
-            "discovery must ask uv for exactly torchaudio 2.11.0.2 on 10.1: {calls:?}"
+            "the 10.1 row must reuse the SDK stack instead of rediscovering it: {calls:?}"
         );
         let real_installs: Vec<&Vec<String>> = calls
             .iter()
@@ -2173,9 +3375,10 @@ exit 0
              PyPI build; a forced reinstall must follow it: {stack_realign:?}"
         );
         assert!(
-            stack_realign.contains(&"torchvision==9.9.9".to_owned())
-                && stack_realign.contains(&"torchaudio==9.9.9".to_owned()),
-            "torchvision/torchaudio must be discovered fresh and restored alongside torch, \
+            stack_realign.contains(&"torch==2.13.0+rocm10.1.0".to_owned())
+                && stack_realign.contains(&"torchvision==0.28.0+rocm10.1.0".to_owned())
+                && stack_realign.contains(&"torchaudio==2.11.0.2+rocm10.1.0".to_owned()),
+            "the SDK torch/torchvision/torchaudio stack must be restored together, \
              or the full-dependency resolve can leave an ABI-incompatible build in place: \
              {stack_realign:?}"
         );
@@ -2224,6 +3427,9 @@ case "$*" in
     esac
     ;;
   *"pip freeze"*)
+            echo "torch==2.13.0+rocm10.1.0"
+            echo "torchvision==0.28.0+rocm10.1.0"
+            echo "torchaudio==2.11.0.2+rocm10.1.0"
     echo "amd_torch_device_gfx1151==2.14.0+rocm10.1.0"
     echo "amd_torchvision_device_gfx1151==1.1.1+rocm10.1.0"
     ;;
@@ -2235,13 +3441,13 @@ exit 0
         )?;
 
         let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
-        let pins = install_vllm_rocm10_discover(&uv, &paths, &python, true, build)?;
+        let pins = install_vllm_rocm10_discover(&uv, &paths, &python, true, build)?.pins;
         assert!(
-            pins.contains(&"amd_torch_device_gfx1151==9.9.9".to_owned()),
+            pins.contains(&"amd_torch_device_gfx1151==2.13.0+rocm10.1.0".to_owned()),
             "the stale torch device package must be realigned to torch's own resolved release: {pins:?}"
         );
         assert!(
-            pins.contains(&"amd_torchvision_device_gfx1151==8.8.8".to_owned()),
+            pins.contains(&"amd_torchvision_device_gfx1151==0.28.0+rocm10.1.0".to_owned()),
             "the stale torchvision device package must be realigned to torchvision's own \
              resolved release, not torch's: {pins:?}"
         );
@@ -2251,7 +3457,7 @@ exit 0
         // would add a second, wrongly-cross-matched pin alongside the
         // correct one above, invisible to a `.contains()`-only check.
         assert!(
-            !pins.contains(&"amd_torchvision_device_gfx1151==9.9.9".to_owned()),
+            !pins.contains(&"amd_torchvision_device_gfx1151==2.13.0+rocm10.1.0".to_owned()),
             "torchvision's device package must not be cross-matched under torch's base \
              package and pinned to torch's release: {pins:?}"
         );
@@ -2275,13 +3481,15 @@ exit 0
         assert!(
             stack_realign.contains(&"--reinstall-package".to_owned())
                 && stack_realign.contains(&"amd_torch_device_gfx1151".to_owned())
-                && stack_realign.contains(&"amd_torch_device_gfx1151==9.9.9".to_owned()),
+                && stack_realign
+                    .contains(&"amd_torch_device_gfx1151==2.13.0+rocm10.1.0".to_owned()),
             "the realign call must reinstall the stale torch device package pinned to torch's \
              resolved release: {stack_realign:?}"
         );
         assert!(
             stack_realign.contains(&"amd_torchvision_device_gfx1151".to_owned())
-                && stack_realign.contains(&"amd_torchvision_device_gfx1151==8.8.8".to_owned()),
+                && stack_realign
+                    .contains(&"amd_torchvision_device_gfx1151==0.28.0+rocm10.1.0".to_owned()),
             "the realign call must reinstall the stale torchvision device package pinned to \
              torchvision's resolved release: {stack_realign:?}"
         );
@@ -2290,7 +3498,7 @@ exit 0
     }
     /// Pins the ordering fix directly: the trio realign (torch/torchvision/
     /// torchaudio `--no-deps`) must run before `uv pip freeze` is even
-    /// invoked, so a freeze failure aborts only the device-plugin lookup that
+    /// invoked on a `TorchStack::Discover` row, so a freeze failure aborts only the device-plugin lookup that
     /// follows it, never the realign itself. Reverting the ordering (freeze
     /// before realign) would leave only 2 real installs here instead of 3.
     #[test]
@@ -2333,7 +3541,7 @@ exit 0
             ),
         )?;
 
-        let build = vllm_rocm_discover_build("10.1.0").expect("10.1.0 has a discover row");
+        let build = vllm_rocm_discover_build("10.0.0").expect("10.0.0 discovers its stack");
         let err = install_vllm_rocm10_discover(&uv, &paths, &python, true, build)
             .expect_err("a pip freeze failure must surface, not silently succeed");
         assert!(

@@ -77,7 +77,7 @@ def check_tests() -> tuple[bool, str]:
 
 
 def check_smoke() -> tuple[bool, str]:
-    return run([sys.executable, "scripts/smoke_local.py"])
+    return run(["cargo", "xtask", "smoke"])
 
 
 def check_leaks(base: str) -> tuple[bool, str]:

@@ -614,12 +614,13 @@ fn resolve_advertised_model(origin: &str) -> Result<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    match models.len() {
-        0 => bail!("/v1/models did not advertise a model id"),
-        1 => Ok(models.into_iter().next().expect("length checked")),
+    let models = models.into_iter().collect::<Vec<_>>();
+    match models.as_slice() {
+        [] => bail!("/v1/models did not advertise a model id"),
+        [model] => Ok(model.clone()),
         _ => bail!(
             "/v1/models advertised more than one model; use --model with one exact id: {}",
-            models.into_iter().collect::<Vec<_>>().join(", ")
+            models.join(", ")
         ),
     }
 }

@@ -7,28 +7,21 @@
 //! `rocm runtimes activate` and `rocm runtimes rollback` change which runtime
 //! the *next* launch uses. A server that is already running keeps serving on
 //! the runtime it started with, and this module is what lets the CLI say so
-//! from state rather than from a fixed note: it reads the live service records,
-//! classifies each against the runtime being activated, renders that as the
-//! service half of the activation report, and — behind `--restart-services
-//! --yes` — moves the stale ones onto the new runtime.
-//!
-//! Full domain extraction per `docs/architecture.md`: this file owns
-//! [`ServiceRuntimeState`], [`RuntimeServiceEntry`], [`FailedServiceRestart`],
-//! [`RuntimeServiceReconciliation`] and [`ServiceRuntimePin`]. `RuntimesCommand`
-//! stays in `main.rs` (part of the `Command`/`Cli` clap definition); `fn
-//! runtimes()` itself moved to `runtimes_cmd.rs` in Phase 6c (ROCMAI-89), which
-//! calls back into this file via `crate::runtime_services`.
+//! from the live service records rather than from a fixed note.
 
 use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
+use rocm_core::recovery_hint::with_try;
 use rocm_core::{AppPaths, ManagedServiceRecord};
 
-use crate::{
-    engine_manages_own_runtime, load_managed_service, load_managed_services,
-    managed_service_is_live, restart_internal_managed_service, runtime_manifest_for_selector,
-    therock,
-};
+use crate::engine_install_env::{engine_manages_own_runtime, runtime_manifest_for_selector};
+use crate::managed_service_status::{load_managed_services, managed_service_is_live};
+use crate::service_control::restart_internal_managed_service;
+use crate::service_hints::{self, ServiceRef};
+use crate::services_text::load_managed_service;
+use crate::shell_quote::shell_quote;
+use crate::therock;
 
 /// Where one live local server stands relative to the runtime being activated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +108,15 @@ pub(crate) struct RuntimeServiceReconciliation {
     /// on: a service left in `stale` by a failed attempt is not one that flag
     /// would move, because it was just tried.
     pub(crate) restart_attempted: bool,
+    /// Whether the runtime being activated is an adopted system SDK. It has no
+    /// Python environment, and every service in `stale` runs on an engine that
+    /// needs one (`ensure_engine_manifest_is_managed` in
+    /// `engine_install_env.rs` refuses such an engine there), so a restart onto
+    /// it would stop a working server and fail to start its replacement.
+    /// Set by the switch itself (`judge_restart_target` in `runtimes_cmd.rs`)
+    /// from the manifest it records, which can be newer than the one the servers
+    /// were checked against.
+    pub(crate) onto_system_sdk: bool,
 }
 
 /// Classify one record against the runtime key being activated.
@@ -285,8 +287,10 @@ pub(crate) fn render_runtime_service_reconciliation(
         for entry in &services.unconfirmed {
             let _ = writeln!(
                 output,
-                "    - {} status={} (check `rocm services logs {}` if it does not come up)",
-                entry.service_id, entry.status, entry.service_id
+                "    - {} status={} (check `{}` if it does not come up)",
+                entry.service_id,
+                entry.status,
+                service_hints::services_logs_hint(&entry.service_id)
             );
         }
     }
@@ -314,12 +318,22 @@ pub(crate) fn render_runtime_service_reconciliation(
     // is the one invocation that moves the servers without moving the runtime —
     // and `activate_runtime` leaves `previous_runtime_key` alone on that path,
     // so following this note keeps the rollback target the next line offers.
-    if !services.stale.is_empty() && !services.restart_attempted {
+    if services.stale.is_empty() || services.restart_attempted {
+        return output;
+    }
+    if services.onto_system_sdk {
+        let _ = writeln!(
+            output,
+            "  note: those keep serving on their recorded runtime; they cannot be moved to \
+             `{active_runtime_key}`, because a system ROCm SDK has no Python environment for \
+             their engine"
+        );
+    } else {
         let _ = writeln!(
             output,
             "  note: those keep serving on their recorded runtime until they are restarted; \
-             run `rocm runtimes activate {active_runtime_key} --restart-services --yes` to \
-             move them"
+             run `rocm runtimes activate {} --restart-services --yes` to move them",
+            shell_quote(active_runtime_key)
         );
     }
     output
@@ -334,9 +348,10 @@ pub(crate) fn ensure_service_restart_approved(
     command: &str,
 ) -> Result<()> {
     if restart_services && !yes {
-        bail!(
-            "restarting running local servers requires --yes.\n\nTry: rocm runtimes {command} --restart-services --yes"
-        );
+        bail!(with_try(
+            "restarting running local servers requires --yes.",
+            &format!("rocm runtimes {command} --restart-services --yes")
+        ));
     }
     Ok(())
 }
@@ -395,9 +410,9 @@ pub(crate) fn restart_stale_runtime_services(
 /// The service's record if it is still running, having failed to restart.
 ///
 /// A failed restart does NOT imply a stopped server:
-/// `restart_internal_managed_service` refuses a public bind with no endpoint key
-/// before it stops anything, and `restart_service_onto_runtime` can fail earlier
-/// still while rewriting the record. `load_managed_service` refreshes the record
+/// `restart_internal_managed_service` refuses a service that needs an endpoint
+/// key and has none before it stops anything, and `restart_service_onto_runtime`
+/// can fail earlier still while rewriting the record. `load_managed_service` refreshes the record
 /// against the real processes, so this is read from the world rather than
 /// inferred from how far the code got. A record that cannot be read back
 /// returns `None` here, and the report is a bi-state rather than a tri-state:
@@ -654,8 +669,9 @@ pub(crate) fn bail_on_failed_service_restarts(
     }
     let _ = write!(
         message,
-        " Check `rocm services logs <id>`, then `rocm services restart <id> --yes` once the cause \
-         is fixed."
+        " Check `{}`, then `{}` once the cause is fixed.",
+        service_hints::services_logs_hint(ServiceRef::Placeholder),
+        service_hints::service_action_hint("restart", ServiceRef::Placeholder)
     );
     bail!(message);
 }
@@ -684,6 +700,51 @@ mod tests {
     // loads the new runtime.
     // Mutation: rendering `unconfirmed` entries under the `services_restarted`
     // header, or not rendering them, fails these assertions.
+    // The two commands this report offers to be copied name a service id and a
+    // runtime key, so each must split back to exactly the argv it names.
+    // Mutation: interpolating either value bare fails this.
+    #[test]
+    fn the_report_commands_denote_the_argv_they_name() {
+        let awkward_id = "svc 'a' $b";
+        let awkward_key = "rt key;x";
+        let services = RuntimeServiceReconciliation {
+            stale: vec![RuntimeServiceEntry {
+                service_id: "svc-old".to_owned(),
+                engine: "vllm".to_owned(),
+                recorded_runtime: Some("rt-old".to_owned()),
+            }],
+            unconfirmed: vec![unconfirmed(awkward_id, "starting")],
+            ..RuntimeServiceReconciliation::default()
+        };
+
+        let rendered = render_runtime_service_reconciliation(&services, awkward_key);
+        let commands: Vec<Vec<String>> = rendered
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|command| shlex::split(command).expect("a copyable command must parse"))
+            .collect();
+
+        assert_eq!(
+            commands,
+            vec![
+                vec!["rocm", "services", "logs", awkward_id],
+                vec![
+                    "rocm",
+                    "runtimes",
+                    "activate",
+                    awkward_key,
+                    "--restart-services",
+                    "--yes"
+                ],
+            ]
+            .into_iter()
+            .map(|argv| argv.into_iter().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn a_restart_not_yet_serving_is_rendered_apart_from_a_confirmed_one() {
         let services = RuntimeServiceReconciliation {

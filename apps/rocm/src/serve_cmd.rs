@@ -2,493 +2,145 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm serve` command handler and engine-recipe overrides.
+//! `rocm serve` command handler.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change — the
-//! `dispatch()` call site stays byte-identical (`serve(ServeArgs { .. })`,
-//! re-imported via `use crate::serve_cmd::{ServeArgs, select_serve_engine, serve};`
-//! — `select_serve_engine` rides along for `assess_model_for_host`, not dispatch).
-//! `Cli` is not referenced from this file; `DevicePolicyArg` (part of the clap arg tree)
-//! is, via `use crate::DevicePolicyArg`.
+//! The engine-recipe overrides `serve()` applies to the launch hint live in
+//! `serve_recipe.rs`. The default `rocm serve` adds itself, vLLM's smaller
+//! memory reservation on a GPU that shares system memory, is *wanted* here (a
+//! fact about the host) but *decided* in `service_launch/launch_recipe.rs`, under
+//! the launch lock, from the services the launch transaction finds there.
 //!
-//! `collect_serve_notes` and `validate_pinned_gpu_index` stay in `main.rs`
-//! (no entanglement; a later pass can relocate them). The
-//! managed-service-spawning tail this file calls into — `start_managed_service`,
-//! `run_attached_service`, `resolve_endpoint_auth`,
-//! `ensure_public_bind_engine_supported`,
-//! `drop_orphaned_endpoint_key_on_already_running`, `print_managed_launch_plain`,
-//! `validate_bind_host`, `ensure_background_helper_running_quiet` — was relocated
-//! to `service_launch.rs` in ROCMAI-91 (Phase 6b), along with its test module;
-//! this file's `use` list below points there now instead of at the crate root.
-
-use std::fmt::Write as _;
+//! Ahead of the no-usable-GPU bail `serve()` runs a model-keyed reuse pre-gate
+//! (`reuse_pregate_opens`); the comment on that function says when it may probe.
+//!
+//! The interactive startup wait is split across modules: `serve_progress.rs`
+//! decides when the wait stops, and this file picks the policy
+//! (`ServeStartupPolicy::for_background_serve`), draws the view on the spinner,
+//! and starts supervision (`supervise_after_launch_error`) only after a stop
+//! that left the server running.
 
 use anyhow::{Result, bail};
 use rocm_core::{
-    AppPaths, ModelRecipeRecord, RocmCliConfig, default_engine_for_platform,
-    detect_host_gpu_summary, generate_service_id, preferred_serve_engine_for_host_gpu_summary,
-    resolve_model_recipe,
+    AppPaths, RocmCliConfig, detect_host_gfx_target, detect_host_gpu_summary, generate_service_id,
+    normalize_therock_family, resolve_model_recipe,
 };
 use rocm_engine_protocol::{
-    DevicePolicy, ENGINE_RECIPE_CONTRACT_VERSION, EngineMethod, EngineRecipeEndpointHint,
-    EngineRecipeHint, EngineRecipeUnsupportedCombinationHint, GpuSelection, ResolveModelRequest,
-    ResolveModelResponse,
+    DevicePolicy, EngineMethod, GpuSelection, ResolveModelRequest, ResolveModelResponse,
 };
 
 use crate::DevicePolicyArg;
 use crate::endpoint_keys;
-use crate::engines_cmd::{engine_manages_own_runtime, ensure_self_managed_engine_ready};
+use crate::engine_install_env::engine_manages_own_runtime;
+use crate::engine_ipc::engine_request;
+use crate::engine_runtime_select::{
+    EngineSelection, resolve_engine_selection, validate_engine_selection_runtime,
+};
+use crate::engines_cmd::ensure_self_managed_engine_ready;
+use crate::gpu_policy::{
+    GpuVramUsage, active_visibility_mask, detect_gpu_count, gpu_vram_usage,
+    host_gpu_shares_system_memory, parse_device_policy, parse_gpu_selection, pinned_index_bound,
+    select_gpu_indices_under_launch_lock, serve_gpu_low_memory_warning, validate_pinned_gpu_index,
+    write_unchecked_index_warning,
+};
+use crate::managed_service_status::{find_live_managed_service, live_managed_services_for_model};
+use crate::serve_aim::{aim_board_note, aim_engine_record, aim_gpu_preflight, ensure_aim_hf_token};
+use crate::serve_device_probe::serve_device_after_launch;
+use crate::serve_engine_select::{
+    model_recipe_supports_engine, select_serve_engine, serve_engine_selection_line,
+    serve_model_ref_for_engine,
+};
+use crate::serve_port;
+use crate::serve_progress::{self, ServeStartupView};
+use crate::serve_recipe::{
+    ServeGenerationDefaults, engine_env_ignored_note, engine_recipe_enables_tool_choice,
+    engine_recipe_with_extra_env, engine_recipe_with_generation_defaults,
+    engine_recipe_with_gpu_memory_utilization_override, engine_recipe_with_tool_call_override,
+    launch_reservation, parse_gpu_memory_utilization, print_shared_memory_default_note,
+    protocol_engine_recipe_hint, render_serve_engine_recipe_lines, shared_memory_default_can_apply,
+    shared_memory_default_note,
+};
 use crate::serve_summary;
+use crate::service_control::run_internal_sandbox_tool;
 use crate::service_launch::{
-    drop_orphaned_endpoint_key_on_already_running, ensure_background_helper_running_quiet,
-    ensure_public_bind_engine_supported, print_managed_launch_plain, resolve_endpoint_auth,
-    run_attached_service, start_managed_service, validate_bind_host,
+    RequestedRecipe, drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
+    ensure_background_helper_running_quiet, ensure_public_bind_engine_supported,
+    no_usable_gpu_refusal, print_managed_launch_plain, resolve_endpoint_auth, run_attached_service,
+    scripted_managed_engine_startup_failure, start_managed_service, validate_bind_host,
+    wait_begin_client_config,
 };
 use crate::{
-    cli_progress, collect_serve_notes, detect_gpu_count, device_policy_name, engine_request,
-    gpu_vram_usage, parse_device_policy, parse_gpu_selection, resolve_engine_selection,
-    select_gpu_indices_under_launch_lock, serve_gpu_low_memory_warning,
-    validate_engine_selection_runtime, validate_pinned_gpu_index,
+    GatedEngineAction, SandboxToolArg, cli_progress, device_policy_name,
+    ensure_engine_allowed_on_os, ensure_engine_allowed_on_platform,
 };
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct ServeEngineSelection {
-    pub(crate) engine: String,
-    pub(crate) source: &'static str,
-}
-
-pub(crate) fn select_serve_engine(
-    explicit_engine: Option<&str>,
-    configured_default: Option<&str>,
-    recipe: Option<&ModelRecipeRecord>,
-    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
-) -> ServeEngineSelection {
-    if let Some(engine) = explicit_engine.filter(|value| !value.trim().is_empty()) {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "explicit --engine",
-        };
-    }
-
-    if let Some(engine) = configured_default.filter(|value| !value.trim().is_empty()) {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "configured default_engine",
-        };
-    }
-
-    if let Some(engine) = host_gpu_summary.and_then(preferred_serve_engine_for_host_gpu_summary) {
-        // Only honor the GPU preference when the model's recipe can actually run on
-        // that engine. A recipe that exists but does not support the preferred engine
-        // (for example a GGUF model that only Lemonade can serve) must fall through to
-        // its own preferred engine instead of being forced onto an incompatible engine.
-        let recipe_supports_preferred =
-            recipe.is_none_or(|recipe| model_recipe_supports_engine(recipe, engine));
-        if recipe_supports_preferred {
-            return ServeEngineSelection {
-                engine: engine.to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            };
-        }
-    }
-
-    if let Some(engine) = recipe
-        .and_then(|recipe| recipe.preferred_engines.first())
-        .filter(|value| !value.trim().is_empty())
-    {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-        };
-    }
-
-    ServeEngineSelection {
-        engine: default_engine_for_platform().to_owned(),
-        source: "platform default",
-    }
-}
-
-fn model_recipe_supports_engine(recipe: &ModelRecipeRecord, engine: &str) -> bool {
-    recipe
-        .preferred_engines
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(engine))
-        || recipe
-            .engine_recipes
-            .iter()
-            .any(|candidate| candidate.engine.eq_ignore_ascii_case(engine))
-}
-
-fn serve_model_ref_for_engine(
-    model: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    selected_engine: &str,
-) -> String {
-    let Some(recipe) =
-        recipe.filter(|recipe| model_recipe_supports_engine(recipe, selected_engine))
-    else {
-        return model.to_owned();
-    };
-    if let Some(override_id) = recipe
-        .engine_recipes
-        .iter()
-        .find(|engine_recipe| engine_recipe.engine.eq_ignore_ascii_case(selected_engine))
-        .and_then(|engine_recipe| engine_recipe.model_id_override.as_deref())
-        .filter(|value| !value.trim().is_empty())
-    {
-        return override_id.to_owned();
-    }
-    recipe.canonical_model_id.clone()
-}
-
-fn serve_engine_selection_line(selection: &ServeEngineSelection) -> String {
-    format!("  engine_selection: {}", selection.source)
-}
-
-fn render_serve_engine_recipe_lines(engine_recipe: &EngineRecipeHint) -> String {
-    let mut output = String::new();
-    let _ = writeln!(
-        output,
-        "  engine_recipe_contract: {}",
-        engine_recipe.contract_version
-    );
-    let _ = writeln!(
-        output,
-        "  engine_recipe_policy: selected-engine required_flags are applied at launch; parser/endpoint metadata is forwarded to the adapter"
-    );
-    let _ = writeln!(output, "  engine_recipe_engine: {}", engine_recipe.engine);
-    if !engine_recipe.required_flags.is_empty() {
-        let _ = writeln!(
-            output,
-            "  engine_recipe_required_flags: {}",
-            engine_recipe.required_flags.join(" ")
-        );
-    }
-    output
-}
-
-fn protocol_engine_recipe_hint(
-    recipe: &ModelRecipeRecord,
-    engine: &str,
-) -> Option<EngineRecipeHint> {
-    recipe
-        .engine_recipes
-        .iter()
-        .find(|engine_recipe| engine_recipe.engine == engine)
-        .map(|engine_recipe| EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: engine_recipe.engine.clone(),
-            required_flags: engine_recipe.required_flags.clone(),
-            parser_settings: engine_recipe.parser_settings.clone(),
-            preferred_endpoint: engine_recipe.preferred_endpoint.as_ref().map(|endpoint| {
-                EngineRecipeEndpointHint {
-                    endpoint_mode: endpoint.endpoint_mode.clone(),
-                    settings: endpoint.settings.clone(),
-                }
-            }),
-            unsupported_combinations: engine_recipe
-                .unsupported_combinations
-                .iter()
-                .map(|combination| EngineRecipeUnsupportedCombinationHint {
-                    combination: combination.combination.clone(),
-                    reason: combination.reason.clone(),
-                })
-                .collect(),
-            notes: engine_recipe.notes.clone(),
-        })
-}
-
-/// Applies an explicit `--tool-call-parser` override to a vLLM engine recipe hint.
+/// Whether the reuse pre-gate may run its engine/runtime probe.
 ///
-/// The TUI chat tab always attaches tool definitions to non-streaming chat
-/// requests (`tool_choice: "auto"`). vLLM rejects those with HTTP 400 unless it was
-/// started with `--enable-auto-tool-choice` *and* a matching `--tool-call-parser`.
-/// The correct parser is model-specific and vLLM does not auto-detect it, so it is
-/// never guessed from the model ref: it comes either from authored catalog recipe
-/// metadata (already carried in `required_flags`) or from the explicit
-/// `--tool-call-parser` serve flag, which this applies.
+/// The pre-gate exists for exactly one purpose: to answer the no-usable-GPU
+/// bail in `serve()`. Everything it does has a side effect that must not
+/// precede that bail — a runtime-registry write, a self-managed engine install,
+/// a `ResolveModel` round-trip — and the only consumer of its answer
+/// (`reuse_existing`) is a term of that bail's condition. So it must not open
+/// any wider than the bail's own host precondition: under a GPU-required
+/// policy, on a host the probe *authoritatively* reports as having no usable
+/// AMD GPU.
 ///
-/// Only vLLM is affected. When an override is supplied it wins over any
-/// recipe-authored parser (a single `--tool-call-parser`, no duplication) and a
-/// minimal hint is synthesized when none exists (arbitrary HF repos, or a catalog
-/// model forced onto a non-preferred engine). With no override the hint passes
-/// through unchanged.
-fn engine_recipe_with_tool_call_override(
-    engine: &str,
-    hint: Option<EngineRecipeHint>,
-    tool_call_parser: Option<&str>,
-) -> Option<EngineRecipeHint> {
-    if !engine.eq_ignore_ascii_case("vllm") {
-        return hint;
-    }
-    let Some(parser) = tool_call_parser
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return hint;
-    };
-    let mut hint = hint.unwrap_or_else(|| EngineRecipeHint {
-        contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-        engine: engine.to_owned(),
-        ..EngineRecipeHint::default()
-    });
-    set_vllm_tool_call_parser(&mut hint.required_flags, parser);
-    Some(hint)
-}
-
-/// Sampling defaults a `rocm serve` invocation can push into a vLLM launch.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct ServeGenerationDefaults {
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    max_tokens: Option<u32>,
-}
-
-impl ServeGenerationDefaults {
-    const fn is_empty(&self) -> bool {
-        self.temperature.is_none() && self.top_p.is_none() && self.max_tokens.is_none()
-    }
-}
-
-/// Applies `rocm serve` generation defaults (`--temperature`/`--top-p`/`--max-tokens`)
-/// to the selected engine's launch recipe.
+/// Not "exactly when the bail fires", and the difference is only in test-hook
+/// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
+/// `serve()`: the scripted Lemonade backend failure, backend install against a
+/// stand-in server, or free-space override; the scripted stand-in engine
+/// (`ROCM_E2E_SCRIPTED_ENGINE`), which dies or is stopped after its startup window;
+/// the simulated OOM launch; the stand-in engine that exits during startup; and the
+/// managed engine made to die during startup
+/// (`scripted_managed_engine_startup_failure`). Each is compiled in only with a
+/// test feature and armed by an environment variable.
+/// Under any of them the gate can open while the bail cannot fire. That is
+/// deliberate — the hook stands in for the GPU the lane does not have, so the
+/// reuse path it exercises must still behave as it would on a real GPU-less
+/// host — and it costs nothing in a shipped binary, where none of the terms can
+/// be true.
 ///
-/// vLLM `serve` has no raw `--temperature`/`--top-p` flags; `--override-generation-config`
-/// is the supported way to set server-wide sampling defaults, so `--max-tokens` is
-/// mapped onto vLLM's `max_new_tokens` output cap. Only supplied values are written,
-/// and any values already carried by an authored recipe's
-/// `--override-generation-config` are preserved (the CLI-supplied keys win).
+/// `host_has_no_usable_gpu` is therefore the bail's own predicate, computed once
+/// by the caller and handed to both, so the two cannot drift apart. They did:
+/// keying the gate on the live-service check alone pulled all of that work ahead
+/// of `validate_pinned_gpu_index` on every host where a live service's model
+/// name happened to overlap — including hosts with a perfectly good GPU, where
+/// the bail can never fire and reuse therefore buys nothing. #267 (`945d81b`)
+/// put `--gpu` validation first deliberately, so an out-of-range ordinal gets a
+/// GPU-specific refusal rather than whatever unrelated runtime error the
+/// resolution happens to raise first.
 ///
-/// Lemonade's llama.cpp backend accepts the equivalent `--temperature`, `--top-p`,
-/// and `--n-predict` launch flags. A minimal hint is synthesized when none exists.
-/// With no defaults supplied the hint passes through unchanged.
-fn engine_recipe_with_generation_defaults(
-    engine: &str,
-    hint: Option<EngineRecipeHint>,
-    defaults: ServeGenerationDefaults,
-) -> Result<Option<EngineRecipeHint>> {
-    if defaults.is_empty() {
-        return Ok(hint);
-    }
-    let mut hint = hint.unwrap_or_else(|| EngineRecipeHint {
-        contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-        engine: engine.to_owned(),
-        ..EngineRecipeHint::default()
-    });
-    if engine.eq_ignore_ascii_case("vllm") {
-        let mut overrides = serde_json::Map::new();
-        if let Some(temperature) = defaults.temperature {
-            overrides.insert("temperature".to_owned(), serde_json::json!(temperature));
-        }
-        if let Some(top_p) = defaults.top_p {
-            overrides.insert("top_p".to_owned(), serde_json::json!(top_p));
-        }
-        if let Some(max_tokens) = defaults.max_tokens {
-            overrides.insert("max_new_tokens".to_owned(), serde_json::json!(max_tokens));
-        }
-        set_vllm_override_generation_config(&mut hint.required_flags, &overrides);
-    } else if engine.eq_ignore_ascii_case("lemonade") {
-        set_lemonade_generation_defaults(&mut hint.required_flags, defaults);
-    } else {
-        bail!(
-            "generation defaults are not supported by engine `{engine}`; omit --temperature/--top-p/--max-tokens or select vllm/lemonade"
-        );
-    }
-    Ok(Some(hint))
-}
-
-fn set_lemonade_generation_defaults(flags: &mut Vec<String>, defaults: ServeGenerationDefaults) {
-    // Only touch a flag pair when the caller actually supplied that control —
-    // an unset field must leave any authored recipe value in place rather than
-    // deleting it, mirroring the vLLM merge semantics in
-    // `set_vllm_override_generation_config`.
-    for (name, value) in [
-        (
-            "--temperature",
-            defaults.temperature.map(|value| value.to_string()),
-        ),
-        ("--top-p", defaults.top_p.map(|value| value.to_string())),
-        (
-            "--n-predict",
-            defaults.max_tokens.map(|value| value.to_string()),
-        ),
-    ] {
-        let Some(value) = value else {
-            continue;
-        };
-        let mut rewritten = Vec::with_capacity(flags.len() + 2);
-        let mut skip_value = false;
-        for flag in std::mem::take(flags) {
-            if skip_value {
-                skip_value = false;
-                continue;
-            }
-            if flag == name {
-                skip_value = true;
-            } else {
-                rewritten.push(flag);
-            }
-        }
-        rewritten.extend([name.to_owned(), value]);
-        *flags = rewritten;
-    }
-}
-
-/// Rewrites `flags` so vLLM's `--override-generation-config` carries exactly one
-/// merged JSON object: any existing `--override-generation-config <value>` pair is
-/// removed, its keys are used as a base, and `overrides` are layered on top (CLI
-/// values win). Emits a single flag pair with the merged, stably-ordered config.
-fn set_vllm_override_generation_config(
-    flags: &mut Vec<String>,
-    overrides: &serde_json::Map<String, serde_json::Value>,
-) {
-    let existing = std::mem::take(flags);
-    let mut rewritten: Vec<String> = Vec::with_capacity(existing.len() + 2);
-    let mut merged = serde_json::Map::new();
-    let mut take_value = false;
-    for flag in existing {
-        if take_value {
-            take_value = false;
-            if let Ok(serde_json::Value::Object(existing_config)) =
-                serde_json::from_str::<serde_json::Value>(&flag)
-            {
-                for (key, value) in existing_config {
-                    merged.insert(key, value);
-                }
-            } else {
-                eprintln!(
-                    "warning: existing --override-generation-config value is not valid JSON; discarding it"
-                );
-            }
-            continue;
-        }
-        if flag == "--override-generation-config" {
-            take_value = true;
-            continue;
-        }
-        rewritten.push(flag);
-    }
-    for (key, value) in overrides {
-        merged.insert(key.clone(), value.clone());
-    }
-    rewritten.push("--override-generation-config".to_owned());
-    rewritten.push(serde_json::Value::Object(merged).to_string());
-    *flags = rewritten;
-}
-
-/// Rewrites `flags` so vLLM tool calling uses exactly `parser`: drops any existing
-/// `--tool-call-parser <value>` pair, ensures `--enable-auto-tool-choice` is
-/// present, then appends the new parser flag.
-fn set_vllm_tool_call_parser(flags: &mut Vec<String>, parser: &str) {
-    let existing = std::mem::take(flags);
-    let mut rewritten: Vec<String> = Vec::with_capacity(existing.len() + 3);
-    let mut skip_value = false;
-    for flag in existing {
-        if skip_value {
-            // Drop the value that followed the removed `--tool-call-parser`.
-            skip_value = false;
-            continue;
-        }
-        if flag == "--tool-call-parser" {
-            skip_value = true;
-            continue;
-        }
-        rewritten.push(flag);
-    }
-    if !rewritten
-        .iter()
-        .any(|flag| flag == "--enable-auto-tool-choice")
-    {
-        rewritten.push("--enable-auto-tool-choice".to_owned());
-    }
-    rewritten.push("--tool-call-parser".to_owned());
-    rewritten.push(parser.to_owned());
-    *flags = rewritten;
-}
-
-/// Applies an explicit `--gpu-memory-utilization` to the vLLM engine recipe.
+/// `live_services_for_model` is taken as a closure, not a value, because it is
+/// not free either: it goes through `load_managed_services`, which refreshes
+/// liveness and can cost a probe and a `record.write()` per live record. On a
+/// host with a GPU that cost is not paid at all.
 ///
-/// rocm-cli intentionally ships no default for this: vLLM sizes its KV cache as
-/// a fraction of the device's TOTAL VRAM, and any number rocm-cli picked would
-/// silently override upstream's and drift from it. So the flag is passed through
-/// only when the user asked for one, via `required_flags` (the same channel the
-/// `--tool-call-parser` override uses — no protocol change needed).
+/// It yields the refreshed records rather than a `bool` so the caller's
+/// canonical-id lookup can run over them instead of repeating the scan; see
+/// [`live_managed_services_for_model`].
+fn reuse_pregate_opens<T>(
+    cpu_only: bool,
+    host_has_no_usable_gpu: bool,
+    live_services_for_model: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    (!cpu_only && host_has_no_usable_gpu)
+        .then(live_services_for_model)
+        .flatten()
+}
+
+/// The no-usable-GPU bail's host precondition, read from the visibility-resolved
+/// set of usable AMD GPU ordinals.
 ///
-/// Only vLLM is affected. An explicit value wins over any recipe-authored one,
-/// and a minimal hint is synthesized when none exists.
-fn engine_recipe_with_gpu_memory_utilization_override(
-    engine: &str,
-    hint: Option<EngineRecipeHint>,
-    gpu_memory_utilization: Option<f64>,
-) -> Option<EngineRecipeHint> {
-    if !engine.eq_ignore_ascii_case("vllm") {
-        return hint;
-    }
-    let Some(value) = gpu_memory_utilization else {
-        return hint;
-    };
-    let mut hint = hint.unwrap_or_else(|| EngineRecipeHint {
-        contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-        engine: engine.to_owned(),
-        ..EngineRecipeHint::default()
-    });
-    set_vllm_gpu_memory_utilization(&mut hint.required_flags, value);
-    Some(hint)
-}
-
-/// Rewrites `flags` so vLLM receives exactly one `--gpu-memory-utilization
-/// <value>` pair: drops any existing pair, then appends the new one.
-fn set_vllm_gpu_memory_utilization(flags: &mut Vec<String>, value: f64) {
-    let existing = std::mem::take(flags);
-    let mut rewritten: Vec<String> = Vec::with_capacity(existing.len() + 2);
-    let mut skip_value = false;
-    for flag in existing {
-        if skip_value {
-            // Drop the value that followed the removed flag.
-            skip_value = false;
-            continue;
-        }
-        if flag == "--gpu-memory-utilization" {
-            skip_value = true;
-            continue;
-        }
-        rewritten.push(flag);
-    }
-    rewritten.push("--gpu-memory-utilization".to_owned());
-    rewritten.push(format!("{value}"));
-    *flags = rewritten;
-}
-
-/// Parse `rocm serve --gpu-memory-utilization`. Unlike the env-var overrides
-/// elsewhere in this file, an explicit CLI value is never silently ignored: a
-/// user who types a bad fraction is told so.
-fn parse_gpu_memory_utilization(value: Option<&str>) -> Result<Option<f64>> {
-    let Some(raw) = value else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    let parsed: f64 = trimmed.parse().map_err(|_| {
-        anyhow::anyhow!(
-            "--gpu-memory-utilization expects a fraction greater than 0 and at most 1 \
-             (e.g. 0.5); got `{trimmed}`"
-        )
-    })?;
-    if !parsed.is_finite() || parsed <= 0.0 || parsed > 1.0 {
-        bail!(
-            "--gpu-memory-utilization must be greater than 0 and at most 1 (a fraction of \
-             the GPU's TOTAL VRAM, e.g. 0.5); got `{trimmed}`"
-        );
-    }
-    Ok(Some(parsed))
-}
-
-/// Whether the resolved engine recipe launches vLLM with tool calling enabled.
-fn engine_recipe_enables_tool_choice(hint: Option<&EngineRecipeHint>) -> bool {
-    hint.is_some_and(|hint| {
-        hint.required_flags
-            .iter()
-            .any(|flag| flag == "--enable-auto-tool-choice")
-    })
+/// A named function rather than an inline expression because three things have
+/// to answer it identically: the bail, the reuse pre-gate whose only product is
+/// a term of that bail, and the unit test that pins the pre-gate. The test used
+/// to spell the expression out a second time, so changing the real one left it
+/// green and only serve-31 — on a self-hosted GPU lane — could notice.
+///
+/// `None` is "could not probe on this platform", not "no GPU", and stays
+/// permissive; only an authoritative empty set is "no usable GPU". See the call
+/// site in [`serve`] for what answers `None`.
+const fn host_has_no_usable_gpu(visible: Option<&[u32]>) -> bool {
+    matches!(visible, Some([]))
 }
 
 /// Parsed `rocm serve` arguments. Grouped into a struct to keep the dispatcher
@@ -501,9 +153,10 @@ pub(crate) struct ServeArgs {
     pub(crate) runtime_id: Option<String>,
     pub(crate) env_id: Option<String>,
     pub(crate) host: String,
-    pub(crate) port: u16,
+    pub(crate) port: Option<u16>,
     pub(crate) foreground: bool,
     pub(crate) managed: bool,
+    pub(crate) wait: bool,
     pub(crate) verbose: bool,
     pub(crate) no_smoke_test: bool,
     pub(crate) allow_public_bind: bool,
@@ -514,6 +167,7 @@ pub(crate) struct ServeArgs {
     pub(crate) top_p: Option<f32>,
     pub(crate) max_tokens: Option<u32>,
     pub(crate) api_key: Option<String>,
+    pub(crate) engine_env: Vec<String>,
 }
 
 pub(crate) fn serve(args: ServeArgs) -> Result<()> {
@@ -528,6 +182,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         port,
         foreground,
         managed,
+        wait,
         verbose,
         no_smoke_test,
         allow_public_bind,
@@ -538,9 +193,12 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         top_p,
         max_tokens,
         api_key,
+        engine_env,
     } = args;
+    let port_request = serve_port::PortRequest::from_flag(port);
     let _ = managed; // background is now the default; --managed is accepted as an explicit synonym.
     validate_bind_host(&host, allow_public_bind)?;
+    serve_port::validate_port_request(&host, port_request)?;
     // Loopback stays credential-free; a public bind must be authenticated. Resolve
     // (or generate) the endpoint key now so every downstream path — engine spawn,
     // readiness probe, smoke test, and the client-config we print — shares one value.
@@ -556,7 +214,8 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     let mut config = RocmCliConfig::load(&paths)?;
     // Host GPU detection can involve sysfs/WSL probing, so only run it when engine
     // selection would actually consult it: no explicit `--engine` and no non-empty
-    // configured `default_engine`.
+    // configured `default_engine`. With an engine named, `host_gpu_shares_system_memory`
+    // below detects the gfx target itself, and only for vLLM with no memory value set.
     let host_gpu_summary = if engine
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty())
@@ -577,6 +236,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         host_gpu_summary.as_ref(),
     );
     let selected_engine = serve_engine.engine.clone();
+    // Before runtime resolution and any launch: an engine the platform gate rules
+    // out (vLLM on native Windows) must not reach a "no active runtime" error or
+    // a background server that dies with no output.
+    ensure_engine_allowed_on_os(&selected_engine, GatedEngineAction::Serve)?;
     // Fail closed: a public bind must be authenticated, but Windows managed
     // Lemonade cannot receive the key (see `ensure_public_bind_engine_supported`),
     // so refuse rather than launch an open public server.
@@ -587,6 +250,43 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         .as_ref()
         .filter(|recipe| model_recipe_supports_engine(recipe, &selected_engine))
         .and_then(|recipe| protocol_engine_recipe_hint(recipe, &selected_engine));
+    let device_policy = parse_device_policy(device.as_ref().map(|policy| policy.as_policy_str()))?;
+    // CPU-only serving never pins a GPU, so skip GPU resolution entirely and
+    // surface the explicit `--gpu` as ignored rather than printing a device the
+    // server will not use.
+    //
+    // Always `false` today, and kept anyway: `parse_device_policy` rejects
+    // `cpu`/`cpu_only` outright (pinned by
+    // `parse_device_policy_defaults_to_gpu_required_without_cpu_fallback`), so
+    // the only policy that reaches here is `GpuRequired`. The term is what makes
+    // every `!cpu_only` guard below read as a guard on the *policy* rather than
+    // on a constant, so admitting the policy later cannot silently turn CPU-only
+    // serving into GPU pre-flight failures. It is not evidence that the CPU path
+    // is exercised; nothing in the suite can reach it.
+    let cpu_only = matches!(device_policy, DevicePolicy::CpuOnly);
+    // The token needs nothing from the GPU, so it is checked first: a gated model
+    // is refused for its missing token on any host, not only on one whose GPU the
+    // image supports. Only `--engine-env` can supply it, so a hint built from
+    // that alone is enough; the real hint below still gets the same env applied
+    // after the catalog's profile pin, which is what lets the flag override it.
+    ensure_aim_hf_token(
+        &selected_engine,
+        shared_recipe.as_ref(),
+        engine_recipe_with_extra_env(&selected_engine, None, &engine_env)?.as_ref(),
+        |key| std::env::var(key).ok(),
+    )?;
+    let recipe_hint = aim_gpu_preflight(
+        &selected_engine,
+        &model,
+        shared_recipe.as_ref(),
+        recipe_hint,
+        cpu_only,
+        || {
+            detect_host_gfx_target()
+                .as_deref()
+                .and_then(normalize_therock_family)
+        },
+    )?;
     // vLLM rejects the TUI chat tab's tool-bearing requests with HTTP 400 unless it
     // is launched with `--enable-auto-tool-choice`/`--tool-call-parser`. The parser
     // is model-specific and vLLM does not auto-detect it, so it is never guessed: it
@@ -626,6 +326,27 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         engine_recipe,
         generation_defaults,
     )?;
+    let engine_recipe = engine_recipe_with_extra_env(&selected_engine, engine_recipe, &engine_env)?;
+    let aim_gpu_name = aim_engine_record(&selected_engine, shared_recipe.as_ref())
+        .filter(|record| !record.profile_ids.is_empty())
+        .and_then(|_| {
+            host_gpu_summary
+                .clone()
+                .unwrap_or_else(|| detect_host_gpu_summary(Some(&paths)))
+                .name
+        });
+    let engine_env_notes: Vec<String> = [
+        engine_env_ignored_note(&selected_engine, &engine_env),
+        aim_board_note(
+            &selected_engine,
+            shared_recipe.as_ref(),
+            aim_gpu_name.as_deref(),
+            engine_recipe.as_ref(),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let tool_call_note = if tool_call_parser.is_some() && !engine_serves_vllm {
         Some(format!(
             "note: --tool-call-parser applies only to vLLM; ignored for engine '{selected_engine}'"
@@ -637,12 +358,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     } else {
         None
     };
-    let device_policy = parse_device_policy(device.as_ref().map(|policy| policy.as_policy_str()))?;
     let gpu_selection = parse_gpu_selection(gpu.as_deref())?;
-    // CPU-only serving never pins a GPU, so skip GPU resolution entirely and
-    // surface the explicit `--gpu` as ignored rather than printing a device the
-    // server will not use.
-    let cpu_only = matches!(device_policy, DevicePolicy::CpuOnly);
     // AMD GPU ordinals still usable after the active visibility mask
     // (`HIP_VISIBLE_DEVICES`, then `ROCR_VISIBLE_DEVICES`) is applied, in HIP
     // ordinal space — the space `--gpu` is validated and exported through. A
@@ -661,41 +377,254 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     } else {
         rocm_core::usable_amd_gpu_indices()
     };
-    // Fail fast under a GPU-required policy when the host has no usable AMD GPU,
-    // BEFORE preparing or launching any engine (no wasted engine download, and an
-    // actionable message instead of a late engine crash). The engine enforces the
-    // same rule as a backstop. Skipped for cpu_only; permissive when availability
-    // cannot be probed on this platform (probe returns `None`). The E2E-only
-    // backend-failure scenario bypasses this host precondition so the black-box
-    // test reaches Lemonade's backend boundary without real GPU hardware.
-    let scripted_backend_failure = cfg!(feature = "e2e-test-hooks")
-        && (std::env::var_os("ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE").is_some()
-            || crate::service_launch::foreground_backend_fixture_dir().is_some());
-    if !cpu_only
-        && !scripted_backend_failure
-        && let Some(usable) = visible_gpu_indices.as_deref()
-        && usable.is_empty()
-    {
-        bail!(
-            "no usable AMD GPU detected; `rocm serve` requires a GPU under the {policy} \
-             policy and does not fall back to CPU. Check the driver with `rocm examine`, \
-             confirm /dev/kfd is present, and ensure HIP_VISIBLE_DEVICES / \
-             ROCR_VISIBLE_DEVICES are not masking every device.",
-            policy = device_policy_name(&device_policy)
-        );
+    // The no-usable-GPU bail's host predicate, computed once here because two
+    // things depend on it and they must not disagree: the bail itself, and the
+    // reuse pre-gate below whose only product is a term of that bail. `None` is
+    // "could not probe on this platform", not "no GPU", so it does not open
+    // either one.
+    let host_has_no_usable_gpu = host_has_no_usable_gpu(visible_gpu_indices.as_deref());
+    // Whether vLLM's smaller memory reservation may be added to this request: the
+    // host's GPU shares system memory and nothing chose a reservation. Only the
+    // part that does not change while the launch waits is decided here; whether a
+    // running server makes the default unwanted is settled under the launch lock,
+    // from the services the transaction reads there (`service_launch::launch_recipe`).
+    // The cheap request check goes first, so a request the default cannot apply to
+    // probes nothing.
+    let shared_memory_default_wanted =
+        shared_memory_default_can_apply(&selected_engine, engine_recipe.as_ref())
+            && host_gpu_shares_system_memory(
+                host_gpu_summary.as_ref(),
+                visible_gpu_indices.as_deref(),
+            );
+    // Reusing an already-running managed service launches nothing and pins no
+    // GPU, so it must bypass the GPU-required pre-flight below — the reused
+    // service was already vetted at its own launch, and this invocation does no
+    // GPU work. Detect that here, but only when a live managed service that
+    // plausibly serves *this* model already exists, and when the model ref can be
+    // canonicalized (a runtime/env is available, or the engine manages its own).
+    // Without a runtime we cannot resolve, so we fall through and the pre-flight
+    // refuses the no-GPU / no-runtime case with its usual message.
+    //
+    // The whole block is gated on `host_has_no_usable_gpu` — the bail's own
+    // predicate, computed once above and handed to `reuse_pregate_opens` — so on
+    // a host that has a GPU nothing here runs at all and `--gpu` validation
+    // keeps the position #267 gave it. The live-service check is passed as a
+    // closure for the same reason: it is decided from the managed-service
+    // records alone, with no engine round-trip and no install, but it is not
+    // literally record reads and nothing else — `load_managed_services`
+    // refreshes liveness first, so each live record can cost a probe and a
+    // `record.write()`. The bail below is where that full cost is stated, and it
+    // is the qualified claim, not this one. Everything these conditions guard
+    // has side effects that must not precede the bail —
+    //
+    //   - the pre-gate matches on the model, not just the engine, because the
+    //     probe body is real engine work (a `ResolveModel` round-trip, and for a
+    //     self-managing engine an `ensure_self_managed_engine_ready` that can
+    //     print "Preparing <engine> for GPU serving..." and install). Gating on
+    //     the engine alone let a live service for an *unrelated* model — one this
+    //     invocation can never reuse — drag that work ahead of the no-usable-GPU
+    //     bail on a GPU-less host.
+    //
+    //   - resolving the engine/runtime selection is not free either.
+    //     `validate_engine_selection_runtime` takes `single_ready_runtime_key`
+    //     whenever neither `--runtime-id` nor `--env-id` is given (the default
+    //     path), and that calls `recover_setup_runtime_registration`, which can
+    //     `fs::create_dir_all` + `fs::write` a runtime registry manifest and can
+    //     fail with an unrelated runtime-manifest error. So it stays *inside*
+    //     this block, behind the record-only check, and is computed below the
+    //     bail on every other path.
+    let mut resolved_selection: Option<EngineSelection> = None;
+    let mut resolved_model: Option<ResolveModelResponse> = None;
+    let mut reuse_existing = false;
+    if let Some(live_records) = reuse_pregate_opens(cpu_only, host_has_no_usable_gpu, || {
+        live_managed_services_for_model(&paths, &selected_engine, &engine_model_ref)
+    }) {
+        let selection = validate_engine_selection_runtime(
+            &paths,
+            &selected_engine,
+            resolve_engine_selection(
+                &config,
+                &selected_engine,
+                runtime_id.as_deref(),
+                env_id.as_deref(),
+            ),
+        )?;
+        let can_resolve_model = selection.runtime_id.is_some()
+            || selection.env_id.is_some()
+            || engine_manages_own_runtime(&selected_engine);
+        if can_resolve_model {
+            // Not under the scripted startup death, as for the same call below:
+            // that scenario asserts the launch, and a real runtime download is
+            // exactly what its ungated lane cannot do.
+            if engine_manages_own_runtime(&selected_engine)
+                && !scripted_managed_engine_startup_failure()
+            {
+                ensure_self_managed_engine_ready(&paths, &mut config, &selected_engine)?;
+            }
+            let probe = engine_request::<_, ResolveModelResponse>(
+                Some(&paths),
+                &selected_engine,
+                EngineMethod::ResolveModel,
+                &ResolveModelRequest {
+                    model_ref: engine_model_ref.clone(),
+                    runtime_id: selection.runtime_id.clone(),
+                    device_policy: Some(device_policy.clone()),
+                    recipe_override: None,
+                    engine_recipe: engine_recipe.clone(),
+                },
+            )?;
+            // Liveness + engine + canonical id says a service *matches*; it does
+            // not say this invocation can reuse it. `spawn_managed_engine_child`
+            // still refuses on a recipe mismatch or an unmet `--require-api-key`,
+            // so deciding the bypass on the weaker test sent the user to a dead
+            // end: on a GPU-less host the refusal was skipped, the spawn told
+            // them to stop the running server and re-run, and the re-run — with
+            // nothing left to reuse — hit the no-GPU refusal. The advice named a
+            // command that could not clear the condition.
+            //
+            // Every argument here is load-bearing, and each has a scenario that
+            // fails if it is dropped: serve-30 for `require_api_key`, serve-32
+            // for the requested recipe. The device policy cannot be dropped
+            // at all — the predicate takes it by value, so passing nothing is a
+            // compile error (see `managed_service_reuse_refusal`). A `cpu_only`
+            // service must not buy a `gpu_required` serve a bypass of the bail.
+            let recipes =
+                RequestedRecipe::new(engine_recipe.as_ref(), shared_memory_default_wanted)
+                    .encode(&selected_engine)?;
+            // Over the records the pre-gate already loaded and liveness-refreshed,
+            // not a second scan of the same directory.
+            reuse_existing = find_live_managed_service(
+                &live_records,
+                &selected_engine,
+                &probe.canonical_model_id,
+            )
+            .is_some_and(|existing| {
+                recipes
+                    .for_reuse(existing, require_api_key, &device_policy)
+                    .is_ok()
+            });
+            resolved_model = Some(probe);
+        }
+        resolved_selection = Some(selection);
     }
+    // Fail fast under a GPU-required policy when the host has no usable AMD GPU,
+    // before preparing or launching any engine for *this* model (no wasted engine
+    // download, and an actionable message instead of a late engine crash). The
+    // engine enforces the same rule as a backstop.
+    //
+    // The precise contract, since the reuse detection above is the one thing that
+    // can precede this bail: everything with a side effect — the runtime-selection
+    // resolution (which can write a runtime registry manifest), the `ResolveModel`
+    // round-trip, and any self-managed engine install — runs first only when
+    // this bail's own host predicate already holds *and* a live managed service
+    // already matches this engine and model. On a host with a usable GPU, and
+    // whenever no such service matches (the ordinary launch, and every no-GPU
+    // refusal path that has no overlapping live service), that block's body is
+    // skipped and this is the first thing that runs.
+    //
+    // "Matches" is weaker than "is about to be reused", and the difference is
+    // visible to users. `any_live_managed_service_for_model` matches model names
+    // leniently (a two-way substring compare), so a live `qwen3-8b-instruct`
+    // opens the gate for `rocm serve qwen` — an invocation that then fails
+    // `managed_service_reuse_refusal` and still gets this bail, having already
+    // paid for the engine preparation. Worse, a `?` on
+    // `validate_engine_selection_runtime`, `ensure_self_managed_engine_ready` or
+    // `engine_request` above can return an unrelated error *instead of* this
+    // refusal on such a host. Both are the documented price of leniency (README
+    // and `--help` state it); narrowing the match would silently break reuse by
+    // short name, which is the worse failure. serve-29 is the regression test
+    // for the non-overlapping case, where the ordering does hold strictly.
+    //
+    // Its *condition* is not free either, though it is paid only on a host this
+    // bail already applies to: `any_live_managed_service_for_model`
+    // goes through `load_managed_services`, which refreshes every service record —
+    // including records for unrelated models, since the model filter is applied
+    // afterwards — so a stale `ready`/`running` record costs an endpoint listing
+    // probe and possibly an inference probe, plus a `record.write()`, before this
+    // bail is reached. That is bounded and paid only when such records exist, but
+    // it is not "nothing runs before the pre-flight".
+    //
+    // Skipped for cpu_only and when reusing an already-running service (nothing is
+    // launched); permissive when availability cannot be probed on this platform
+    // (probe returns `None`). The E2E-only
+    // backend-failure scenario bypasses this host precondition so the black-box
+    // test reaches Lemonade's backend boundary without real GPU hardware, and the
+    // E2E-only launch fault injection (either mode), the startup-exit
+    // stand-in engine and the switch that makes the managed engine die during
+    // startup (`scripted_managed_engine_startup_failure`) likewise stand in for
+    // the GPU they do not have.
+    //
+    // The scripted free-space override opens the same waiver: it exists to refuse a
+    // Lemonade install on a drive that cannot hold it, which `rocm serve` only
+    // reaches past this bail. So does the scripted backend install against a
+    // stand-in `lemond` (`lemonade-installs-14` to `-20`), which stands in for the
+    // GPU the lane does not have so serve reaches the backend install.
+    let scripted_backend_install = cfg!(feature = "e2e-test-hooks")
+        && [
+            "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE",
+            "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
+            "ROCM_E2E_LEMONADE_FREE_SPACE_BYTES",
+            // The backend test run against a planted `llama-server`: it refuses
+            // the install for a backend that will not run, which `rocm serve`
+            // only reaches past this bail.
+            "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY",
+        ]
+        .iter()
+        .any(|variable| std::env::var_os(variable).is_some());
+    // The scripted startup-death scenario bypasses the same host precondition, for
+    // the same reason: it asserts what happens *after* a spawn, so it must reach
+    // one without real GPU hardware.
+    //
+    // ROCMAI-541's scripted-engine scenario needs the same waiver for the
+    // opposite case: a real managed child that spawns and *survives* its early
+    // startup window on a no-GPU host. See `run_scripted_e2e_engine_serve_http`
+    // for what runs once the spawned child reaches it.
+    //
+    // Every test hook that waives this bail is named here once, so the bail and
+    // `gpu_refusal_waived_for_reuse` below cannot disagree about which ones do.
+    let scripted_engine_death =
+        cfg!(feature = "e2e-test-hooks") && std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE").is_some();
+    // The attached-serve lifecycle scenarios run a stand-in backend process they
+    // can kill, so like the hooks above they need neither a GPU nor an install.
+    let foreground_backend_fixture =
+        crate::service_launch::foreground_backend_fixture_dir().is_some();
+    let gpu_bail_waived_by_test_hook = scripted_backend_install
+        || scripted_engine_death
+        || e2e_simulate_oom_launch()
+        || crate::service_launch::e2e_simulate_startup_exit()
+        || scripted_managed_engine_startup_failure()
+        || foreground_backend_fixture;
+    if !cpu_only && !gpu_bail_waived_by_test_hook && !reuse_existing && host_has_no_usable_gpu {
+        bail!("{}", no_usable_gpu_refusal(&device_policy));
+    }
+    // The Docker probe comes after every refusal that needs no daemon (the AIM
+    // token and GPU pre-flight, the no-usable-GPU bail): a request they refuse
+    // never reaches `docker info`.
+    ensure_engine_allowed_on_platform(&selected_engine, GatedEngineAction::Serve)?;
+    // Whether the refusal above was waived *only* because a live service was
+    // expected to be reused. `reuse_existing` already implies `!cpu_only` and
+    // `host_has_no_usable_gpu` (the pre-gate requires both), so the test-hook
+    // waiver is the one remaining term. Handed to the spawn, which
+    // re-checks reuse authoritatively under the launch lock and raises the
+    // refusal itself if the service is gone by then.
+    let gpu_refusal_waived_for_reuse = reuse_existing && !gpu_bail_waived_by_test_hook;
     // `--gpu` selects by the amd-smi `gpu` ordinal but is exported via
     // `HIP_VISIBLE_DEVICES`; those orderings can diverge when
     // `ROCR_VISIBLE_DEVICES`/partitioning is in play, so warn at serve time.
     let rocr_visible_devices_set = std::env::var_os("ROCR_VISIBLE_DEVICES").is_some();
-    // Whether *any* visibility mask is active. The visible set alone cannot say:
-    // with no mask it is just `0..present`, indistinguishable from a HIP mask
-    // that happens to list the low ordinals. `validate_pinned_gpu_index` uses
-    // this only to word its rejection — "under the active visibility mask" when a
-    // mask is set, "not present on this host" when none is — so an out-of-range
-    // `--gpu` on an unmasked host is not blamed on a mask the user never set.
-    let visibility_mask_active =
-        rocr_visible_devices_set || std::env::var_os("HIP_VISIBLE_DEVICES").is_some();
+    // Which visibility variables name a mask that acts on this platform, or
+    // `None` when none does. The visible set alone cannot say: with no mask it
+    // is just `0..present`, indistinguishable from a HIP mask that happens to
+    // list the low ordinals. `validate_pinned_gpu_index` uses this only to word
+    // its rejection — "under the active visibility mask" when a mask is set,
+    // "not present on this host" when none is — so an out-of-range `--gpu` on an
+    // unmasked host is not blamed on a mask the user never set. Native Windows
+    // HIP has no ROCr layer, so `ROCR_VISIBLE_DEVICES` is no mask there.
+    let visibility_mask = active_visibility_mask(
+        rocr_visible_devices_set,
+        std::env::var_os("HIP_VISIBLE_DEVICES").is_some(),
+        rocm_core::runtime_is_windows(),
+    );
     let gpu_vram = if cpu_only { None } else { gpu_vram_usage() };
     // Validate an explicit `--gpu <index>` up front — before engine/runtime
     // resolution — so an out-of-range or masked-out ordinal produces a
@@ -704,24 +633,75 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // user sees a generic runtime error for what is really a bad `--gpu` value.
     // This is pure validation (no service-state read), so it needs no lock;
     // `--gpu auto` reads live busy-GPU state and stays under `launch_lock` below.
+    //
+    // "Up front" is exact on every host with a usable GPU: `reuse_pregate_opens`
+    // is false there, so nothing above has touched the engine or the registry.
+    // The single exception is the reuse exemption, which by construction only
+    // runs on a host the bail above already applies to — where `visible_gpu_indices`
+    // is `Some([])` and so *every* `--gpu <index>` is out of range anyway.
+    //
+    // On native Windows `visible_gpu_indices` is always `None` and amd-smi is
+    // usually missing or unusable, so the index had nothing to be checked
+    // against and `--gpu 7` on a one-GPU machine was accepted (ROCMAI-824). That
+    // is about the engines native Windows serves (vLLM is refused there at
+    // `ensure_engine_allowed_on_os` above), so it says nothing about the vLLM
+    // memory default, which is never decided on that platform.
+    // There the AMD display adapters Windows lists bound the index instead.
+    // That listing is only queried here, for an explicit index: it can count an
+    // adapter HIP does not support, so it may refuse an index but must not pick
+    // one for `--gpu auto`.
     let pinned_gpu_indices = if !cpu_only && let GpuSelection::Index(index) = &gpu_selection {
-        Some(validate_pinned_gpu_index(
+        let detected = detect_gpu_count();
+        let bound = pinned_index_bound(
+            visible_gpu_indices.clone(),
+            detected,
+            visibility_mask.is_some(),
+            rocm_core::windows_amd_gpu_listing,
+        );
+        let pinned = validate_pinned_gpu_index(
             *index,
-            detect_gpu_count(),
-            visible_gpu_indices.as_deref(),
-            visibility_mask_active,
-        )?)
+            bound.count,
+            bound.visible.as_deref(),
+            visibility_mask,
+            bound.mask_unresolved,
+        )?;
+        write_unchecked_index_warning(&mut std::io::stderr(), &pinned).ok();
+        Some(pinned.indices)
     } else {
         None
     };
-    let resolved_selection = resolve_engine_selection(
-        &config,
-        &selected_engine,
-        runtime_id.as_deref(),
-        env_id.as_deref(),
-    );
-    let resolved_selection =
-        validate_engine_selection_runtime(&paths, &selected_engine, resolved_selection)?;
+    // Resolve which runtime/env this serve will use, now that the host GPU
+    // pre-condition and `--gpu` have both been checked (or, on the reuse path,
+    // the pre-gate already resolved it under the exemption). This must not move back
+    // above the bail: `validate_engine_selection_runtime` reaches
+    // `recover_setup_runtime_registration` on the default (no `--runtime-id` /
+    // `--env-id`) path, which writes a runtime registry manifest and can fail
+    // with a runtime-manifest error that has nothing to do with the GPU — so a
+    // GPU-less `rocm serve <model>` would mutate disk, or report the wrong
+    // problem, instead of failing fast. The reuse pre-gate above needs the answer
+    // early and already paid for it when a reusable service exists; take that
+    // answer rather than repeating the registry recovery.
+    //
+    // The ordering is enforced by `@id:serve-unrelated-live-service-still-fails-fast`
+    // (serve-29), which plants a configured-but-unregistered setup venv — the one
+    // state that makes the recovery's write reachable — and asserts the runtime
+    // registry is still empty after the refusal. Without that fixture the call
+    // could be hoisted above the bail with the whole suite green, because
+    // `recover_setup_runtime_registration` returns early when no setup venv is
+    // configured and the other e2e roots carry none.
+    let resolved_selection = match resolved_selection {
+        Some(selection) => selection,
+        None => validate_engine_selection_runtime(
+            &paths,
+            &selected_engine,
+            resolve_engine_selection(
+                &config,
+                &selected_engine,
+                runtime_id.as_deref(),
+                env_id.as_deref(),
+            ),
+        )?,
+    };
     if !matches!(device_policy, DevicePolicy::CpuOnly)
         && resolved_selection.runtime_id.is_none()
         && resolved_selection.env_id.is_none()
@@ -732,24 +712,38 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             device_policy_name(&device_policy)
         );
     }
+    // Preparation is skipped for the scripted startup-death scenario too: it
+    // asserts the launch, not the install, and a real runtime download is exactly
+    // what the ungated lane cannot do.
     if !matches!(device_policy, DevicePolicy::CpuOnly)
         && engine_manages_own_runtime(&selected_engine)
-        && crate::service_launch::foreground_backend_fixture_dir().is_none()
+        && resolved_model.is_none()
+        && !scripted_engine_death
+        && !scripted_managed_engine_startup_failure()
+        && !foreground_backend_fixture
     {
+        // See `scripted_engine_death`'s own doc comment above: the scripted-engine
+        // scenario needs the spawn below to reach `run_builtin_engine_serve_http`
+        // without a real (and, for Lemonade, GPU-dependent) runtime install.
         ensure_self_managed_engine_ready(&paths, &mut config, &selected_engine)?;
     }
-    let resolve = engine_request::<_, ResolveModelResponse>(
-        Some(&paths),
-        &selected_engine,
-        EngineMethod::ResolveModel,
-        &ResolveModelRequest {
-            model_ref: engine_model_ref,
-            runtime_id: resolved_selection.runtime_id.clone(),
-            device_policy: Some(device_policy),
-            recipe_override: None,
-            engine_recipe,
-        },
-    )?;
+    // Reuse the `ResolveModel` answer the reuse pre-gate already paid for, so a
+    // reusing invocation does not make the same round-trip twice.
+    let resolve = match resolved_model {
+        Some(resolve) => resolve,
+        None => engine_request::<_, ResolveModelResponse>(
+            Some(&paths),
+            &selected_engine,
+            EngineMethod::ResolveModel,
+            &ResolveModelRequest {
+                model_ref: engine_model_ref,
+                runtime_id: resolved_selection.runtime_id.clone(),
+                device_policy: Some(device_policy),
+                recipe_override: None,
+                engine_recipe,
+            },
+        )?,
+    };
     // Serialize GPU auto-selection with the managed-service claim: the busy-GPU
     // read and the claiming record write inside `spawn_managed_engine_child` must
     // be atomic, or two concurrent `rocm serve --gpu auto` can both read the same
@@ -765,6 +759,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         visible_gpu_indices.as_deref(),
         gpu_vram.as_deref(),
     )?;
+    crate::runtime_advisory::advise_serve(&paths, &selected_engine, cpu_only, &resolved_selection);
     let service_id = generate_service_id(&selected_engine, &resolve.canonical_model_id);
 
     // Attached foreground streaming is the debugging path, selected by `--verbose`
@@ -783,7 +778,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         println!("  engine: {selected_engine}");
         println!("{}", serve_engine_selection_line(&serve_engine));
         println!("  host: {host}");
-        println!("  port: {port}");
+        match port {
+            Some(port) => println!("  port: {port}"),
+            None => println!("  {}", serve_port::AUTOMATIC_PORT_DISCLOSURE),
+        }
         if let Some(runtime_id) = resolved_selection.runtime_id.as_deref() {
             println!("  runtime_id: {runtime_id}");
         }
@@ -844,12 +842,15 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         if let Some(note) = &gpu_memory_utilization_note {
             println!("  note: {note}");
         }
+        for note in &engine_env_notes {
+            println!("  note: {note}");
+        }
     }
 
     let managed_runtime_id = resolved_selection.runtime_id.clone();
     let managed_env_id = resolved_selection.env_id.clone();
 
-    // Persist the endpoint key (public bind only) in a 0600 file so the engine
+    // Persist the endpoint key (public bind only) in an owner-only file so the engine
     // child, the restart/recovery path, and inspection commands can retrieve it by
     // service id. Loopback binds resolve to `None` and store nothing.
     if let Some(key) = endpoint_auth.as_deref() {
@@ -857,27 +858,114 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     }
 
     if background {
-        let mut spinner =
-            cli_progress::Spinner::new(format!("Starting {model} on {selected_engine}…"));
-        spinner.tick();
-        let report = start_managed_service(
+        let starting = serve_progress::starting_label(&model, &selected_engine);
+        let spinner = std::cell::RefCell::new(cli_progress::Spinner::new(starting.clone()));
+        spinner.borrow_mut().tick();
+        let mut shown = starting;
+        // Interactive summary (stdout and stderr both terminals) follows
+        // download / load / health until ready or a bounded failure. Piped
+        // output, or a redirected stderr, keeps the historical 45-second
+        // status budget so a serve that never answers does not block CI.
+        // `--wait` keeps waiting past either, until the server answers or dies.
+        let policy = serve_progress::ServeStartupPolicy::for_background_serve(
+            summary_mode,
+            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        );
+        // The key is shown when the wait begins, since Ctrl-C or a failed wait
+        // would otherwise leave a running authenticated server whose key was never
+        // printed. It is then not repeated in the summary below.
+        let key_shown_before_wait = std::cell::Cell::new(false);
+        let launched = start_managed_service(
+            &paths,
             &selected_engine,
             &service_id,
             &model,
             &resolve,
             &host,
-            port,
+            port_request,
             &resolve.device_policy,
             &gpu_indices,
             managed_runtime_id.as_deref(),
             managed_env_id.as_deref(),
-            resolve.engine_recipe.as_ref(),
+            RequestedRecipe::new(resolve.engine_recipe.as_ref(), shared_memory_default_wanted),
             endpoint_auth.as_deref(),
             launch_lock,
             require_api_key,
-            &mut |_elapsed| spinner.tick(),
-        )?;
-        ensure_background_helper_running_quiet(summary_mode)?;
+            gpu_refusal_waived_for_reuse,
+            wait,
+            &policy,
+            // Named with the id the launch resolved to: an already-starting
+            // server keeps its own, not the one generated above. The spinner
+            // has no id on it, and a non-TTY stderr gets no spinner at all.
+            &mut |waiting_on, waiting_port| {
+                spinner.borrow_mut().clear();
+                eprintln!(
+                    "Waiting for {waiting_on}; Ctrl-C stops waiting, the server keeps running. \
+                     Follow: {}",
+                    crate::service_hints::service_logs_follow_hint(waiting_on)
+                );
+                if let Some(config) = wait_begin_client_config(
+                    waiting_on,
+                    &service_id,
+                    &host,
+                    waiting_port,
+                    endpoint_auth.as_deref(),
+                ) {
+                    key_shown_before_wait.set(true);
+                    // Same intentional one-time key display as
+                    // `print_managed_launch_plain`; see its rationale.
+                    // codeql[rust/cleartext-logging]
+                    print!("{config}");
+                }
+            },
+            &mut |view: &ServeStartupView| {
+                let mut spinner = spinner.borrow_mut();
+                if view.label == shown {
+                    spinner.tick();
+                } else {
+                    shown.clone_from(&view.label);
+                    spinner.set_label(view.label.clone());
+                }
+            },
+        );
+        // `Spinner` has no `Drop`: clear its row so `Error:` is not glued to it.
+        let report = match launched {
+            Ok(report) => report,
+            Err(error) => {
+                spinner.borrow_mut().clear();
+                if let Some(warning) = supervise_after_launch_error(&error, || {
+                    ensure_background_helper_running_quiet(summary_mode)
+                }) {
+                    eprintln!("{warning}");
+                }
+                return Err(error);
+            }
+        };
+        let mut spinner = spinner.into_inner();
+        // Not when the launch was fabricated. `simulate_oom_managed_launch`
+        // writes a record (`starting`, or `ready` in its `ready` mode) for a
+        // process that never existed, so the helper would be left watching a pid
+        // that will never appear, with nothing in the scenario's teardown to stop
+        // it: observed as `rocm daemon` processes outliving their e2e checkout by
+        // days, still carrying `ROCM_E2E_SIMULATE_OOM_LAUNCH=1`. The helper is for
+        // supervising a real spawned server, and there is none here.
+        //
+        // That — not ordering — is the whole justification. This suppression
+        // runs *before* the OOM note is computed in the `summary_mode` block
+        // below, so the previous claim here, that the note "is computed before
+        // it would have run", was backwards and could not have excused it.
+        // The `no background automation daemon was left behind` step of the
+        // `@id:serve-oom-launch-memory-guidance` and
+        // `@id:serve-smoke-failure-summary` scenarios records that none was
+        // started but does not discriminate this branch: the helper starts only
+        // when a watcher is enabled, and the isolated config those scenarios use
+        // enables none, so removing the branch leaves them green.
+        //
+        // `e2e_simulate_oom_launch` is a `const fn` returning `false` without
+        // the test-only feature, so this branch folds away in shipped builds.
+        if !e2e_simulate_oom_launch() {
+            ensure_background_helper_running_quiet(summary_mode)?;
+        }
 
         // An equivalent service was already running, so nothing was spawned and the
         // freshly generated key is unused — drop it rather than leave it orphaned in
@@ -891,7 +979,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         }
         // Safe to move `endpoint_auth` here: this branch always returns, so the
         // fall-through (attached) path below never observes it moved.
-        let launched_key = if report.already_running {
+        let launched_key = if report.already_running || key_shown_before_wait.get() {
             None
         } else {
             endpoint_auth
@@ -901,681 +989,476 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             // Best-effort inference smoke test, on by default (opt out with
             // `--no-smoke-test`). Only meaningful for a freshly-ready server we
             // just launched; skipped when metrics could not be shown anyway.
-            let metrics = if !no_smoke_test && !report.already_running && report.status == "ready" {
-                spinner.set_label("Running smoke test…");
-                // The local provider resolves the endpoint key from the per-service
-                // 0600 key file by service id, so the smoke test authenticates
-                // against a protected public endpoint without threading the secret
-                // through here.
-                serve_summary::run_smoke_test(&paths, &resolve.canonical_model_id)
-            } else {
-                serve_summary::SmokeMetrics::default()
-            };
+            let (metrics, smoke_failure) =
+                if !no_smoke_test && !report.already_running && report.status == "ready" {
+                    spinner.set_label("Running smoke test…");
+                    // The local provider resolves the endpoint key from the per-service
+                    // owner-only key file by service id, so the smoke test authenticates
+                    // against a protected public endpoint without threading the secret
+                    // through here.
+                    serve_summary::run_smoke_test(&paths, resolve.served_model_name()).into_parts()
+                } else {
+                    (serve_summary::SmokeMetrics::default(), None)
+                };
             spinner.clear();
 
-            let notes = collect_serve_notes(
+            let device = serve_device_after_launch(&paths, &selected_engine, &report);
+
+            // Built from the transaction's own decision, made under the launch lock,
+            // so it names a default only for a server that has one.
+            let default_note = report.shared_memory_default.map(shared_memory_default_note);
+            let mut notes = collect_serve_notes(
                 cpu_only,
                 &gpu_selection,
                 rocr_visible_devices_set,
                 &gpu_indices,
                 gpu_vram.as_deref(),
-                gpu_memory_utilization_note.as_deref(),
+                gpu_memory_utilization_note
+                    .as_deref()
+                    .or(default_note.as_deref()),
                 host_gpu_summary.as_ref(),
                 engine_serves_vllm,
+            );
+            notes.extend(engine_env_notes.iter().cloned());
+            // Published by the serving process shortly after the engine lists its
+            // model. A service that was already running published it long ago, so
+            // only a fresh launch is waited for.
+            let anthropic_endpoint = rocm_core::wait_for_published_anthropic_endpoint(
+                &paths.service_engine_state_path(&selected_engine, &report.service_id),
+                if report.already_running || report.status != "ready" {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(5)
+                },
+            );
+            if anthropic_endpoint.is_none() && !report.already_running && report.status == "ready" {
+                notes.push(format!(
+                    "the Anthropic-compatible endpoint was not published yet; it appears as \
+                     `anthropic endpoint:` in `{}` once the engine lists its model",
+                    crate::service_hints::services_list_hint()
+                ));
+            }
+            // A managed serve that failed on VRAM lands here not-ready with the OOM
+            // traceback only in its own log. Read that log tail so the summary can
+            // name the memory knobs, since the pre-launch low-VRAM warning cannot
+            // fire without amd-smi/rocm-smi telemetry.
+            //
+            // Note the asymmetry this sits inside: `summary_mode` is
+            // `background && stdout().is_terminal()`, so the guidance reaches an
+            // interactive user only. A scripted / CI / assistant-driven run takes
+            // `print_managed_launch_plain`, which ends at `readiness: {status}`
+            // and carries no *post-launch* note. It is not noteless: the
+            // `!summary_mode` branch above still prints the pre-launch planning
+            // lines, low-VRAM `note:` included, so the asymmetry is precisely
+            // that the OOM confirmation and the `rocm diagnose --symptom`
+            // command are missing — not that the path prints nothing. That path
+            // is machine-readable by design and is not the place to grow prose,
+            // but it does mean the same failed launch is explained in one
+            // invocation and not the other.
+            // The engine *name*, not `engine_serves_vllm`: the cause's gate is
+            // derived inside `launch_ended_cause` from the value it is about,
+            // because a boolean here was a call-site seam no test could hold.
+            let ended_launch = serve_summary::launch_ended_cause(
+                &notes,
+                &selected_engine,
+                report.already_running,
+                &report.status,
+                report.log_path.as_deref(),
+                launch_reservation(report.shared_memory_default, resolve.engine_recipe.as_ref()),
             );
             let summary = serve_summary::DeploymentSummary {
                 engine: selected_engine.clone(),
                 requested_model: model,
-                api_model: resolve.canonical_model_id,
+                api_model: resolve.served_model_name().to_owned(),
                 chat_endpoint: format!("{}/chat/completions", report.endpoint_url),
+                anthropic_endpoint,
                 service_id: report.service_id.clone(),
                 status: report.status.clone(),
+                device,
+                backend_rocm_version: crate::serve_device_probe::serve_backend_rocm_version(
+                    &paths,
+                    &report.service_id,
+                ),
                 already_running: report.already_running,
                 metrics,
+                smoke_failure,
                 api_key: launched_key,
                 notes,
+                ended_launch,
             };
             // Same intentional one-time key display as `print_managed_launch_plain`
-            // in service_launch.rs; see its rationale for why the tag below is currently inert.
+            // in service_launch/start.rs; see its rationale for why the tag below is
+            // currently inert.
             // codeql[rust/cleartext-logging]
             print!("{}", serve_summary::render_summary(&summary));
         } else {
             spinner.clear();
+            print_shared_memory_default_note(report.shared_memory_default);
             print_managed_launch_plain(&report, launched_key.as_deref());
         }
         return Ok(());
     }
 
     run_attached_service(
+        &paths,
         &selected_engine,
         &service_id,
         &model,
         &resolve,
         &host,
-        port,
+        port_request,
         &gpu_indices,
         resolved_selection.runtime_id.as_deref(),
         resolved_selection.env_id.as_deref(),
+        shared_memory_default_wanted,
         endpoint_auth.as_deref(),
         launch_lock,
         require_api_key,
+        gpu_refusal_waived_for_reuse,
+        |paths, service_id| {
+            run_internal_sandbox_tool(
+                paths,
+                SandboxToolArg::StopServer,
+                Some(service_id.to_owned()),
+            )
+        },
     )
+}
+
+/// GPU/device warnings folded into the interactive deployment summary. Mirrors the
+/// inline warnings printed in the plain serve plan, in the same order.
+#[allow(clippy::too_many_arguments)]
+fn collect_serve_notes(
+    cpu_only: bool,
+    gpu_selection: &GpuSelection,
+    rocr_visible_devices_set: bool,
+    gpu_indices: &[u32],
+    gpu_vram: Option<&[GpuVramUsage]>,
+    engine_flag_note: Option<&str>,
+    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
+    engine_is_vllm: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    // A note about an engine-scoped flag must be reported here too: one the
+    // selected engine cannot honor, or the memory reservation `rocm serve` chose
+    // itself (`shared_memory_default_note`, from the launch's own decision). The
+    // summary path is what an interactive `rocm serve` actually prints, so a note
+    // only emitted on the plan path would never reach that user.
+    if let Some(note) = engine_flag_note {
+        notes.push(note.to_owned());
+    }
+    if cpu_only {
+        if matches!(gpu_selection, GpuSelection::Index(_)) {
+            notes.push(
+                "--gpu was ignored because --device cpu_only runs the model on CPU".to_owned(),
+            );
+        }
+    } else {
+        if rocr_visible_devices_set {
+            notes.push(
+                "ROCR_VISIBLE_DEVICES is set; the selected amd-smi ordinal is exported via \
+                 HIP_VISIBLE_DEVICES, which the runtime interprets relative to the ROCR-visible \
+                 set, so the device the engine binds may differ. Verify the selected GPU or unset \
+                 ROCR_VISIBLE_DEVICES."
+                    .to_owned(),
+            );
+        }
+        if let Some(warning) = serve_gpu_low_memory_warning(gpu_indices, gpu_vram, host_gpu_summary)
+        {
+            notes.push(warning);
+            // vLLM's total-VRAM reservation is what turns a busy card into an OOM;
+            // pair the generic warning with the concrete knob that avoids it.
+            if engine_is_vllm {
+                notes.push(rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT.to_owned());
+            }
+        }
+    }
+    notes
+}
+
+/// Start supervision after `start_managed_service` failed, when that failure
+/// left a launched server behind. Returns the warning to print when the
+/// helper itself would not start.
+///
+/// Only a startup stop that left the server running
+/// ([`serve_progress::ServeStartupFailed`] with `server_running`) leaves a
+/// process to supervise. A stop on an engine that failed or a process that
+/// exited has already been settled and reported as failed, so the CLI does not
+/// start the helper for it. Other errors either come before the child
+/// exists (the claiming record is written first, as `starting`, and `rocmd`
+/// treats it as any stale start), or from a child that already exited or an
+/// I/O error writing its record, which did not start the helper before this
+/// wait existed either. The startup failure stays the error the user reads; a
+/// helper failure is a warning beside it.
+fn supervise_after_launch_error(
+    error: &anyhow::Error,
+    start_helper: impl FnOnce() -> Result<()>,
+) -> Option<String> {
+    error
+        .downcast_ref::<serve_progress::ServeStartupFailed>()
+        .filter(|stop| stop.server_running)
+        .and_then(|_| start_helper().err())
+        .map(|helper| {
+            format!(
+                "warning: the background helper did not start, so nothing restarts this server if it fails: {helper:#}"
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use rocm_core::resolve_builtin_model_recipe;
 
+    /// Regression coverage for the pre-gate's ordering (ROCMAI-419 review).
+    ///
+    /// The gate used to be `!cpu_only && live_managed_services_for_model(..)`,
+    /// with no reference to the host's GPU at all. On any host where a live
+    /// service's model name overlapped the one asked for — including a host with
+    /// a perfectly usable GPU, where the no-usable-GPU bail can never fire and
+    /// reuse therefore buys nothing — that pulled `validate_engine_selection_runtime`
+    /// (which can write the runtime registry), `ensure_self_managed_engine_ready`
+    /// (which can install Lemonade) and the `ResolveModel` round-trip in front of
+    /// `validate_pinned_gpu_index`, so a `?` from any of them pre-empted the
+    /// GPU-specific refusal #267 (`945d81b`) deliberately put first.
+    ///
+    /// Both halves are asserted, because the probe is a cost as well as a term:
+    /// on a host with a GPU the gate must be shut *without* consulting the
+    /// managed-service records at all.
+    ///
+    /// The host predicate comes from the production
+    /// [`host_has_no_usable_gpu`], not a copy of its expression — this test
+    /// used to restate it, so changing the real one left the test green.
     #[test]
-    fn serve_engine_selection_uses_shared_recipe_when_no_override_exists() {
-        let recipe = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-
-        let selection = select_serve_engine(None, None, Some(&recipe), None);
-
-        assert_eq!(
-            selection,
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        );
-        assert_eq!(
-            serve_engine_selection_line(&selection),
-            "  engine_selection: recipe preferred engine; pass --engine <engine> to override; no automatic fallback"
-        );
-        assert_eq!(
-            serve_model_ref_for_engine("qwen32b", Some(&recipe), "vllm"),
-            "Qwen/Qwen3-32B-FP8"
-        );
-    }
-
-    #[test]
-    fn serve_engine_selection_prefers_vllm_for_supported_gpus() {
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx90a".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, None, Some(&summary));
-
-        // vLLM is unsupported on native Windows, so the GPU-family preference is gated
-        // off there and selection falls back to the platform default.
-        let expected = if cfg!(windows) {
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "platform default",
-            }
-        } else {
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            }
-        };
-        assert_eq!(selection, expected);
-    }
-
-    #[test]
-    fn serve_engine_selection_keeps_recipe_engine_when_gpu_preference_is_incompatible() {
-        // qwen-smoke is a tiny GGUF model that only Lemonade can serve and has no vLLM
-        // recipe. Even on a vLLM-preferred GPU it must stay on Lemonade rather than being
-        // forced onto vLLM (which cannot load the GGUF and fails to locate the model).
-        let recipe = resolve_builtin_model_recipe("qwen-smoke").expect("qwen-smoke recipe");
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx90a".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, Some(&recipe), Some(&summary));
-
-        assert_eq!(
-            selection,
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        );
-    }
-
-    #[test]
-    fn serve_qwen_uses_vllm_with_hf_repo_on_vllm_preferred_gpu() {
-        // The qwen alias serves the GGUF via Lemonade by default, but on a vLLM-preferred
-        // GPU it must serve the non-GGUF Hugging Face repo through vLLM.
-        let recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx94X-dcgpu".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, Some(&recipe), Some(&summary));
-        // On native Windows the vLLM preference is gated off, so the qwen recipe stays on
-        // its own preferred engine (Lemonade) instead of being routed to vLLM.
-        let expected = if cfg!(windows) {
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        } else {
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            }
-        };
-        assert_eq!(selection, expected);
-        assert_eq!(
-            serve_model_ref_for_engine("qwen", Some(&recipe), "vllm"),
-            "Qwen/Qwen3-4B-Instruct-2507"
-        );
-        // Lemonade keeps the GGUF canonical id.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen", Some(&recipe), "lemonade"),
-            "Qwen3-4B-Instruct-2507-GGUF"
-        );
-    }
-
-    #[test]
-    fn explicit_engine_override_keeps_alias_when_shared_recipe_is_for_another_engine() {
-        // `qwen-smoke` is a Lemonade-only GGUF recipe (no vLLM engine recipe).
-        let recipe = resolve_builtin_model_recipe("qwen-smoke").expect("qwen-smoke recipe");
-
-        // Served under the engine it targets, the alias resolves to the canonical id.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen-smoke", Some(&recipe), "lemonade"),
-            "Qwen3-0.6B-GGUF"
-        );
-        // Under an engine the recipe does not support, the raw alias flows through unchanged.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen-smoke", Some(&recipe), "vllm"),
-            "qwen-smoke"
-        );
-    }
-
-    #[test]
-    fn serve_engine_selection_respects_explicit_and_configured_engines() {
-        let recipe = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-
-        let explicit = select_serve_engine(Some("vllm"), Some("lemonade"), Some(&recipe), None);
-        let configured = select_serve_engine(None, Some("lemonade"), Some(&recipe), None);
-
-        assert_eq!(
-            explicit,
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "explicit --engine",
-            }
-        );
-        assert_eq!(
-            configured,
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "configured default_engine",
-            }
-        );
-    }
-
-    #[test]
-    fn protocol_engine_recipe_hint_maps_selected_engine_metadata() {
-        let mut recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
-        recipe.engine_recipes = vec![
-            rocm_core::ModelRecipeEngineRecord {
-                engine: "vllm".to_owned(),
-                required_flags: vec!["--enable-auto-tool-choice".to_owned()],
-                parser_settings: BTreeMap::from([(
-                    "reasoning_parser".to_owned(),
-                    "qwen3".to_owned(),
-                )]),
-                preferred_endpoint: Some(rocm_core::ModelRecipeEndpointRecord {
-                    endpoint_mode: "openai".to_owned(),
-                    settings: BTreeMap::from([("streaming".to_owned(), "true".to_owned())]),
-                }),
-                unsupported_combinations: vec![
-                    rocm_core::ModelRecipeUnsupportedCombinationRecord {
-                        combination: "native Windows GPU serving".to_owned(),
-                        reason: "vLLM ROCm serving is Linux/WSL only".to_owned(),
-                    },
-                ],
-                notes: vec!["adapter hint".to_owned()],
-                model_id_override: None,
-            },
-            rocm_core::ModelRecipeEngineRecord {
-                engine: "lemonade".to_owned(),
-                required_flags: vec!["--reasoning-parser".to_owned(), "qwen3".to_owned()],
-                parser_settings: BTreeMap::new(),
-                preferred_endpoint: None,
-                unsupported_combinations: Vec::new(),
-                notes: Vec::new(),
-                model_id_override: None,
-            },
-        ];
-
-        let hint = protocol_engine_recipe_hint(&recipe, "vllm").expect("vllm hint");
-
-        assert_eq!(hint.contract_version, ENGINE_RECIPE_CONTRACT_VERSION);
-        assert_eq!(hint.engine, "vllm");
-        assert_eq!(
-            hint.required_flags,
-            vec!["--enable-auto-tool-choice".to_owned()]
-        );
-        assert_eq!(
-            hint.parser_settings
-                .get("reasoning_parser")
-                .map(String::as_str),
-            Some("qwen3")
-        );
-        assert_eq!(
-            hint.preferred_endpoint
-                .as_ref()
-                .map(|endpoint| endpoint.endpoint_mode.as_str()),
-            Some("openai")
-        );
-        assert_eq!(
-            hint.preferred_endpoint
-                .as_ref()
-                .and_then(|endpoint| endpoint.settings.get("streaming"))
-                .map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(hint.unsupported_combinations.len(), 1);
-        assert_eq!(hint.notes, vec!["adapter hint".to_owned()]);
-        let serve_lines = render_serve_engine_recipe_lines(&hint);
-        assert!(serve_lines.contains(
-            "engine_recipe_policy: selected-engine required_flags are applied at launch"
-        ));
-        assert!(serve_lines.contains("engine_recipe_required_flags: --enable-auto-tool-choice"));
-        assert!(protocol_engine_recipe_hint(&recipe, "unknown-engine").is_none());
-    }
-
-    #[test]
-    fn tool_call_override_synthesizes_hint_for_vllm_without_recipe() {
-        // Arbitrary HF repo with no catalog recipe: the explicit override is the
-        // only source of the parser, and a minimal hint is synthesized to carry it.
-        let hint = engine_recipe_with_tool_call_override("vllm", None, Some("hermes"))
-            .expect("an override should synthesize a vllm tool-choice hint");
-        assert_eq!(hint.engine, "vllm");
-        assert_eq!(hint.contract_version, ENGINE_RECIPE_CONTRACT_VERSION);
-        assert_eq!(
-            hint.required_flags,
-            vec![
-                "--enable-auto-tool-choice".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "hermes".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn tool_call_override_replaces_recipe_authored_parser() {
-        // Override wins over an authored parser: exactly one `--tool-call-parser`,
-        // set to the override value, with unrelated flags preserved in order.
-        let existing = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec![
-                "--reasoning-parser".to_owned(),
-                "qwen3".to_owned(),
-                "--enable-auto-tool-choice".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "llama3_json".to_owned(),
-            ],
-            ..EngineRecipeHint::default()
-        };
-        let hint =
-            engine_recipe_with_tool_call_override("vllm", Some(existing), Some("hermes")).unwrap();
-        assert_eq!(
-            hint.required_flags,
-            vec![
-                "--reasoning-parser".to_owned(),
-                "qwen3".to_owned(),
-                "--enable-auto-tool-choice".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "hermes".to_owned(),
-            ]
-        );
-        assert_eq!(
-            hint.required_flags
-                .iter()
-                .filter(|flag| *flag == "--tool-call-parser")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn tool_call_override_absent_preserves_recipe_flags_without_guessing() {
-        // No override: authored recipe metadata flows through unchanged and no
-        // parser is ever guessed from the model ref.
-        let authored = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec![
-                "--enable-auto-tool-choice".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "hermes".to_owned(),
-            ],
-            ..EngineRecipeHint::default()
-        };
-        let hint =
-            engine_recipe_with_tool_call_override("vllm", Some(authored.clone()), None).unwrap();
-        assert_eq!(hint.required_flags, authored.required_flags);
-
-        // Unknown model, no recipe, no override: nothing is injected.
-        assert!(engine_recipe_with_tool_call_override("vllm", None, None).is_none());
-        // A blank override is treated as absent.
-        assert!(engine_recipe_with_tool_call_override("vllm", None, Some("  ")).is_none());
-    }
-
-    #[test]
-    fn tool_call_override_leaves_non_vllm_engines_untouched() {
-        // The override is vLLM-specific: other engines are never rewritten.
-        assert!(engine_recipe_with_tool_call_override("lemonade", None, Some("hermes")).is_none());
-        let existing = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "lemonade".to_owned(),
-            required_flags: vec!["--some-flag".to_owned()],
-            ..EngineRecipeHint::default()
-        };
-        let hint = engine_recipe_with_tool_call_override(
-            "lemonade",
-            Some(existing.clone()),
-            Some("hermes"),
-        )
-        .unwrap();
-        assert_eq!(hint.required_flags, existing.required_flags);
-    }
-
-    #[test]
-    fn gpu_memory_utilization_absent_without_explicit_flag() {
-        // rocm-cli ships no default: with nothing supplied the recipe is left
-        // alone, so vLLM applies its own default rather than one rocm-cli owns.
-        assert_eq!(parse_gpu_memory_utilization(None).unwrap(), None);
-        assert!(engine_recipe_with_gpu_memory_utilization_override("vllm", None, None).is_none());
-        let authored = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec!["--enable-auto-tool-choice".to_owned()],
-            ..EngineRecipeHint::default()
-        };
-        let hint = engine_recipe_with_gpu_memory_utilization_override("vllm", Some(authored), None)
-            .unwrap();
+    fn the_reuse_pregate_stays_shut_on_a_host_that_has_a_usable_gpu() {
+        let mut probed = false;
         assert!(
-            !hint
-                .required_flags
-                .iter()
-                .any(|flag| flag == "--gpu-memory-utilization"),
-            "no default may be injected: {:?}",
-            hint.required_flags
+            reuse_pregate_opens(false, host_has_no_usable_gpu(Some(&[0])), || {
+                probed = true;
+                Some(())
+            })
+            .is_none(),
+            "a host with a usable GPU must not open the reuse pre-gate: the bail \
+             it answers cannot fire there, so its engine and registry work would \
+             run ahead of `--gpu` validation for nothing"
         );
-    }
-
-    #[test]
-    fn gpu_memory_utilization_override_reaches_required_flags() {
-        let value = parse_gpu_memory_utilization(Some("0.35")).unwrap();
-        let hint = engine_recipe_with_gpu_memory_utilization_override("vllm", None, value)
-            .expect("an explicit value should synthesize a vllm hint");
-        assert_eq!(hint.engine, "vllm");
-        assert_eq!(hint.contract_version, ENGINE_RECIPE_CONTRACT_VERSION);
-        assert_eq!(
-            hint.required_flags,
-            vec!["--gpu-memory-utilization".to_owned(), "0.35".to_owned()]
-        );
-    }
-
-    #[test]
-    fn gpu_memory_utilization_override_replaces_authored_value_and_keeps_others() {
-        let existing = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec![
-                "--enable-auto-tool-choice".to_owned(),
-                "--gpu-memory-utilization".to_owned(),
-                "0.8".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "hermes".to_owned(),
-            ],
-            ..EngineRecipeHint::default()
-        };
-        let hint = engine_recipe_with_gpu_memory_utilization_override(
-            "vllm",
-            Some(existing),
-            parse_gpu_memory_utilization(Some("1.0")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            hint.required_flags,
-            vec![
-                "--enable-auto-tool-choice".to_owned(),
-                "--tool-call-parser".to_owned(),
-                "hermes".to_owned(),
-                "--gpu-memory-utilization".to_owned(),
-                "1".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn gpu_memory_utilization_override_leaves_non_vllm_engines_untouched() {
-        // The override is vLLM-specific: other engines are never rewritten, with
-        // or without a recipe of their own.
         assert!(
-            engine_recipe_with_gpu_memory_utilization_override("lemonade", None, Some(0.5))
-                .is_none()
+            !probed,
+            "the managed-service probe must not even be consulted on a host with \
+             a GPU — `load_managed_services` refreshes liveness and can cost a \
+             probe and a `record.write()` per live record"
         );
-        let existing = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "lemonade".to_owned(),
-            required_flags: vec!["--some-flag".to_owned()],
-            ..EngineRecipeHint::default()
-        };
-        let hint = engine_recipe_with_gpu_memory_utilization_override(
-            "lemonade",
-            Some(existing.clone()),
-            Some(0.5),
-        )
-        .unwrap();
-        assert_eq!(hint.required_flags, existing.required_flags);
+
+        // An unprobeable platform is "unknown", not "no GPU". The bail stays
+        // permissive there, so the pre-gate must too.
+        let mut probed_unknown = false;
+        assert!(
+            reuse_pregate_opens(false, host_has_no_usable_gpu(None), || {
+                probed_unknown = true;
+                Some(())
+            })
+            .is_none(),
+            "an unprobeable host must not open the pre-gate either"
+        );
+        assert!(!probed_unknown);
+
+        // The exemption itself still works: authoritative empty set, live match.
+        assert!(
+            reuse_pregate_opens(false, host_has_no_usable_gpu(Some(&[])), || Some(())).is_some(),
+            "a host with no usable GPU and a matching live service must still \
+             reach the reuse probe, or the exemption serve-28 covers is gone"
+        );
+        // ...and `--device cpu_only` never had a GPU bail to exempt. No CLI
+        // invocation can produce that policy today (`parse_device_policy`
+        // rejects `cpu_only`), so this asserts the helper's own guard, not a
+        // reachable `serve()` input — see the `cpu_only` binding in `serve`.
+        assert!(
+            reuse_pregate_opens(true, host_has_no_usable_gpu(Some(&[])), || Some(())).is_none()
+        );
     }
 
     #[test]
-    fn gpu_memory_utilization_rejects_out_of_range_and_unparsable_values() {
-        // An explicit CLI value is never silently ignored (unlike the env-var
-        // overrides elsewhere): each bad value must produce an actionable error.
-        for bad in ["0", "0.0", "1.5", "-0.2", "abc", "", "NaN", "inf"] {
-            let Err(error) = parse_gpu_memory_utilization(Some(bad)) else {
-                panic!("`{bad}` must be rejected, not silently ignored");
-            };
-            let message = error.to_string();
-            assert!(
-                message.contains("--gpu-memory-utilization"),
-                "error for `{bad}` should name the flag: {message}"
-            );
+    fn serve_notes_surface_the_ignored_engine_flag_in_summary_mode() {
+        // The interactive summary is what a default `rocm serve` prints, so a flag
+        // the selected engine cannot honor has to be reported through this path —
+        // not only on the plan path that an interactive run never takes.
+        let note = "--gpu-memory-utilization applies only to vLLM; ignored for engine 'lemonade'";
+        let notes = collect_serve_notes(
+            false,
+            &GpuSelection::Auto,
+            false,
+            &[0],
+            None,
+            Some(note),
+            None,
+            false,
+        );
+        assert!(
+            notes.iter().any(|entry| entry == note),
+            "the ignored-flag note must reach the summary: {notes:?}"
+        );
+
+        let quiet = collect_serve_notes(
+            false,
+            &GpuSelection::Auto,
+            false,
+            &[0],
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            !quiet
+                .iter()
+                .any(|entry| entry.contains("--gpu-memory-utilization")),
+            "nothing to report when the flag was honored: {quiet:?}"
+        );
+    }
+
+    /// Duplicated from `gpu_policy::tests` (ROCMAI-214): both this test module
+    /// and `gpu_policy.rs`'s own build `GpuVramUsage` fixtures, and this helper
+    /// has no other home now that `gpu_policy.rs` owns the type.
+    fn vram(index: u32, used_mb: u64, total_mb: u64) -> GpuVramUsage {
+        GpuVramUsage {
+            index,
+            used_mb,
+            total_mb,
         }
-        assert_eq!(
-            parse_gpu_memory_utilization(Some(" 0.5 ")).unwrap(),
-            Some(0.5)
+    }
+
+    /// Duplicated from `gpu_policy::tests` (ROCMAI-214) for the same reason as
+    /// `vram` above.
+    fn host_gpu(gfx_target: &str) -> rocm_core::HostGpuSummary {
+        rocm_core::HostGpuSummary {
+            gfx_target: Some(gfx_target.to_owned()),
+            ..rocm_core::HostGpuSummary::default()
+        }
+    }
+
+    #[test]
+    fn serve_notes_pair_low_vram_with_the_vllm_utilization_hint() {
+        // A busy discrete card that trips the low-VRAM warning: on vLLM the note
+        // must also carry the concrete `--gpu-memory-utilization` workaround, so
+        // the interactive summary tells the user how to avoid the OOM.
+        let busy = [vram(0, 182_000, 192_000)];
+        let notes = collect_serve_notes(
+            false,
+            &GpuSelection::Auto,
+            false,
+            &[0],
+            Some(&busy),
+            None,
+            Some(&host_gpu("gfx1100")),
+            true,
         );
-        assert_eq!(parse_gpu_memory_utilization(Some("1")).unwrap(), Some(1.0));
-    }
-
-    #[test]
-    fn generation_defaults_inject_override_generation_config_for_vllm() {
-        // vLLM has no raw sampling flags: all three controls collapse into a single
-        // `--override-generation-config` JSON with `--max-tokens` mapped to the
-        // engine's `max_new_tokens` output cap.
-        let hint = engine_recipe_with_generation_defaults(
-            "vllm",
-            None,
-            ServeGenerationDefaults {
-                temperature: Some(0.5),
-                top_p: Some(0.25),
-                max_tokens: Some(128),
-            },
-        )
-        .expect("vllm defaults are supported")
-        .expect("supplied defaults should synthesize a vllm hint");
-        assert_eq!(hint.engine, "vllm");
-        assert_eq!(hint.required_flags.len(), 2);
-        assert_eq!(hint.required_flags[0], "--override-generation-config");
-        let config: serde_json::Value =
-            serde_json::from_str(&hint.required_flags[1]).expect("config is valid JSON");
-        assert_eq!(config["temperature"], 0.5);
-        assert_eq!(config["top_p"], 0.25);
-        assert_eq!(config["max_new_tokens"], 128);
-    }
-
-    #[test]
-    fn generation_defaults_include_only_supplied_values() {
-        // Unset controls are omitted so the engine keeps its own defaults.
-        let hint = engine_recipe_with_generation_defaults(
-            "vllm",
-            None,
-            ServeGenerationDefaults {
-                temperature: Some(0.25),
-                top_p: None,
-                max_tokens: None,
-            },
-        )
-        .expect("vllm defaults are supported")
-        .expect("a single supplied default still synthesizes a hint");
-        let config: serde_json::Value =
-            serde_json::from_str(&hint.required_flags[1]).expect("config is valid JSON");
-        assert_eq!(config["temperature"], 0.25);
-        assert!(config.get("top_p").is_none());
-        assert!(config.get("max_new_tokens").is_none());
-    }
-
-    #[test]
-    fn generation_defaults_merge_with_recipe_authored_config() {
-        // CLI values win, but authored keys the CLI does not set are preserved and
-        // exactly one `--override-generation-config` pair remains.
-        let authored = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec![
-                "--enable-auto-tool-choice".to_owned(),
-                "--override-generation-config".to_owned(),
-                "{\"temperature\":0.9,\"repetition_penalty\":1.1}".to_owned(),
-            ],
-            ..EngineRecipeHint::default()
-        };
-        let hint = engine_recipe_with_generation_defaults(
-            "vllm",
-            Some(authored),
-            ServeGenerationDefaults {
-                temperature: Some(0.25),
-                top_p: Some(0.5),
-                max_tokens: None,
-            },
-        )
-        .expect("vllm defaults are supported")
-        .unwrap();
-        assert_eq!(
-            hint.required_flags
+        assert!(
+            notes.iter().any(|entry| entry.contains("has only")),
+            "the low-VRAM warning must be present: {notes:?}"
+        );
+        assert!(
+            notes
                 .iter()
-                .filter(|flag| *flag == "--override-generation-config")
-                .count(),
-            1
+                .any(|entry| entry.contains("--gpu-memory-utilization")),
+            "vLLM low-VRAM notes must hint the utilization workaround: {notes:?}"
         );
-        assert_eq!(hint.required_flags[0], "--enable-auto-tool-choice");
-        let config: serde_json::Value =
-            serde_json::from_str(hint.required_flags.last().unwrap()).unwrap();
-        assert_eq!(config["temperature"], 0.25);
-        assert_eq!(config["top_p"], 0.5);
-        assert_eq!(config["repetition_penalty"], 1.1);
-    }
 
-    #[test]
-    fn generation_defaults_absent_or_non_vllm_pass_through() {
-        // No controls supplied: the hint flows through unchanged.
+        // The literal fragments the GPU-lane scenario
+        // `@id:serve-vllm-low-vram-oom-guidance` matches on. That scenario runs
+        // only where a real card exists, so pin the wording here too: a rename
+        // then fails on every lane rather than silently on the one lane that can
+        // observe it. `GPU 0 has only` is what makes the warning provably about
+        // the *pinned* device; `vLLM reserves ~90%` is what distinguishes the
+        // pre-launch hint from any other line that merely names the flag.
         assert!(
-            engine_recipe_with_generation_defaults(
-                "vllm",
-                None,
-                ServeGenerationDefaults::default()
-            )
-            .unwrap()
-            .is_none()
+            notes.iter().any(|entry| entry.contains("GPU 0 has only")),
+            "the warning must name the selected GPU: {notes:?}"
         );
         assert!(
-            engine_recipe_with_generation_defaults(
-                "unknown",
-                None,
-                ServeGenerationDefaults {
-                    temperature: Some(0.5),
-                    top_p: Some(0.5),
-                    max_tokens: Some(64),
-                },
-            )
-            .is_err()
+            notes
+                .iter()
+                .any(|entry| entry.contains("vLLM reserves ~90%")),
+            "the hint must explain vLLM's total-VRAM reservation: {notes:?}"
         );
-    }
 
-    #[test]
-    fn generation_defaults_translate_to_lemonade_llama_server_flags() {
-        let hint = engine_recipe_with_generation_defaults(
-            "lemonade",
+        // The same busy card on a non-vLLM engine keeps the warning but omits the
+        // vLLM-only knob, which that engine cannot honor.
+        let lemonade = collect_serve_notes(
+            false,
+            &GpuSelection::Auto,
+            false,
+            &[0],
+            Some(&busy),
             None,
-            ServeGenerationDefaults {
-                temperature: Some(0.5),
-                top_p: Some(0.25),
-                max_tokens: Some(128),
-            },
-        )
-        .expect("lemonade defaults are supported")
-        .expect("defaults synthesize a recipe");
-        assert_eq!(
-            hint.required_flags,
-            [
-                "--temperature",
-                "0.5",
-                "--top-p",
-                "0.25",
-                "--n-predict",
-                "128"
-            ]
+            Some(&host_gpu("gfx1100")),
+            false,
+        );
+        assert!(
+            lemonade.iter().any(|entry| entry.contains("has only")),
+            "the low-VRAM warning still fires for other engines: {lemonade:?}"
+        );
+        assert!(
+            !lemonade
+                .iter()
+                .any(|entry| entry.contains("--gpu-memory-utilization")),
+            "non-vLLM engines must not be told to pass a vLLM-only flag: {lemonade:?}"
         );
     }
 
     #[test]
-    fn generation_defaults_preserve_unset_lemonade_recipe_flags() {
-        // Only --temperature is supplied via CLI; an authored --top-p already
-        // present in the recipe must survive untouched, mirroring the vLLM
-        // merge behavior instead of being deleted.
-        let authored = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "lemonade".to_owned(),
-            required_flags: vec!["--top-p".to_owned(), "0.9".to_owned()],
-            ..EngineRecipeHint::default()
+    fn a_startup_stop_starts_supervision_and_keeps_its_own_error() {
+        use std::cell::Cell;
+        let stop = || -> anyhow::Error {
+            serve_progress::ServeStartupFailed {
+                message: "qwen on vllm stopped making download progress".to_owned(),
+                server_running: true,
+            }
+            .into()
         };
-        let hint = engine_recipe_with_generation_defaults(
-            "lemonade",
-            Some(authored),
-            ServeGenerationDefaults {
-                temperature: Some(0.5),
-                top_p: None,
-                max_tokens: None,
-            },
-        )
-        .expect("lemonade defaults are supported")
-        .expect("supplied defaults should synthesize a hint");
-        assert_eq!(
-            hint.required_flags,
-            ["--top-p", "0.9", "--temperature", "0.5"]
-        );
-    }
+        // Row: startup stop, helper starts. Helper called, nothing to warn.
+        let called = Cell::new(false);
+        let warning = super::supervise_after_launch_error(&stop(), || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(called.get());
+        assert_eq!(warning, None);
 
-    #[test]
-    fn engine_recipe_enables_tool_choice_reflects_flags() {
-        assert!(!engine_recipe_enables_tool_choice(None));
-        let without = EngineRecipeHint {
-            contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
-            engine: "vllm".to_owned(),
-            required_flags: vec!["--reasoning-parser".to_owned(), "qwen3".to_owned()],
-            ..EngineRecipeHint::default()
-        };
-        assert!(!engine_recipe_enables_tool_choice(Some(&without)));
-        let with = engine_recipe_with_tool_call_override("vllm", None, Some("hermes"));
-        assert!(engine_recipe_enables_tool_choice(with.as_ref()));
+        // Row: startup stop, helper fails. The warning names the helper
+        // error; the startup failure is still what the caller returns.
+        let warning = super::supervise_after_launch_error(&stop(), || anyhow::bail!("no daemon"))
+            .expect("a helper that failed is reported");
+        assert!(
+            warning.starts_with("warning: the background helper did not start"),
+            "{warning}"
+        );
+        assert!(warning.contains("no daemon"), "{warning}");
+
+        // Row: the server ended (engine failed, process exited). It was
+        // settled and reported as failed, so no helper is started to restart
+        // it behind that error.
+        let called = Cell::new(false);
+        let ended: anyhow::Error = serve_progress::ServeStartupFailed {
+            message: "qwen on vllm failed: the server process exited".to_owned(),
+            server_running: false,
+        }
+        .into();
+        let warning = super::supervise_after_launch_error(&ended, || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(!called.get(), "an ended launch starts no helper");
+        assert_eq!(warning, None);
+
+        // Row: any other launch error. No helper.
+        let called = Cell::new(false);
+        let warning = super::supervise_after_launch_error(&anyhow::anyhow!("spawn failed"), || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(
+            !called.get(),
+            "a launch that never ran a server starts no helper"
+        );
+        assert_eq!(warning, None);
     }
 }

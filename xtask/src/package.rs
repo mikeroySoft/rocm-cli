@@ -4,9 +4,7 @@
 
 //! Build a release distribution bundle in pure Rust.
 //!
-//! Produces the same external artifact contract the former
-//! `scripts/package-{linux,windows}-release` scripts did, from one
-//! cross-platform command:
+//! Produces the release artifacts from one cross-platform command:
 //!
 //! * a top-level `<dist>/` directory holding `bin/rocm[.exe]`, `bin/rocmd[.exe]`,
 //!   `README.md`, `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform
@@ -17,7 +15,7 @@
 //!   (`<lowercase-hex>  <archive-file-name>`, two spaces);
 //! * a detached `<archive>.sig` when a signing key is configured.
 //!
-//! Signing inputs come from the environment for parity with the old scripts:
+//! Signing inputs come from the environment:
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PATH` (a PEM file) or
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM). Set
 //! `ROCM_CLI_REQUIRE_SIGNATURE` to a truthy value to fail unless a key is
@@ -28,7 +26,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rocm_core::sign_rsa_pkcs1_sha256_signature;
-use sha2::{Digest, Sha256};
 
 use crate::paths::{binary_name, release_binary_dir, workspace_root};
 
@@ -210,7 +207,10 @@ fn copy_required(source: &Path, destination: &Path) -> Result<()> {
 
 /// Build `<dist>.tar.gz` containing the bundle directory as its top-level entry,
 /// mirroring `(cd output; tar -cf dist.tar dist) && gzip dist.tar`.
-#[cfg(not(windows))]
+///
+/// Built on Windows too under test, though `package` writes a zip there, so the
+/// tar headers this writes are read on every host (`tar_bundle_from_package_code`).
+#[cfg(any(not(windows), test))]
 fn targz_bundle(output_root: &Path, dist_name: &str, archive_path: &Path) -> Result<()> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -249,9 +249,13 @@ fn zip_bundle(bundle_dir: &Path, archive_path: &Path, dist_name: &str) -> Result
     collect_files(bundle_dir, &mut entries)?;
     entries.sort();
     for absolute in entries {
-        let relative = absolute
-            .strip_prefix(bundle_dir)
-            .expect("collected path is under the bundle dir");
+        let relative = absolute.strip_prefix(bundle_dir).with_context(|| {
+            format!(
+                "collected {} outside the bundle dir {}",
+                absolute.display(),
+                bundle_dir.display()
+            )
+        })?;
         // Top-level entry is the `<dist>/...` bundle directory, with `/`
         // separators regardless of host, matching the tar layout.
         let name = format!("{dist_name}/{}", to_zip_path(relative));
@@ -300,13 +304,12 @@ fn to_zip_path(relative: &Path) -> String {
 }
 
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
-/// `<lowercase-hex>  <archive-file-name>` (two spaces), matching both scripts so
-/// existing installers and release-readiness checks keep working.
-fn write_checksum(archive: &Path) -> Result<PathBuf> {
+/// `<lowercase-hex>  <archive-file-name>` (two spaces): the form the installers
+/// verify and `cargo xtask verify-dist` reads.
+pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
     let bytes =
         fs::read(archive).with_context(|| format!("failed to read {}", archive.display()))?;
-    let digest = Sha256::digest(&bytes);
-    let hex = hex_lower(&digest);
+    let hex = rocm_core::crypto::sha256_hex(&bytes);
     let file_name = archive
         .file_name()
         .context("archive path has no file name")?
@@ -318,19 +321,11 @@ fn write_checksum(archive: &Path) -> Result<PathBuf> {
     Ok(checksum_path)
 }
 
-/// Lowercase hex encoding of a byte slice.
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive),
-/// matching the old scripts' parsing.
-fn is_truthy(value: &str) -> bool {
+/// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive).
+/// This is a fixed allow-list of its own, not the installers' switch parser:
+/// `install.sh` and `install.ps1` also accept `0`, `false`, `no` and `off`, and
+/// refuse any other value, where this reads every other value as off.
+pub(crate) fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -423,6 +418,79 @@ fn report_created(archive: &Path, checksum: &Path, signature: Option<&Path>) {
     }
 }
 
+/// Give a placeholder file the execute bits a Linux bundle's executables carry.
+#[cfg(test)]
+#[cfg(unix)]
+fn mark_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A Windows file has no execute bit to set, and the gate checks none in a `.zip`
+/// (`required_for_archive` in `verify_dist_archive.rs` lists no executables for one).
+#[cfg(test)]
+#[cfg(not(unix))]
+const fn mark_executable(_path: &Path) {}
+
+/// Stage, archive, checksum and sign a bundle with the functions [`run`] uses for
+/// each step (signing through `sign_archive_with`, which `sign_archive` calls once
+/// it has the key), from a scratch workspace of placeholder files, and return its
+/// archive. The `verify-dist` tests check it.
+#[cfg(test)]
+pub(crate) fn build_signed_test_bundle(
+    scratch: &Path,
+    output_root: &Path,
+    dist_name: &str,
+    private_pem: &str,
+) -> PathBuf {
+    let root = scratch.join("ws");
+    let bin_dir = root.join("target/release");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    for binary in ["rocm", "rocmd"] {
+        let path = bin_dir.join(binary_name(binary));
+        fs::write(&path, format!("{binary}-bytes")).expect("write binary");
+        mark_executable(&path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(root.join(name), format!("{name}-content")).expect("write top-level file");
+    }
+    let installer = root.join(PLATFORM_INSTALLER);
+    fs::write(&installer, "installer-content").expect("write installer");
+    mark_executable(&installer);
+
+    let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name);
+    plan.stage().expect("stage");
+    let archive = plan.archive().expect("archive");
+    write_checksum(&archive).expect("checksum");
+    sign_archive_with(&archive, Some(private_pem.to_owned()), true)
+        .expect("sign")
+        .expect("signature path");
+    archive
+}
+
+/// A Linux-shaped bundle (`bin/rocm`, `bin/rocmd`, the shared files and `install.sh`,
+/// the executables marked) archived by [`targz_bundle`], the function that writes the
+/// `.tar.gz` of a Linux release, on whatever host the test runs. [`BundlePlan`] picks
+/// the archive format by host, so on Windows it would write a zip; this is the seam
+/// that lets a test judge the tar headers there too. On Windows `mark_executable` does
+/// nothing, so the archive has no execute bits.
+#[cfg(test)]
+pub(crate) fn tar_bundle_from_package_code(output_root: &Path, dist_name: &str) -> PathBuf {
+    let bundle = output_root.join(dist_name);
+    for relative in ["bin/rocm", "bin/rocmd", "install.sh"] {
+        let path = bundle.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("bundle dir");
+        fs::write(&path, format!("{relative}-bytes")).expect("write file");
+        mark_executable(&path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(bundle.join(name), format!("{name}-content")).expect("write shared file");
+    }
+    let archive = output_root.join(format!("{dist_name}.tar.gz"));
+    targz_bundle(output_root, dist_name, &archive).expect("archive");
+    archive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,11 +507,6 @@ mod tests {
         // Known SHA-256 of "hello world".
         let expected_hex = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
         assert_eq!(contents, format!("{expected_hex}  bundle.tar.gz\n"));
-    }
-
-    #[test]
-    fn hex_lower_pads_and_lowercases() {
-        assert_eq!(hex_lower(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
     }
 
     #[test]

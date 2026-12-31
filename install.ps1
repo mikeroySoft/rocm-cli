@@ -1,3 +1,7 @@
+# Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
 param(
     [Parameter(Position = 0)]
     [string] $Channel = $env:ROCM_CLI_CHANNEL,
@@ -21,6 +25,99 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# [Console]::IsOutputRedirected is checked alongside NO_COLOR so piped or
+# logged output carries no color. It is also a conservative guard for hosts
+# with no real console (WinRM, scheduled tasks), where Write-Host
+# -ForegroundColor may fail; not reproduced here. Note that "redirected" is
+# not the same thing as "no console attached".
+$script:NoColor = (-not [string]::IsNullOrEmpty($env:NO_COLOR)) -or [Console]::IsOutputRedirected
+
+function Write-Step {
+    param([string] $Message)
+    if ($script:NoColor) {
+        Write-Host "==> $Message"
+    } else {
+        Write-Host "==> " -ForegroundColor Cyan -NoNewline
+        Write-Host $Message
+    }
+}
+
+function Write-Detail {
+    param([string] $Message)
+    Write-Host "  $Message"
+}
+
+function Write-Ok {
+    param([string] $Message)
+    if ($script:NoColor) {
+        Write-Host ":: $Message"
+    } else {
+        Write-Host ":: " -ForegroundColor Green -NoNewline
+        Write-Host $Message
+    }
+}
+
+function Write-CompletionBanner {
+    param([string] $Cmd, [string] $NextHint)
+    # Kept ASCII-only so the file needs no BOM (a BOM breaks `irm | iex` on
+    # Windows PowerShell 5.1): the art is drawn with placeholder letters and
+    # expanded to box-drawing characters here.
+    $art = @'
+ ######T  ######T  ######T###T   ###T     ######T##T     ##T
+ ##F==##T##F===##T##F====J####T ####|    ##F====J##|     ##|
+ ######FJ##|   ##|##|     ##F####F##|    ##|     ##|     ##|
+ ##F==##T##|   ##|##|     ##|L##FJ##|    ##|     ##|     ##|
+ ##|  ##|L######FJL######T##| L=J ##|    L######T#######T##|
+ L=J  L=J L=====J  L=====JL=J     L=J     L=====JL======JL=J
+'@
+    $glyphs = @{
+        '#' = [char]0x2588; '=' = [char]0x2550; '|' = [char]0x2551
+        'T' = [char]0x2557; 'F' = [char]0x2554; 'L' = [char]0x255A
+        'J' = [char]0x255D
+    }
+    $art = -join ($art.ToCharArray() | ForEach-Object {
+        if ($glyphs.ContainsKey([string] $_)) { $glyphs[[string] $_] } else { $_ }
+    })
+    # The caption stays outside the substitution: `@{}` keys are
+    # case-insensitive, so the placeholders would also rewrite its letters.
+    $art += "`n`n        Local AI on AMD GPUs $([char] 0x2014) one binary, zero setup"
+    # Only the glyphs need UTF-8, and only a real console needs the switch:
+    # redirected output keeps whatever encoding its consumer already expects.
+    # Restored afterwards because under `irm | iex` this is the user's session.
+    $prevEncoding = $null
+    if (-not [Console]::IsOutputRedirected) {
+        try {
+            $prevEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        } catch {
+            Write-Verbose "Could not set console output encoding to UTF-8: $_"
+            $prevEncoding = $null
+        }
+    }
+    try {
+        # Art only for an interactive console; redirected output gets the
+        # plain "Get started" block.
+        if (-not [Console]::IsOutputRedirected) {
+            if ($script:NoColor) {
+                Write-Host $art
+            } else {
+                Write-Host $art -ForegroundColor Cyan
+            }
+            Write-Host ""
+        }
+        Write-Host "Get started:"
+        Write-Host ("  {0,-20} # {1}" -f "$Cmd install sdk", "set up a managed ROCm runtime")
+        Write-Host ("  {0,-20} # {1}" -f "$Cmd serve qwen", "serve a small built-in assistant model")
+        Write-Host ("  {0,-20} # {1}" -f "$Cmd", "open the launcher")
+        Write-Host ""
+        Write-Host $NextHint
+    } finally {
+        if ($null -ne $prevEncoding) {
+            [Console]::OutputEncoding = $prevEncoding
+        }
+    }
+}
+
 function Fail {
     param([string] $Message)
     Write-Error "rocm-cli installer: $Message"
@@ -34,13 +131,32 @@ function Confirm-Command {
     }
 }
 
-function Test-Truthy {
-    param([string] $Value)
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+# Boolean switches. Every one is read through this, so they all accept the same
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
+# off. An unset, empty or blank value is the switch's default. Anything else is
+# refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
+# back to off would install an unverified bundle without saying so. install.sh's
+# parse_switch accepts the same spellings and words the refusal the same way.
+function Get-BoolSwitch {
+    param(
+        [string] $Name,
+        [string] $Value,
+        [bool] $Default
+    )
+    # Only spaces, tabs and line breaks are ignored, as in install.sh: .NET's own
+    # Trim() also strips other Unicode whitespace, which install.sh would refuse.
+    $normalized = if ($null -eq $Value) { "" } else { $Value.Trim([char[]]@(" ", "`t", "`r", "`n")).ToLowerInvariant() }
+    if ($normalized.Length -eq 0) {
+        return $Default
+    }
+    if ($normalized -in @("1", "true", "yes", "on")) {
+        return $true
+    }
+    if ($normalized -in @("0", "false", "no", "off")) {
         return $false
     }
-    $normalized = $Value.Trim().ToLowerInvariant()
-    $normalized -in @("1", "true", "yes", "on")
+    Fail "invalid value for ${Name}: '$Value' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)"
 }
 
 function Resolve-InstallerPath {
@@ -75,14 +191,21 @@ function Convert-FileUriToPath {
     return $null
 }
 
-# Pinned production release signing public keys (trust roots). These stay empty
-# until the repository owner publishes production keys (see docs/release-trust.md,
-# "Remaining Owner Step"). While empty, release installs keep the opt-in behavior:
-# a signature is verified only when a key is supplied via the parameters/env vars
-# or ROCM_CLI_REQUIRE_SIGNATURE=1. Once populated, release-channel installs verify
-# signatures by default with these keys as trust roots. Two slots support
-# zero-downtime key rotation: a release signed with either the current or the
-# pre-staged next key verifies, so the next key is trusted before its first use.
+# Pinned production release signing public keys (trust roots). The Current slot
+# holds the key that releases up to the signing-key rotation were signed with,
+# whose canonical copy is docs/keys/rocm-cli-release-current-public.pem; the Next
+# slot holds the key that signs releases since, whose canonical copy is
+# docs/keys/rocm-cli-release-next-public.pem. Resolve-SigningPublicKey falls
+# back to these keys whenever no key is passed with -SigningPublicKeyPath/-SigningPublicKeyPem (or
+# ROCM_CLI_SIGNING_PUBLIC_KEY_PATH/ROCM_CLI_SIGNING_PUBLIC_KEY_PEM), so while a
+# release key is pinned every install on any channel except a pr-<number>
+# channel verifies the detached signature and a missing .sig sidecar fails it,
+# whether ROCM_CLI_REQUIRE_SIGNATURE is unset or 0. A pr-<number> channel
+# installs an unsigned CI bundle and empties this list. A key supplied that way replaces
+# these keys rather than adding to them. Two slots support zero-downtime key
+# rotation: a release signed with either the current or the next key verifies,
+# so releases published before the rotation keep verifying and the next key was
+# trusted before its first use.
 $PinnedReleasePublicKeyCurrent = @"
 -----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxuyScR/BzV+kuXqWAHtE
@@ -94,11 +217,39 @@ ultUtiz4emTfXDCb2RptOgoydBA+mu9z6O4eVF8S5dVr/S834SK6dD2fWHNnT0dc
 JwIDAQAB
 -----END PUBLIC KEY-----
 "@
-$PinnedReleasePublicKeyNext = ""
+$PinnedReleasePublicKeyNext = @"
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwc0JnO8ZVa5ZXk33G/ws
+E0M+njW09r4wKt5P/vYHAhd0gCn/WlDtYSJI19rNw/BYufQSzhbS7GCXrZ6Km8je
+uErYy/nFRab0sybTFGegoZRjO9cpzkztKzXTqUZdVV798z+5gah70XQCfw/KK+nw
+1q+MxOJ4CxlhJGOshQmfy/FDHkJfnWk4wmMUDO40686IquoyRKClzMeJILpBHwXT
+/7fZGo47UdMD4WNIDDKsSaNrPYYOqcUjyryPyw016kyYEEOogNwB90ItfUy0jKdL
+QvnuL8ASGvOn3tTig73gS+sN84Ks/cG/viwMMAuTXTadUNkzFOzH1qzWZNtXGppP
+jQIDAQAB
+-----END PUBLIC KEY-----
+"@
 
 function Test-HasPinnedReleaseKey {
     return (-not [string]::IsNullOrWhiteSpace($PinnedReleasePublicKeyCurrent)) `
         -or (-not [string]::IsNullOrWhiteSpace($PinnedReleasePublicKeyNext))
+}
+
+# Where the signing key comes from: path or pem when the user named one, else
+# pinned. Resolve-SigningPublicKey, the pull request channel's key check and the
+# signature line all decide from this, so none can disagree with the others.
+function Get-SigningKeyOrigin {
+    param(
+        [string] $KeyPath,
+        [string] $KeyPem
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+        return "path"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+        return "pem"
+    }
+    return "pinned"
 }
 
 # Return the candidate signing public keys as an array of file paths. An explicit
@@ -111,11 +262,12 @@ function Resolve-SigningPublicKey {
         [string] $TempRoot
     )
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+    $origin = Get-SigningKeyOrigin $KeyPath $KeyPem
+    if ($origin -eq "path") {
         return @((Resolve-InstallerPath $KeyPath))
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+    if ($origin -eq "pem") {
         $path = Join-Path $TempRoot "rocm-cli-signing-public-key.pem"
         Set-Content -LiteralPath $path -Value $KeyPem -Encoding ascii
         return @($path)
@@ -168,6 +320,68 @@ function Save-File {
     } catch {
         Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue
         Fail "${FailureMessage}: $($_.Exception.Message)"
+    }
+}
+
+# Resolve pull request $PrNumber to the CI artifact built from its current head
+# and download it into $DestDir, so the checks and the install run exactly as
+# they do for any archive. Artifacts are not public downloads, so this needs the
+# GitHub CLI signed in (or GH_TOKEN set). The newest CI run for the head commit
+# that still has its artifact wins. A run whose later jobs failed still uploads
+# one, so the run's result is printed rather than required.
+function Get-PrBundle {
+    param(
+        [string] $Repo,
+        [string] $PrNumber,
+        [string] $ArtifactName,
+        [string] $DestDir
+    )
+
+    Confirm-Command gh
+    $head = (& gh pr view $PrNumber -R $Repo --json headRefOid --jq .headRefOid | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        Fail "could not look up pull request #$PrNumber in $Repo (is gh signed in? try: gh auth login)"
+    }
+    if ([string]::IsNullOrWhiteSpace($head)) {
+        Fail "pull request #$PrNumber has no head commit"
+    }
+    $short = $head.Substring(0, [Math]::Min(7, $head.Length))
+
+    $runsJson = (& gh api "repos/$Repo/actions/runs?head_sha=$head&event=pull_request&per_page=100" | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        Fail "could not list CI runs for pull request #$PrNumber"
+    }
+    $runs = @(($runsJson | ConvertFrom-Json).workflow_runs | Where-Object { $_.path -eq ".github/workflows/ci.yml" })
+    if ($runs.Count -eq 0) {
+        Fail "no CI run found for pull request #$PrNumber at $short; CI may not have started (a first-time contributor's run waits for approval)"
+    }
+
+    $found = $null
+    foreach ($run in $runs) {
+        $artifactsJson = (& gh api "repos/$Repo/actions/runs/$($run.id)/artifacts?name=$ArtifactName" | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            Write-Detail "note: could not list the artifacts of CI run $($run.id); trying the next run"
+            continue
+        }
+        $live = @(($artifactsJson | ConvertFrom-Json).artifacts | Where-Object { -not $_.expired })
+        if ($live.Count -gt 0) {
+            $found = $run
+            break
+        }
+    }
+    if ($null -eq $found) {
+        Fail "no downloadable $ArtifactName build for pull request #$PrNumber at $short; builds are kept for 7 days and only made for changes that touch code, so push a commit or re-run CI"
+    }
+
+    $conclusion = if ($found.conclusion) { $found.conclusion } else { "-" }
+    Write-Detail "pull request: #$PrNumber at $short"
+    Write-Detail "CI run: $($found.id) ($($found.status)/$conclusion)"
+    Write-Detail "note: this is an unreviewed, unsigned build of the pull request; only its checksum is verified"
+
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    & gh run download $found.id -R $Repo -n $ArtifactName -D $DestDir
+    if ($LASTEXITCODE -ne 0) {
+        Fail "failed to download the $ArtifactName artifact from run $($found.id)"
     }
 }
 
@@ -409,7 +623,7 @@ function Write-MinimalConfigIfMissing {
     $configDir = Get-RocmConfigDir
     $configPath = Join-Path $configDir "config.json"
     if (Test-Path -LiteralPath $configPath -PathType Leaf) {
-        Write-Host "config: existing $configPath"
+        Write-Detail "config: existing $configPath"
         return
     }
 
@@ -425,9 +639,6 @@ function Write-MinimalConfigIfMissing {
   "telemetry": {
     "mode": "local"
   },
-  "permissions": {
-    "mode": "ask"
-  },
   "setup": {
     "completed": false
   }
@@ -435,7 +646,7 @@ function Write-MinimalConfigIfMissing {
 '@
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($configPath, $json + [Environment]::NewLine, $utf8NoBom)
-    Write-Host "config: created $configPath"
+    Write-Detail "config: created $configPath"
 }
 
 function Expand-RocmArchive {
@@ -543,22 +754,29 @@ function Add-InstallDirToUserPath {
     }
 
     if ($userPathAlreadyConfigured) {
-        Write-Host "user PATH already configured:"
-        Write-Host "  path: $Path"
+        Write-Detail "user PATH already configured:"
+        Write-Detail "path: $Path"
     } else {
-        Write-Host "user PATH updated:"
-        Write-Host "  added: $Path"
-        Write-Host "  new PowerShell windows can run: rocm"
+        Write-Ok "user PATH updated:"
+        Write-Detail "added: $Path"
+        Write-Detail "install record of these edits: $recordPath"
+        Write-Detail "new PowerShell windows can run: rocm"
     }
 
     if ($processPathAlreadyConfigured) {
-        Write-Host "installer PATH already configured:"
-        Write-Host "  path: $Path"
+        Write-Detail "installer PATH already configured:"
+        Write-Detail "path: $Path"
     } else {
-        Write-Host "installer PATH updated:"
-        Write-Host "  this PowerShell process can run: rocm"
+        Write-Ok "installer PATH updated:"
+        Write-Detail "this PowerShell process can run: rocm"
     }
 }
+
+# Read every switch up front, so a bad value stops the installer before it
+# downloads or changes anything, whichever path it would have taken.
+$envRequireSignature = Get-BoolSwitch "ROCM_CLI_REQUIRE_SIGNATURE" $env:ROCM_CLI_REQUIRE_SIGNATURE $false
+$envUpdateUserPath = Get-BoolSwitch "ROCM_CLI_UPDATE_USER_PATH" $env:ROCM_CLI_UPDATE_USER_PATH $true
+$envUpdateShellPath = Get-BoolSwitch "ROCM_CLI_UPDATE_SHELL_PATH" $env:ROCM_CLI_UPDATE_SHELL_PATH $true
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
     $Repo = "ROCm/rocm-cli"
@@ -594,18 +812,39 @@ switch ($architecture) {
 
 $platformOs = "windows"
 
-switch ($Channel) {
-    "nightly" {
-        $assetBase = "rocm-cli-nightly-$platformOs-$platformArch.$ArchiveExtension"
-        $releasePath = "releases/download/nightly"
+# `pr-<number>` installs the bundle CI built for that pull request, which is a
+# workflow artifact rather than a release asset: see Get-PrBundle.
+$prNumber = ""
+# Case-sensitive, as in install.sh: PR-1234 is not a pull request channel.
+if ($Channel -clike "pr-*") {
+    # \z, not $: a trailing newline must not pass for a number.
+    if ($Channel -cnotmatch '^pr-[0-9]+\z') {
+        Fail "invalid channel: $Channel (a pull request channel is pr-<number>, for example pr-1234)"
     }
-    "release" {
-        $assetBase = "rocm-cli-$platformOs-$platformArch.$ArchiveExtension"
-        $releasePath = "releases/latest/download"
+    if (-not [string]::IsNullOrWhiteSpace($DownloadBase)) {
+        Fail "ROCM_CLI_DOWNLOAD_BASE cannot be combined with the $Channel channel: the build comes from CI, not from release assets"
     }
-    default {
-        $assetBase = "rocm-cli-$platformOs-$platformArch.$ArchiveExtension"
-        $releasePath = "releases/download/$Channel"
+    $prNumber = $Channel.Substring(3)
+}
+
+if ($prNumber) {
+    # CI packages the pull request bundle as a zip, whatever ArchiveExtension says.
+    $assetBase = "rocm-cli-pr-$platformOs-$platformArch.zip"
+    $releasePath = ""
+} else {
+    switch ($Channel) {
+        "nightly" {
+            $assetBase = "rocm-cli-nightly-$platformOs-$platformArch.$ArchiveExtension"
+            $releasePath = "releases/download/nightly"
+        }
+        "release" {
+            $assetBase = "rocm-cli-$platformOs-$platformArch.$ArchiveExtension"
+            $releasePath = "releases/latest/download"
+        }
+        default {
+            $assetBase = "rocm-cli-$platformOs-$platformArch.$ArchiveExtension"
+            $releasePath = "releases/download/$Channel"
+        }
     }
 }
 
@@ -630,11 +869,17 @@ $shaPath = "$archivePath.sha256"
 $sigPath = "$archivePath.sig"
 $extractDir = Join-Path $tempRoot "extract"
 $manifestPath = Join-Path $InstallDir ".rocm-cli-manifest"
-$signatureRequired = $RequireSignature -or (Test-Truthy $env:ROCM_CLI_REQUIRE_SIGNATURE)
-# Production default: once release trust roots are pinned, release-channel installs
-# always verify. An unset or 0 ROCM_CLI_REQUIRE_SIGNATURE does not lower this
-# floor; pass -SigningPublicKeyPath/-Pem (or the env vars) to point at an
-# alternate key (e.g. a private mirror) instead.
+$signatureRequired = $RequireSignature -or $envRequireSignature
+# This floor changes no outcome while a release key is pinned:
+# Resolve-SigningPublicKey then always returns a key, and that alone makes the
+# check below verify. If both pinned slots were emptied,
+# Test-HasPinnedReleaseKey is false and the floor does not fire either, so a
+# release install with no key supplied would skip verification, unless
+# -RequireSignature or ROCM_CLI_REQUIRE_SIGNATURE=1 is given, which makes it
+# fail for want of a key. The floor is left as it is on purpose: making a release
+# install fail when no key resolves is tracked as ROCMAI-960. Pass
+# -SigningPublicKeyPath/-Pem (or the env vars) to point at an alternate key
+# (e.g. a private mirror).
 if ($Channel -eq "release" -and (Test-HasPinnedReleaseKey)) {
     $signatureRequired = $true
 }
@@ -643,14 +888,35 @@ try {
     New-Item -ItemType Directory -Force -Path $tempRoot, $extractDir | Out-Null
     $signingPublicKeys = @(Resolve-SigningPublicKey $SigningPublicKeyPath $SigningPublicKeyPem $tempRoot)
 
-    Write-Host "rocm-cli installer"
-    Write-Host "  repo: $Repo"
-    Write-Host "  channel: $Channel"
-    Write-Host "  install_dir: $InstallDir"
-    Write-Host "  download: $archiveUrl"
+    Write-Step "rocm-cli installer"
+    Write-Detail "repo: $Repo"
+    Write-Detail "channel: $Channel"
+    Write-Detail "install_dir: $InstallDir"
 
-    Save-File $archiveUrl $archivePath
-    Save-File $shaUrl $shaPath
+    if ($prNumber) {
+        # CI does not sign pull request bundles, so the pinned release keys do
+        # not apply to them: a key is used only when one was named explicitly
+        # or a signature was required, and then the missing .sig fails the
+        # install.
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
+            $signingPublicKeys = @()
+        }
+        $prDir = Join-Path $tempRoot "pr-artifact"
+        Get-PrBundle $Repo $prNumber ([IO.Path]::GetFileNameWithoutExtension($assetBase)) $prDir
+        Write-Detail "archive: $(Join-Path $prDir $assetBase)"
+        foreach ($sidecar in @("", ".sha256", ".sig")) {
+            $source = Join-Path $prDir "$assetBase$sidecar"
+            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                Copy-Item -LiteralPath $source -Destination "$archivePath$sidecar" -Force
+            } elseif ($sidecar -ne ".sig") {
+                Fail "the pull request artifact did not contain $assetBase$sidecar"
+            }
+        }
+    } else {
+        Write-Detail "download: $archiveUrl"
+        Save-File $archiveUrl $archivePath
+        Save-File $shaUrl $shaPath
+    }
 
     $expected = Get-ExpectedSha256 $shaPath
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
@@ -660,11 +926,26 @@ try {
 
     if ($signatureRequired -or ($signingPublicKeys.Count -gt 0)) {
         if ($signingPublicKeys.Count -eq 0) {
+            # Only a pull request channel gets here with a signature required
+            # and no key by design; naming a key would send the user to a
+            # second failure, since CI never signs these bundles.
+            if ($prNumber) {
+                Fail "a signature cannot be required for the $Channel channel: CI does not sign pull request builds"
+            }
             Fail "signature verification requires ROCM_CLI_SIGNING_PUBLIC_KEY_PATH, ROCM_CLI_SIGNING_PUBLIC_KEY_PEM, -SigningPublicKeyPath, or -SigningPublicKeyPem"
         }
-        Save-File $sigUrl $sigPath "required signature sidecar is missing or unavailable"
+        if (-not $prNumber) {
+            Save-File $sigUrl $sigPath "required signature sidecar is missing or unavailable"
+        } elseif (-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) {
+            Fail "required signature sidecar is missing from the pull request artifact: $assetBase.sig"
+        }
         Confirm-ArchiveSignature $archivePath $sigPath $signingPublicKeys
-        Write-Host "signature verified"
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
+            $signingKeyWords = "the pinned release key"
+        } else {
+            $signingKeyWords = "the key you supplied"
+        }
+        Write-Ok "signature verified: $assetBase against $signingKeyWords"
     }
 
     Expand-RocmArchive $archivePath $extractDir
@@ -681,9 +962,10 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Write-MinimalConfigIfMissing
+    Write-Detail "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: %USERPROFILE%\.rocm); rocm examine --verbose shows them"
 
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-        Write-Host "removing previous rocm-cli install"
+        Write-Step "removing previous rocm-cli install"
         foreach ($installedPath in Get-Content -LiteralPath $manifestPath) {
             if ([string]::IsNullOrWhiteSpace($installedPath)) {
                 continue
@@ -709,31 +991,32 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllLines($manifestPath, [string[]] $manifestEntries, $utf8NoBom)
 
-    Write-Host "installed:"
+    Write-Step "installed:"
     foreach ($entry in $manifestEntries) {
-        Write-Host "  $entry"
+        Write-Detail $entry
     }
+    Write-Detail "install manifest: $manifestPath"
 
     $updateUserPath = -not $NoPathUpdate
-    if ($env:ROCM_CLI_UPDATE_USER_PATH -eq "0" -or $env:ROCM_CLI_UPDATE_SHELL_PATH -eq "0") {
+    if (-not $envUpdateUserPath -or -not $envUpdateShellPath) {
         $updateUserPath = $false
     }
 
     if ($updateUserPath) {
         Add-InstallDirToUserPath $InstallDir
     } elseif (-not (Test-PathInList $env:Path $InstallDir)) {
-        Write-Host "note: $InstallDir is not on PATH"
-        Write-Host "  add it to the user PATH or run:"
-        Write-Host "  `$env:Path = `"$InstallDir;`$env:Path`""
+        Write-Detail "note: $InstallDir is not on PATH"
+        Write-Detail "add it to the user PATH or run:"
+        Write-Detail "`$env:Path = `"$InstallDir;`$env:Path`""
     }
 
-    Write-Host "run:"
     if (Test-PathInList $env:Path $InstallDir) {
-        Write-Host "  rocm examine"
+        $cmd = "rocm"
     } else {
         $rocmExe = Join-Path $InstallDir "rocm.exe"
-        Write-Host "  & `"$rocmExe`" examine"
+        $cmd = "& `"$rocmExe`""
     }
+    Write-CompletionBanner $cmd "Run: $cmd examine"
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

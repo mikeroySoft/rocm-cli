@@ -2,34 +2,173 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The one place every `rocm services <action> <id> --yes` hint is built.
+//! The hints that send the user to a `rocm services` command are built in
+//! [`rocm_core::service_hints`], which `rocm-core`'s own messages also reach;
+//! this module re-exports the builders this crate calls and keeps the helpers
+//! that map a service tool to its verb.
 //!
-//! `main.rs`, `remote/mod.rs`, and `serve_summary.rs` each used to format this
-//! string by hand, and it drifted: `serve_summary.rs`'s stop row printed the
-//! hint without `--yes`, even though the command it names refuses without it
-//! (#417). A caller that needs this text calls a function here instead of
-//! writing another `format!`.
+//! `rocm-dash-tui` may not depend on `rocm-core`, so it keeps a copy of the
+//! hints it prints (`rocm_dash_tui::ui::service_hints`); the tests below hold
+//! that copy to the builders.
 
-/// The directly-runnable `rocm services <action> <id> --yes` hint for a local
-/// managed service. `action` is typically `"stop"` or `"restart"` — whatever
-/// [`crate::service_action_command`] returns for the gate in question — but
-/// any `rocm services` subcommand name that takes `--yes` works, e.g.
-/// `"remove"`.
-pub(crate) fn service_action_hint(action: &str, service_id: &str) -> String {
-    format!("rocm services {action} {service_id} --yes")
+use anyhow::{Result, bail};
+
+use crate::SandboxToolArg;
+
+pub(crate) use rocm_core::service_hints::{
+    PruneHint, ServiceRef, remote_service_stop_hint, remote_services_list_hint,
+    service_action_hint, service_forced_remove_hint, service_logs_follow_hint, service_logs_hint,
+    service_stop_hint, services_list_all_hint, services_list_hint, services_logs_hint,
+    services_overview_hint, services_prune_hint,
+};
+
+pub(crate) fn sandbox_tool_arg_from_service_tool(tool: &str) -> Result<SandboxToolArg> {
+    match tool {
+        "stop_server" => Ok(SandboxToolArg::StopServer),
+        "restart_server" => Ok(SandboxToolArg::RestartServer),
+        other => bail!("unsupported service tool `{other}`"),
+    }
 }
 
-/// The directly-runnable `rocm services stop <id> --yes` hint.
-pub(crate) fn service_stop_hint(service_id: &str) -> String {
-    service_action_hint("stop", service_id)
+pub(crate) fn service_action_command(tool: &str) -> &'static str {
+    match tool {
+        "restart_server" => "restart",
+        "stop_server" => "stop",
+        _ => "run",
+    }
 }
 
-/// The directly-runnable `<remote_cli> services stop <id> --yes` hint for a
-/// service on a remote machine, where `remote_cli` is that machine's own
-/// `rocm` binary name (not necessarily `"rocm"` — it is whatever the remote
-/// session recorded). Callers that feed the result to a transport's `exec`
-/// shell-quote `service_id` themselves before calling this; callers building
-/// human-readable text pass it unquoted.
-pub(crate) fn remote_service_stop_hint(remote_cli: &str, service_id: &str) -> String {
-    format!("{remote_cli} services stop {service_id} --yes")
+pub(crate) fn service_action_verb(tool: &str) -> &'static str {
+    match tool {
+        "restart_server" => "Restarting",
+        "stop_server" => "Stopping",
+        _ => "Changing",
+    }
+}
+
+pub(crate) fn service_action_past_tense(tool: &str) -> &'static str {
+    match tool {
+        "restart_server" => "restarted",
+        "stop_server" => "stopped",
+        _ => "updated",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell_quote::hostile::arg as hostile_arg;
+    use proptest::prelude::*;
+
+    // An ordinary id is inert, so every hint the tests elsewhere pin
+    // byte-for-byte is unchanged by the quoting.
+    #[test]
+    fn an_ordinary_service_id_is_printed_unchanged() {
+        assert_eq!(
+            service_stop_hint("vllm-qwen-8000"),
+            "rocm services stop vllm-qwen-8000 --yes"
+        );
+        assert_eq!(
+            remote_service_stop_hint("rocm", "vllm-qwen-8000"),
+            "rocm services stop vllm-qwen-8000 --yes"
+        );
+        assert_eq!(
+            service_logs_hint("vllm-qwen-8000"),
+            "rocm logs --service vllm-qwen-8000"
+        );
+    }
+
+    // The dash-TUI prints these hints from a copy, because it may not depend on
+    // `rocm-core` (see `rocm_dash_tui::ui::service_hints`).
+    #[test]
+    fn the_dash_tui_copy_names_what_the_builders_name() {
+        use rocm_dash_tui::ui::service_hints as tui;
+
+        assert_eq!(tui::services_overview_hint(), services_overview_hint());
+        assert_eq!(tui::services_list_all_hint(), services_list_all_hint());
+        assert_eq!(
+            tui::SERVICES_FAMILY_LABEL,
+            format!("{} …", services_overview_hint())
+        );
+    }
+
+    proptest! {
+        // Mutation: dropping the quoting from the dash-TUI copy fails this for
+        // any id carrying whitespace or a quote, and so does a different
+        // command word in the preview or in the arguments the job runs.
+        #[test]
+        fn the_dash_tui_copy_prints_and_runs_the_command_the_builders_name(
+            service_id in hostile_arg()
+        ) {
+            use rocm_dash_tui::ui::service_hints as tui;
+
+            prop_assert_eq!(
+                tui::service_stop_hint(&service_id),
+                service_stop_hint(&service_id)
+            );
+            for (action, hint) in [
+                ("stop", service_action_hint("stop", &service_id)),
+                ("restart", service_action_hint("restart", &service_id)),
+            ] {
+                prop_assert_eq!(
+                    tui::service_action_preview("rocm", action, &service_id),
+                    hint.clone()
+                );
+                let mut argv = vec!["rocm".to_owned()];
+                argv.extend(tui::service_action_args(action, &service_id));
+                prop_assert_eq!(shlex::split(&hint), Some(argv), "{}", hint);
+                prop_assert!(
+                    hint.starts_with(&format!("rocm {} ", tui::service_action_words(action))),
+                    "{}",
+                    hint
+                );
+            }
+        }
+
+        // Mutation: printing `service_id` bare in either builder fails this
+        // for any id carrying whitespace or a quote.
+        #[test]
+        fn a_hint_denotes_the_argv_it_names(service_id in hostile_arg()) {
+            for (hint, program) in [
+                (service_action_hint("restart", &service_id), "rocm"),
+                (remote_service_stop_hint("rocm-remote", &service_id), "rocm-remote"),
+            ] {
+                let action = if program == "rocm" { "restart" } else { "stop" };
+                prop_assert_eq!(
+                    shlex::split(&hint),
+                    Some(vec![
+                        program.to_owned(),
+                        "services".to_owned(),
+                        action.to_owned(),
+                        service_id.clone(),
+                        "--yes".to_owned(),
+                    ]),
+                    "{}",
+                    hint
+                );
+            }
+        }
+
+        // Mutation: printing `service_id` bare in either logs builder fails this
+        // for any id carrying whitespace or a quote.
+        #[test]
+        fn the_logs_hint_denotes_the_argv_it_names(service_id in hostile_arg()) {
+            let argv = |follow: bool| {
+                let mut argv = vec![
+                    "rocm".to_owned(),
+                    "logs".to_owned(),
+                    "--service".to_owned(),
+                    service_id.clone(),
+                ];
+                if follow {
+                    argv.push("--follow".to_owned());
+                }
+                Some(argv)
+            };
+            let hint = service_logs_hint(&service_id);
+            prop_assert_eq!(shlex::split(&hint), argv(false), "{}", hint);
+            let hint = service_logs_follow_hint(&service_id);
+            prop_assert_eq!(shlex::split(&hint), argv(true), "{}", hint);
+        }
+    }
 }

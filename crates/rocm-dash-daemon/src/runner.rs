@@ -3,6 +3,22 @@
 // SPDX-License-Identifier: MIT
 
 //! Owner task: drives collectors on tick cadences and broadcasts Snapshots.
+//!
+//! `run_loop` builds a `RunLoop` and runs its tick forever. Each stage of a tick
+//! is a method of `RunLoop`, here or in a child module (`gpu`, `lemonade`,
+//! `vllm`, `snapshot`; `discovery` holds what the discovery passes remember).
+//! The order `RunLoop::cycle` calls the stages in is behaviour: each stage reads
+//! what the ones before it left behind.
+//!
+//! # Function length
+//!
+//! No function in this module or its children is longer than 100 lines, counted
+//! as clippy's `too_many_lines` counts them (code lines, not blanks or
+//! comments). 100 is that lint's default threshold, so code within the bound
+//! passes it without an allow. The bound exists because a limit on file size
+//! does not see one very large function in a file that stays small, which is how
+//! `run_loop` once grew to hundreds of lines. Nothing enforces it yet: a stage
+//! that would outgrow it is split into smaller stages, not added to `cycle`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -10,23 +26,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod discovery;
+mod gpu;
+mod lemonade;
+mod snapshot;
+mod vllm;
+
+use discovery::{
+    DiscoverySource, DiscoveryState, Reconcile, TelemetryState, registry_read_warning,
+};
+use gpu::GpuStage;
+use lemonade::LemonadeStage;
+
 use crate::bench_ring::BenchRing;
 use crate::persist::SessionWriter;
 use crate::snapshot_ring::SnapshotRing;
 
 use chrono::{DateTime, Utc};
-use rocm_dash_collectors::amd_smi::AmdSmiCollector;
-/// The real `/dev/kfd`, re-exported so callers without a direct
-/// `rocm-dash-collectors` dependency can resolve their host-root view of it.
-pub use rocm_dash_collectors::amd_smi::KFD_DEVICE;
 use rocm_dash_collectors::bench_tail::CsvBenchTailer;
 use rocm_dash_collectors::docker::DockerDiscovery;
-use rocm_dash_collectors::engine_registry::EngineKind;
 use rocm_dash_collectors::host::HostCollector;
-use rocm_dash_collectors::lemonade::{LemonadeCollector, ManagedLemonadeCollector};
-use rocm_dash_collectors::parallel::parallel_scrape;
 use rocm_dash_collectors::vllm_prom::VllmPrometheusCollector;
-use rocm_dash_core::metrics::{GpuMetrics, GpuSystemInfo, Instance, InstanceStatus, Snapshot};
+use rocm_dash_core::metrics::{GpuMetrics, Instance, InstanceStatus, ObservationMetadata};
 use rocm_dash_core::observation::GenerationObservationTracker;
 use rocm_dash_core::protocol::Event;
 use rocm_dash_core::state::{State, StateEvent};
@@ -57,9 +78,10 @@ pub struct RunnerOptions {
     pub disable_vllm_metrics: bool,
     /// Hostname to scrape; `127.0.0.1` for the typical co-located daemon.
     pub vllm_metrics_host: String,
-    /// Opt-in probe-based Lemonade discovery: when enabled, probe a local
-    /// Lemonade endpoint each discovery tick and surface it as an Instance.
-    /// Off by default so hosts with no Lemonade server never poll a dead port.
+    /// Probe-based Lemonade discovery: when enabled, probe a local Lemonade
+    /// endpoint each discovery tick and surface its healthy loaded models.
+    /// `rocm dash` passes the dashboard config value, which defaults to on;
+    /// only `RunnerOptions::default()` is off, for standalone use and tests.
     pub enable_lemonade: bool,
     /// Lemonade endpoint host + port (defaults `127.0.0.1:13305`).
     pub lemonade_host: String,
@@ -71,7 +93,7 @@ pub struct RunnerOptions {
     /// When set, the daemon reads `ManagedServiceRecord`s each discovery tick and
     /// surfaces live ones as scrape targets (port from the registry), so a model
     /// served via `rocm serve` appears in the dashboard with live `gen_tps`
-    /// without Docker discovery. Off by default.
+    /// without Docker discovery. `None` by default; `rocm dash` sets it.
     pub services_dir: Option<PathBuf>,
     /// Path or command name for the `amd-smi` binary. The managed ROCm SDK
     /// ships it inside the runtime wheel's bin directory rather than on `PATH`,
@@ -86,23 +108,18 @@ pub struct RunnerOptions {
     /// `amd_smi_binary` at a deliberately-slow fake script flips this, so the
     /// off-critical-path detection behaviour is genuinely exercised.
     pub amd_smi_skip_device_preflight: bool,
-    /// Precomputed GPU-reachability verdict (from `rocm_core::has_usable_amd_gpu`)
-    /// that lets the amd-smi device pre-flight pass without a readable
-    /// `/dev/kfd` — the WSL case, where that verdict is the same one `serve`
-    /// and `examine` already act on. `rocm-dash-daemon`/`rocm-dash-collectors`
-    /// deliberately don't depend on `rocm-core` to compute this themselves;
-    /// the caller (`apps/rocm`) does and passes the answer through. `false`
-    /// (the default) preserves the bare-metal-only `/dev/kfd` check.
-    pub amd_smi_gpu_reachable: bool,
-    /// Where the caller's hardware probes put `/dev/kfd`.
+    /// Whether `rocm_core::wsl_gpu_reachable` found a reachable GPU on a WSL
+    /// host, which only chooses the warning's wording when `amd-smi` still finds
+    /// nothing: plumbing readiness (a WSL host whose ROCDXG bridge is ready) is
+    /// not the same as `amd-smi` enumerating a supported GPU, so that case is
+    /// named instead of the bare-metal "device inaccessible" text.
     ///
-    /// This is `rocm_core::host_path`'s answer, threaded in like
-    /// `amd_smi_gpu_reachable`. The amd-smi pre-flight needs both this and
-    /// the real `/dev/kfd` to be readable, so a simulated host root can hide
-    /// the runner's GPU but never start `amd-smi` on a host without one.
-    /// Defaults to the real [`KFD_DEVICE`], and equals it in every build
-    /// without a simulated root, which leaves the pre-flight unchanged.
-    pub amd_smi_host_kfd_device: PathBuf,
+    /// It is not a pre-flight input. Whether `amd-smi` may run at all is decided
+    /// inside `rocm_dash_collectors::amd_smi::AmdSmiCollector::detect_with_binary`
+    /// by `rocm_core::amd_smi_preflight_passes`, which reads the same verdict
+    /// itself. This crate has no `rocm-core` dependency to compute it with, so
+    /// the caller (`apps/rocm`) passes the answer.
+    pub amd_smi_wsl_gpu_reachable: bool,
     /// **Test-only.** When set, cycle timestamps come from the logical clock
     /// this file controls instead of `Utc::now()` — see [`TestClockDirective`]
     /// for the file's grammar. Production callers leave this unset; E2E
@@ -129,8 +146,7 @@ impl Default for RunnerOptions {
             services_dir: None,
             amd_smi_binary: None,
             amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: false,
-            amd_smi_host_kfd_device: PathBuf::from(KFD_DEVICE),
+            amd_smi_wsl_gpu_reachable: false,
             test_clock_offset_path: None,
         }
     }
@@ -259,24 +275,382 @@ fn parse_test_clock_directive(value: &str) -> Option<TestClockDirective> {
 /// test can assert on without spawning the task or touching a real binary.
 enum AmdSmiDetectPlan {
     SkipDevicePreflight(OsString),
-    /// Binary, `gpu_reachable` verdict, host-root view of `/dev/kfd`.
-    Detect(OsString, bool, PathBuf),
+    Detect(OsString),
 }
 
 /// `amd_smi_binary: None` means "no override", not "no detection" — it still
-/// runs the real pre-flight against the literal `amd-smi` command name, with
-/// the same threaded `gpu_reachable` verdict and `host_kfd_device` as an
-/// explicit binary.
-fn amd_smi_detect_plan(
-    binary: Option<OsString>,
-    skip_device_preflight: bool,
-    gpu_reachable: bool,
-    host_kfd_device: PathBuf,
-) -> AmdSmiDetectPlan {
+/// runs the real pre-flight against the literal `amd-smi` command name, as an
+/// explicit binary does.
+fn amd_smi_detect_plan(binary: Option<OsString>, skip_device_preflight: bool) -> AmdSmiDetectPlan {
     match binary {
         Some(binary) if skip_device_preflight => AmdSmiDetectPlan::SkipDevicePreflight(binary),
-        Some(binary) => AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device),
-        None => AmdSmiDetectPlan::Detect("amd-smi".into(), gpu_reachable, host_kfd_device),
+        Some(binary) => AmdSmiDetectPlan::Detect(binary),
+        None => AmdSmiDetectPlan::Detect("amd-smi".into()),
+    }
+}
+
+/// Ticks between runs of the slower stages, as multiples of the GPU tick.
+struct Cadence {
+    discovery: u64,
+    instance: u64,
+    sysinfo_refresh: u64,
+}
+
+/// Which of the slower stages are due this tick.
+#[derive(Clone, Copy)]
+struct Due {
+    discovery: bool,
+    instance: bool,
+}
+
+impl Cadence {
+    const fn due(&self, tick_count: u64) -> Due {
+        Due {
+            discovery: tick_count == 1 || tick_count.is_multiple_of(self.discovery),
+            instance: tick_count.is_multiple_of(self.instance),
+        }
+    }
+}
+
+/// Everything [`run_loop`] carries from one tick to the next. [`RunLoop::cycle`]
+/// runs one tick; each stage it calls is a method, here or in a child module.
+struct RunLoop {
+    tx: broadcast::Sender<Event>,
+    ring: Arc<Mutex<SnapshotRing>>,
+    bench_ring: Arc<Mutex<BenchRing>>,
+    persist: Option<Arc<Mutex<SessionWriter>>>,
+    opts: RunnerOptions,
+    runner: Runner,
+    host: HostCollector,
+    ticker: tokio::time::Interval,
+    tick: Duration,
+    test_clock_epoch: DateTime<Utc>,
+    test_clock: TestClock,
+    tick_count: u64,
+    cadence: Cadence,
+    vllm: Option<Arc<VllmPrometheusCollector>>,
+    lemonade: LemonadeStage,
+    bench: Option<CsvBenchTailer>,
+    docker: Option<DockerDiscovery>,
+    discovery: DiscoveryState,
+    telemetry: TelemetryState,
+    /// Per-container VRAM (MB) from the last amd-smi `process` scrape. Refreshed
+    /// on the instance cadence and reused every tick so the attributed value is
+    /// stable between scrapes (mirrors how GPU power drives tokens_per_watt).
+    per_container_used: HashMap<String, u64>,
+    gpu: GpuStage,
+    // Discovery/scrape warnings are produced on their own (slower) cadences, so
+    // holding them only for the tick that produced them makes the header ⚠ badge
+    // blink on and off. Keep the last result until that cadence runs again.
+    docker_warn: Option<String>,
+    registry_warn: Option<String>,
+    scrape_warns: Vec<String>,
+}
+
+impl RunLoop {
+    async fn new(
+        tick_override: Option<Duration>,
+        tx: broadcast::Sender<Event>,
+        ring: Arc<Mutex<SnapshotRing>>,
+        bench_ring: Arc<Mutex<BenchRing>>,
+        persist: Option<Arc<Mutex<SessionWriter>>>,
+        opts: RunnerOptions,
+    ) -> Self {
+        let host = HostCollector::new();
+        let tick = tick_override.unwrap_or(opts.gpu_tick);
+        let mut ticker = interval(tick);
+        let test_clock_epoch = Utc::now();
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        // Compute multipliers vs the gpu tick.
+        let cadence = Cadence {
+            discovery: ticks_per(opts.discovery_tick, tick),
+            instance: ticks_per(opts.instance_tick, tick),
+            sysinfo_refresh: ticks_per(Duration::from_secs(SYSINFO_REFRESH_SECS), tick),
+        };
+
+        let vllm = vllm_metrics_enabled(&opts).then(|| {
+            Arc::new(VllmPrometheusCollector::new(
+                opts.vllm_metrics_host.clone(),
+                Duration::from_millis(1500),
+            ))
+        });
+        let lemonade = LemonadeStage::new(&opts);
+        let bench = opts.bench_csv.as_ref().map(|p| {
+            info!(path = %p.display(), "tailing benchmark CSV");
+            CsvBenchTailer::new(p.clone())
+        });
+        let docker = detect_docker(&opts).await;
+        let gpu = GpuStage::spawn_detection(&opts);
+
+        Self {
+            tx,
+            ring,
+            bench_ring,
+            persist,
+            opts,
+            runner: Runner::default(),
+            host,
+            ticker,
+            tick,
+            test_clock_epoch,
+            test_clock: TestClock::default(),
+            tick_count: 0,
+            cadence,
+            vllm,
+            lemonade,
+            bench,
+            docker,
+            discovery: DiscoveryState::default(),
+            telemetry: TelemetryState::default(),
+            per_container_used: HashMap::new(),
+            gpu,
+            docker_warn: None,
+            registry_warn: None,
+            scrape_warns: Vec::new(),
+        }
+    }
+
+    /// One tick. The stages run in this order, and the order is behaviour: each
+    /// reads what the ones before it left in `self`.
+    async fn cycle(&mut self) {
+        // A tick polls its sources one after another in this loop body, so a
+        // slow source delays each one after it in the same tick, and the `Skip`
+        // behavior set on `ticker` drops the ticks the overrun covered.
+        // Apart from the `tokio::spawn`ed amd-smi detection started in `new`, the
+        // concurrency is inside one source: the `tokio::join!` in the GPU stage
+        // pairs the power-cap fetch with the GPU metrics, and `parallel_scrape`
+        // (`rocm-dash-collectors`' `parallel.rs`) fans out across the endpoints
+        // of one scrape. This is a known deviation from the ticker rule in
+        // AGENTS.md section 6, that a slow source must not block the fast ones
+        // sharing its tick.
+        self.ticker.tick().await;
+        self.tick_count += 1;
+        // Single wall-clock anchor for this loop iteration. All counter/direct
+        // observations and the assembled Snapshot timestamp share this instant so
+        // every instance refreshed in this cycle serialises Fresh deterministically.
+        let cycle_at = self.test_clock.cycle_timestamp(
+            self.test_clock_epoch,
+            self.tick,
+            self.tick_count,
+            self.opts.test_clock_offset_path.as_deref(),
+        );
+        let due = self.cadence.due(self.tick_count);
+
+        self.gpu.adopt_detection(self.tick_count);
+        let mut warnings = Vec::new();
+        let gpus = self
+            .gpu
+            .sample(
+                self.tick_count,
+                self.cadence.sysinfo_refresh,
+                self.opts.amd_smi_wsl_gpu_reachable,
+                &mut warnings,
+            )
+            .await;
+
+        self.discover_docker(due).await;
+        self.discover_registry(due);
+        if due.instance {
+            self.scrape_warns.clear();
+        }
+        self.probe_lemonade(due, cycle_at).await;
+        self.scrape_vllm(due, cycle_at).await;
+        let procs_nonempty = self.refresh_process_vram(due).await;
+
+        let snap = self.assemble_snapshot(gpus, warnings, cycle_at, procs_nonempty);
+        self.publish(snap);
+        self.drain_bench();
+    }
+
+    /// Docker discovery — every discovery tick, reconcile the source against
+    /// what it had live before, emit Discovered/Gone events, and update reducer
+    /// state. A failed listing retires nothing.
+    async fn discover_docker(&mut self, due: Due) {
+        let Some(docker) = self.docker.as_ref().filter(|_| due.discovery) else {
+            return;
+        };
+        match docker.discover_async().await {
+            Ok(svcs) => {
+                let seen: HashSet<String> = svcs.iter().map(|s| s.container_id.clone()).collect();
+                Reconcile {
+                    state: &mut self.runner.state,
+                    telemetry: &mut self.telemetry,
+                    tx: &self.tx,
+                    persist: self.persist.as_ref(),
+                }
+                .reconcile_set(
+                    DiscoverySource::Docker,
+                    &svcs,
+                    &self.discovery.known_instances,
+                    &seen,
+                );
+                self.discovery.known_instances = seen;
+                self.docker_warn = None;
+            }
+            Err(e) => self.docker_warn = Some(format!("docker discover: {e}")),
+        }
+    }
+
+    /// Managed-service registry discovery — read the rocm-cli
+    /// `serve` records and surface live ones as scrape targets. The port is
+    /// the registry's authority; non-vLLM engines are tracked so the vLLM
+    /// scrape skips them. A model served via `rocm serve` thus appears
+    /// in the dashboard and is scraped for `gen_tps` without Docker.
+    ///
+    /// A pass that could not read the registry in full retires nothing, as
+    /// with the Docker source above: what is known stays known (no `Gone`),
+    /// and the instances keep the data they hold. Unlike Docker, whose listing
+    /// is all or nothing, a registry can fail on one record while the rest
+    /// read, so the readable records still add and refresh their services
+    /// (announced once, as ever). Only a registry that was read in full, even
+    /// an empty one, retires what it lacks.
+    fn discover_registry(&mut self, due: Due) {
+        let Some(services_dir) = self.opts.services_dir.as_ref().filter(|_| due.discovery) else {
+            return;
+        };
+        let read = crate::registry::read_service_records(services_dir);
+        let change = self.discovery.registry_health.observe(&read);
+        change.log();
+        let mut reconcile = Reconcile {
+            state: &mut self.runner.state,
+            telemetry: &mut self.telemetry,
+            tx: &self.tx,
+            persist: self.persist.as_ref(),
+        };
+        match read {
+            Ok(read) => {
+                let disc = crate::registry::discover_managed_services(&read.records);
+                self.discovery.managed_roots = disc.roots;
+                let previous =
+                    std::mem::replace(&mut self.discovery.managed_lemonade, disc.lemonade);
+                reconcile.reset_moved_lemonade_targets(
+                    &disc.svcs,
+                    &previous,
+                    &self.discovery.managed_lemonade,
+                );
+                reconcile.reset_changed_engines(
+                    &disc.svcs,
+                    &self.discovery.managed_non_vllm,
+                    &disc.non_vllm,
+                );
+                self.discovery.managed_non_vllm = disc.non_vllm;
+                reconcile.reconcile_set(
+                    DiscoverySource::Managed,
+                    &disc.svcs,
+                    &self.discovery.known_services,
+                    &disc.seen,
+                );
+                self.discovery.known_services = disc.seen;
+                self.registry_warn = None;
+            }
+            Err(e) => {
+                // The records that did read still add and refresh their
+                // services; nothing is retired, because the one that did
+                // not read could be any of the known ones.
+                let mut disc = crate::registry::discover_managed_services(&e.partial.records);
+                let previous = self
+                    .discovery
+                    .keep_lemonade_through_partial_registry(&mut disc);
+                reconcile.reset_moved_lemonade_targets(
+                    &disc.svcs,
+                    &previous,
+                    &self.discovery.managed_lemonade,
+                );
+                reconcile.reset_changed_engines(
+                    &disc.svcs,
+                    &self.discovery.managed_non_vllm,
+                    &disc.non_vllm,
+                );
+                reconcile.upsert_set(
+                    DiscoverySource::Managed,
+                    &disc.svcs,
+                    &self.discovery.known_services,
+                );
+                self.discovery.keep_through_partial_registry(disc);
+                self.registry_warn = Some(registry_read_warning(&e));
+            }
+        }
+    }
+
+    /// Per-process VRAM attribution: refresh the per-container map on the
+    /// instance cadence via one amd-smi `process` scrape, joining GPU-process
+    /// host PIDs to container ids through `/proc/<pid>/cgroup`. On Err/empty
+    /// the device-summed fallback still applies. The result gates the fallback
+    /// warning so we only warn on a real (non-empty) scrape.
+    async fn refresh_process_vram(&mut self, due: Due) -> bool {
+        let mut procs_nonempty = false;
+        if let Some(g) = self.gpu.collector()
+            && !self.runner.state.instances.is_empty()
+            && due.instance
+        {
+            match g.processes().await {
+                Ok(procs) => {
+                    procs_nonempty = !procs.is_empty();
+                    // A container id when the process is in a docker/containerd
+                    // cgroup, otherwise the managed service whose engine it
+                    // descends from. Both key the same map the instances read.
+                    self.per_container_used =
+                        rocm_dash_core::vram::aggregate_process_vram(&procs, |pid| {
+                            rocm_dash_collectors::cgroup::container_id_for_pid(pid).or_else(|| {
+                                rocm_dash_collectors::ancestry::owner_of_pid(
+                                    pid,
+                                    &self.discovery.managed_roots,
+                                )
+                            })
+                        });
+                }
+                Err(e) => {
+                    // Keep the last-known map; device fallback covers the gap.
+                    trace!(error = %e, "amd-smi process scrape failed");
+                }
+            }
+        }
+        procs_nonempty
+    }
+
+    /// Drain any new benchmark rows that landed since the last tick.
+    fn drain_bench(&mut self) {
+        let Some(b) = self.bench.as_mut() else {
+            return;
+        };
+        match b.drain() {
+            Ok(rows) if !rows.is_empty() => {
+                // dash-58 (`dash_steps.rs`) counts this line in the client
+                // log to know a daemon has read the results; keep the
+                // wording in step with it.
+                info!(count = rows.len(), "bench rows broadcast");
+                self.runner
+                    .state
+                    .apply(StateEvent::BenchmarkRows(rows.clone()));
+                if let Ok(mut br) = self.bench_ring.lock() {
+                    for row in &rows {
+                        br.push(row.clone());
+                    }
+                }
+                broadcast_and_persist(
+                    &self.tx,
+                    self.persist.as_ref(),
+                    Event::BenchmarkRowsAppended { rows },
+                );
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "bench tailer drain failed"),
+        }
+    }
+}
+
+/// Docker discovery, when `enable_docker` asks for it and the daemon answers.
+async fn detect_docker(opts: &RunnerOptions) -> Option<DockerDiscovery> {
+    if !opts.enable_docker {
+        return None;
+    }
+    if let Some(d) = DockerDiscovery::detect(opts.image_patterns.clone()).await {
+        info!("docker discovery enabled");
+        Some(d)
+    } else {
+        warn!("docker discovery requested but daemon unreachable; disabled");
+        None
     }
 }
 
@@ -292,802 +666,45 @@ pub async fn run_loop(
     persist: Option<Arc<Mutex<SessionWriter>>>,
     opts: RunnerOptions,
 ) {
-    let mut runner = Runner::default();
-    let mut host = HostCollector::new();
-    let tick = tick_override.unwrap_or(opts.gpu_tick);
-    let mut ticker = interval(tick);
-    let test_clock_epoch = Utc::now();
-    let mut test_clock = TestClock::default();
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    // Compute multipliers vs the gpu tick.
-    let discovery_ticks = ticks_per(opts.discovery_tick, tick);
-    let instance_ticks = ticks_per(opts.instance_tick, tick);
-    let sysinfo_refresh_ticks = ticks_per(Duration::from_secs(SYSINFO_REFRESH_SECS), tick);
-
-    let vllm = if vllm_metrics_enabled(&opts) {
-        Some(Arc::new(VllmPrometheusCollector::new(
-            opts.vllm_metrics_host.clone(),
-            Duration::from_millis(1500),
-        )))
-    } else {
-        None
-    };
-    let managed_lemonade = Arc::new(ManagedLemonadeCollector::new(
-        opts.vllm_metrics_host.clone(),
-        Duration::from_millis(1500),
-    ));
-
-    // Opt-in Lemonade discovery (probe-based; off unless a Lemonade endpoint is
-    // configured). Distinct from Docker/vLLM discovery — a local server, not a
-    // container — so it is tracked separately from `known_instances`.
-    let lemonade = if opts.enable_lemonade {
-        info!(
-            host = %opts.lemonade_host,
-            port = opts.lemonade_port,
-            "lemonade discovery enabled"
-        );
-        Some(LemonadeCollector::new(
-            opts.lemonade_host.clone(),
-            opts.lemonade_port,
-            Duration::from_millis(1500),
-        ))
-    } else {
-        None
-    };
-    // The id of the currently-live Lemonade instance, if any.
-    let mut lemonade_id: Option<String> = None;
-
-    let mut bench = opts.bench_csv.as_ref().map(|p| {
-        info!(path = %p.display(), "tailing benchmark CSV");
-        CsvBenchTailer::new(p.clone())
-    });
-
-    let docker = if opts.enable_docker {
-        if let Some(d) = DockerDiscovery::detect(opts.image_patterns.clone()).await {
-            info!("docker discovery enabled");
-            Some(d)
-        } else {
-            warn!("docker discovery requested but daemon unreachable; disabled");
-            None
-        }
-    } else {
-        None
-    };
-    let mut known_instances: HashSet<String> = HashSet::new();
-    // Managed-service registry: ids surfaced from the rocm-cli
-    // `serve` registry, and the subset whose engine is NOT vLLM (excluded from
-    // the vLLM Prometheus scrape so they aren't mis-parsed).
-    let mut known_services: HashSet<String> = HashSet::new();
-    let mut managed_non_vllm: HashSet<String> = HashSet::new();
-    let mut managed_lemonade_ids: HashSet<String> = HashSet::new();
-    // Per-instance generation-throughput tracker. Keyed by container_id.
-    // Constructed lazily from opts.instance_tick; survives scrape failures so
-    // the last-observed rate is held for the validity window before clearing.
-    let mut gen_trackers: HashMap<String, GenerationObservationTracker> = HashMap::new();
-    // Previous TTFT / TPOT histogram readings (sum_s, count, at) per instance,
-    // for the windowed avg-ms derivation (mirrors `prev_gen_tokens`).
-    let mut prev_ttft: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-    let mut prev_tpot: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-    // Per-container VRAM (MB) from the last amd-smi `process` scrape. Refreshed
-    // on the instance cadence and reused every tick so the attributed value is
-    // stable between scrapes (mirrors how GPU power drives tokens_per_watt).
-    let mut per_container_used: HashMap<String, u64> = HashMap::new();
-
-    // amd-smi GPU detection plus the first `system_info()` can take up to ~15s
-    // on some hosts (subprocess spawn plus the per-call detect/run timeouts).
-    // Doing it inline here blocked the run loop's very first tick — and thus
-    // managed-service discovery and the first snapshot broadcast — behind it, so
-    // an already-running model did not surface in the dashboard until GPU
-    // detection finished (a visible ~15-20s "0 models running" lag while
-    // `rocm services` already reported it). Run detection off the critical path:
-    // the loop starts ticking immediately (surfacing serving instances within
-    // one discovery tick) and GPU metrics fill in the moment detection lands.
-    let detect_plan = amd_smi_detect_plan(
-        opts.amd_smi_binary.clone(),
-        opts.amd_smi_skip_device_preflight,
-        opts.amd_smi_gpu_reachable,
-        opts.amd_smi_host_kfd_device.clone(),
-    );
-    let (gpu_init_tx, mut gpu_init_rx) =
-        tokio::sync::oneshot::channel::<(Option<AmdSmiCollector>, Option<GpuSystemInfo>)>();
-    tokio::spawn(async move {
-        let gpu = match detect_plan {
-            AmdSmiDetectPlan::SkipDevicePreflight(binary) => {
-                AmdSmiCollector::detect_with_binary_skipping_device_preflight(binary).await
-            }
-            AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device) => {
-                AmdSmiCollector::detect_with_binary(binary, gpu_reachable, &host_kfd_device).await
-            }
-        };
-        let info = match &gpu {
-            Some(g) => Some(g.system_info().await),
-            None => None,
-        };
-        let _ = gpu_init_tx.send((gpu, info));
-    });
-    let mut gpu: Option<AmdSmiCollector> = None;
-    let mut gpu_system_info: Option<GpuSystemInfo> = None;
-    let mut gpu_init_done = false;
-
-    let mut tick_count: u64 = 0;
-    let mut last_sysinfo_refresh: u64 = 0;
-    // Discovery/scrape warnings are produced on their own (slower) cadences, so
-    // holding them only for the tick that produced them makes the header ⚠ badge
-    // blink on and off. Keep the last result until that cadence runs again.
-    let mut docker_warn: Option<String> = None;
-    let mut scrape_warns: Vec<String> = Vec::new();
-
+    let mut state = RunLoop::new(tick_override, tx, ring, bench_ring, persist, opts).await;
     loop {
-        ticker.tick().await;
-        tick_count += 1;
-        // Single wall-clock anchor for this loop iteration. All counter/direct
-        // observations and the assembled Snapshot timestamp share this instant so
-        // every instance refreshed in this cycle serialises Fresh deterministically.
-        let cycle_at = test_clock.cycle_timestamp(
-            test_clock_epoch,
-            tick,
-            tick_count,
-            opts.test_clock_offset_path.as_deref(),
-        );
-
-        // Adopt the background amd-smi detection result the moment it lands,
-        // without ever blocking the loop while it is still in flight. Until then
-        // `gpu` stays `None` (GPU panels read "unavailable") but discovery and
-        // snapshots run every tick, so serving instances appear promptly.
-        if !gpu_init_done {
-            match gpu_init_rx.try_recv() {
-                Ok((detected, info)) => {
-                    gpu_init_done = true;
-                    if let Some(i) = &info {
-                        info!(
-                            gpus = i.physical_gpu_count,
-                            model = %i.gpu_model,
-                            rocm = i.rocm_version.as_deref().unwrap_or("?"),
-                            "amd-smi detected"
-                        );
-                    } else {
-                        warn!(
-                            "amd-smi not available (no accessible GPU device or `amd-smi version` failed); GPU disabled"
-                        );
-                    }
-                    gpu = detected;
-                    gpu_system_info = info;
-                    last_sysinfo_refresh = tick_count;
-                }
-                // The detection task dropped its sender without ever sending.
-                // It has no fallible await today, so this is latent rather than
-                // a live path — but if it ever regressed, polling `Empty`
-                // forever would hang `gpu_init_done` at false and suppress the
-                // honest "unavailable" warning below. Settle as unavailable and
-                // say so once, so the badge resolves instead of silently never
-                // clearing.
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    gpu_init_done = true;
-                    warn!("amd-smi detection task ended without a result; GPU disabled");
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            }
-        }
-
-        let mut warnings = Vec::new();
-        let gpus = if let Some(g) = &gpu {
-            match g.metrics().await {
-                Ok(v) => v,
-                Err(e) => {
-                    warnings.push(format!("amd-smi metric: {e}"));
-                    Vec::new()
-                }
-            }
-        } else if gpu_init_done {
-            // If the caller passed `amd_smi_gpu_reachable: true` (in practice,
-            // only the WSL wiring in `apps/rocm/src/dash.rs` does — it gates the
-            // rocm-core verdict on `is_wsl_host()`) and amd-smi *still* found
-            // nothing, that's a real contradiction worth calling out — plumbing
-            // readiness (e.g. `wsl_rocdxg_ready`) is not the same as amd-smi
-            // enumerating a supported GPU, and a generic "device inaccessible"
-            // message would flatly contradict what `examine` just told the same
-            // user. Otherwise (bare metal, or nothing told us the GPU is
-            // reachable) the device pre-flight itself may have failed, or it
-            // passed but the binary was missing/unresolvable/failed to run —
-            // both causes are named since either is possible here.
-            warnings.push(if opts.amd_smi_gpu_reachable {
-                "amd-smi is missing, unresolvable, or failed to run, even though a GPU was \
-                 detected by other means (WSL ROCDXG bridge) - if it is installed, this GPU \
-                 model may not be supported by the installed amd-smi/ROCm, or not supported on \
-                 WSL yet"
-                    .into()
-            } else {
-                "amd-smi unavailable (not installed, unresolvable, or the GPU device is \
-                 inaccessible)"
-                    .into()
-            });
-            Vec::new()
-        } else {
-            // Detection is still in flight (spawned off the critical path), so
-            // `gpu == None` is transient here. Stay silent instead of flashing a
-            // false "unavailable" alarm on healthy hardware for the ~15s window
-            // until the first detection result lands.
-            Vec::new()
-        };
-
-        if gpu.is_some()
-            && tick_count.saturating_sub(last_sysinfo_refresh) >= sysinfo_refresh_ticks
-            && let Some(g) = &gpu
-        {
-            gpu_system_info = Some(g.system_info().await);
-            last_sysinfo_refresh = tick_count;
-        }
-
-        // Service discovery — every DISCOVERY_TICKS ticks, diff vs known set,
-        // emit Discovered/Gone events, and update reducer state.
-        if let Some(d) = docker.as_ref()
-            && (tick_count == 1 || tick_count.is_multiple_of(discovery_ticks))
-        {
-            match d.discover_async().await {
-                Ok(svcs) => {
-                    let seen: HashSet<String> =
-                        svcs.iter().map(|s| s.container_id.clone()).collect();
-                    for svc in &svcs {
-                        let existing = runner.state.instances.get(&svc.container_id).cloned();
-                        // Endpoint change: same container-id, new port → new logical service.
-                        // Invalidate the rate baseline and latency windows so the new
-                        // scrape address starts fresh.
-                        let same_endpoint = existing.as_ref().is_none_or(|ex| ex.port == svc.port);
-                        if !same_endpoint {
-                            invalidate_on_endpoint_change(
-                                &svc.container_id,
-                                &mut gen_trackers,
-                                &mut prev_ttft,
-                                &mut prev_tpot,
-                            );
-                        }
-                        let inst = merge_discovery_refresh(
-                            svc,
-                            if same_endpoint {
-                                existing.as_ref()
-                            } else {
-                                None
-                            },
-                        );
-                        runner
-                            .state
-                            .apply(StateEvent::InstanceUpserted(inst.clone()));
-                        if !known_instances.contains(&svc.container_id) {
-                            info!(
-                                id = %svc.container_id,
-                                name = %svc.container_name,
-                                model = %svc.model_name,
-                                "instance discovered"
-                            );
-                            // InstanceDiscovered is a discovery-metadata event; broadcast
-                            // a clean instance (no prior collector-owned telemetry).
-                            broadcast_and_persist(
-                                &tx,
-                                persist.as_ref(),
-                                Event::InstanceDiscovered(instance_from_discovered(svc)),
-                            );
-                        }
-                    }
-                    for gone in known_instances.difference(&seen) {
-                        info!(id = %gone, "instance gone");
-                        purge_telemetry_state(
-                            gone,
-                            &mut gen_trackers,
-                            &mut prev_ttft,
-                            &mut prev_tpot,
-                        );
-                        runner
-                            .state
-                            .apply(StateEvent::InstanceRemoved(gone.clone()));
-                        broadcast_and_persist(
-                            &tx,
-                            persist.as_ref(),
-                            Event::InstanceGone {
-                                container_id: gone.clone(),
-                            },
-                        );
-                    }
-                    known_instances = seen;
-                    docker_warn = None;
-                }
-                Err(e) => docker_warn = Some(format!("docker discover: {e}")),
-            }
-        }
-
-        // Lemonade discovery — probe the endpoint on the discovery cadence; add a
-        // Lemonade Instance when reachable, emit Gone when it disappears, and stay
-        // a clean no-op (no warning/panic) when no endpoint is configured.
-        //
-        // The Lemonade `container_id` encodes the host and port
-        // (`<host>:<port>`), so a port or host change produces a new id string
-        // and is treated as a full identity change (old gone, new discovered).
-        if let Some(l) = lemonade.as_ref()
-            && (tick_count == 1 || tick_count.is_multiple_of(discovery_ticks))
-        {
-            match l.discover().await {
-                Some(svc) => {
-                    let is_new_id = lemonade_id.as_deref() != Some(svc.container_id.as_str());
-                    if is_new_id {
-                        // New identity: purge all telemetry state for the old id so
-                        // stale rate baseline, TTFT, and TPOT do not bleed across.
-                        if let Some(old_id) = lemonade_id.as_deref() {
-                            purge_telemetry_state(
-                                old_id,
-                                &mut gen_trackers,
-                                &mut prev_ttft,
-                                &mut prev_tpot,
-                            );
-                        }
-                    }
-                    let existing = runner.state.instances.get(&svc.container_id).cloned();
-                    let inst = merge_discovery_refresh(
-                        &svc,
-                        if is_new_id { None } else { existing.as_ref() },
-                    );
-                    runner
-                        .state
-                        .apply(StateEvent::InstanceUpserted(inst.clone()));
-                    if is_new_id {
-                        info!(
-                            id = %svc.container_id,
-                            model = %svc.model_name,
-                            "lemonade instance discovered"
-                        );
-                        // InstanceDiscovered is a discovery-metadata event; broadcast
-                        // a clean instance (no prior collector-owned telemetry).
-                        broadcast_and_persist(
-                            &tx,
-                            persist.as_ref(),
-                            Event::InstanceDiscovered(instance_from_discovered(&svc)),
-                        );
-                        lemonade_id = Some(svc.container_id.clone());
-                    }
-                }
-                None => {
-                    if let Some(id) = lemonade_id.take() {
-                        info!(id = %id, "lemonade instance gone");
-                        purge_telemetry_state(
-                            &id,
-                            &mut gen_trackers,
-                            &mut prev_ttft,
-                            &mut prev_tpot,
-                        );
-                        runner.state.apply(StateEvent::InstanceRemoved(id.clone()));
-                        broadcast_and_persist(
-                            &tx,
-                            persist.as_ref(),
-                            Event::InstanceGone { container_id: id },
-                        );
-                    }
-                }
-            }
-        }
-
-        // Managed-service registry discovery — read the rocm-cli
-        // `serve` records and surface live ones as scrape targets. The port is
-        // the registry's authority; non-vLLM engines are tracked so the vLLM
-        // scrape below skips them. A model served via `rocm serve` thus appears
-        // in the dashboard and is scraped for `gen_tps` without Docker.
-        if let Some(services_dir) = opts.services_dir.as_ref()
-            && (tick_count == 1 || tick_count.is_multiple_of(discovery_ticks))
-        {
-            let records = crate::registry::load_service_records(services_dir);
-            let crate::registry::ManagedDiscovery {
-                svcs,
-                seen,
-                non_vllm: next_non_vllm,
-                lemonade: next_lemonade,
-                past_attempts: _,
-            } = crate::registry::discover_managed_services(&records);
-            for svc in svcs {
-                let id = svc.container_id.clone();
-                let is_new = !known_services.contains(&id);
-                let existing = runner.state.instances.get(&id).cloned();
-                // A port or collector change means a different telemetry
-                // stream even when the registry reuses the service id.
-                let same_target = existing.as_ref().is_none_or(|ex| {
-                    ex.port == svc.port
-                        && managed_non_vllm.contains(&id) == next_non_vllm.contains(&id)
-                        && managed_lemonade_ids.contains(&id) == next_lemonade.contains(&id)
-                });
-                if !same_target {
-                    invalidate_on_endpoint_change(
-                        &id,
-                        &mut gen_trackers,
-                        &mut prev_ttft,
-                        &mut prev_tpot,
-                    );
-                }
-                let inst = merge_discovery_refresh(
-                    &svc,
-                    if same_target { existing.as_ref() } else { None },
-                );
-                runner
-                    .state
-                    .apply(StateEvent::InstanceUpserted(inst.clone()));
-                if is_new {
-                    info!(id = %id, "managed service discovered");
-                    // InstanceDiscovered is a discovery-metadata event; broadcast
-                    // a clean instance (no prior collector-owned telemetry).
-                    broadcast_and_persist(
-                        &tx,
-                        persist.as_ref(),
-                        Event::InstanceDiscovered(instance_from_discovered(&svc)),
-                    );
-                }
-            }
-            for gone in known_services.difference(&seen) {
-                info!(id = %gone, "managed service gone");
-                purge_telemetry_state(gone, &mut gen_trackers, &mut prev_ttft, &mut prev_tpot);
-                runner
-                    .state
-                    .apply(StateEvent::InstanceRemoved(gone.clone()));
-                broadcast_and_persist(
-                    &tx,
-                    persist.as_ref(),
-                    Event::InstanceGone {
-                        container_id: gone.clone(),
-                    },
-                );
-            }
-            known_services = seen;
-            managed_non_vllm = next_non_vllm;
-            managed_lemonade_ids = next_lemonade;
-        }
-        if tick_count.is_multiple_of(instance_ticks) {
-            scrape_warns.clear();
-        }
-
-        // Per-instance engine metric scrape, parallel, on its own cadence.
-        // Docker instances default to vLLM. Managed Lemonade services use their
-        // collector, which handles both llama.cpp `/metrics` and routed
-        // Lemonade `/api/v1/stats`.
-        if !runner.state.instances.is_empty() && tick_count.is_multiple_of(instance_ticks) {
-            let targets: Vec<(String, u16, EngineKind)> = runner
-                .state
-                .instances
-                .values()
-                .filter(|i| Some(i.container_id.as_str()) != lemonade_id.as_deref())
-                .filter_map(|i| {
-                    let port = i.port?;
-                    if managed_lemonade_ids.contains(&i.container_id) {
-                        return Some((i.container_id.clone(), port, EngineKind::Lemonade));
-                    }
-                    if managed_non_vllm.contains(&i.container_id) || vllm.is_none() {
-                        return None;
-                    }
-                    Some((i.container_id.clone(), port, EngineKind::Vllm))
-                })
-                .collect();
-            let prom = vllm.clone();
-            let lemonade_metrics = managed_lemonade.clone();
-            let results = parallel_scrape(targets, move |(id, port, kind)| {
-                let prom = prom.clone();
-                let lemonade_metrics = lemonade_metrics.clone();
-                async move {
-                    let svc = DiscoveredService {
-                        container_id: id.clone(),
-                        port: Some(port),
-                        ..Default::default()
-                    };
-                    match kind {
-                        EngineKind::Vllm => {
-                            prom.expect("vLLM target requires an enabled collector")
-                                .fetch_async(&svc)
-                                .await
-                        }
-                        EngineKind::Lemonade => lemonade_metrics.fetch_async(&svc).await,
-                    }
-                }
-            })
-            .await;
-            let mut fail_count: usize = 0;
-            let mut last_err: Option<String> = None;
-            for ((id, _port, _kind), fetch) in results {
-                match fetch {
-                    Ok(sample) => {
-                        // Prefer a direct engine-reported rate when present,
-                        // while retaining a cumulative baseline for collectors
-                        // that expose both forms.
-                        if sample.gen_tokens_total.is_some() || sample.gen_tps.is_some() {
-                            let tracker = gen_trackers.entry(id.clone()).or_insert_with(|| {
-                                GenerationObservationTracker::new(opts.instance_tick)
-                            });
-                            if let Some(cur) = sample.gen_tokens_total {
-                                tracker.observe_counter(cur, cycle_at);
-                            }
-                            if let Some(rate) = sample.gen_tps {
-                                tracker.observe_direct(rate, cycle_at);
-                            }
-                        }
-                        // gen_tps is written to the instance in the snapshot
-                        // assembly below (tracker.snapshot per cycle_at).
-                        //
-                        // Windowed avg latency (ms) from the cumulative TTFT/TPOT
-                        // histograms; cumulative-average fallback on first scrape.
-                        let ttft_ms = avg_ms_from_histogram(
-                            &mut prev_ttft,
-                            &id,
-                            sample.ttft_sum_s,
-                            sample.ttft_count,
-                            cycle_at,
-                        );
-                        let tpot_ms = avg_ms_from_histogram(
-                            &mut prev_tpot,
-                            &id,
-                            sample.tpot_sum_s,
-                            sample.tpot_count,
-                            cycle_at,
-                        );
-                        if let Some(mut inst) = runner.state.instances.get(&id).cloned() {
-                            inst.kv_cache_usage_pct = sample.kv_cache_usage_pct;
-                            inst.running_reqs = sample.running_reqs;
-                            inst.waiting_reqs = sample.waiting_reqs;
-                            inst.ttft_ms = ttft_ms;
-                            inst.tpot_ms = tpot_ms;
-                            // A successful engine scrape is hard evidence that a
-                            // `Starting` instance is serving requests.
-                            if matches!(inst.status, InstanceStatus::Starting { .. }) {
-                                inst.status = InstanceStatus::Ready;
-                            }
-                            runner.state.apply(StateEvent::InstanceUpserted(inst));
-                        }
-                    }
-                    Err(e) => {
-                        fail_count += 1;
-                        let msg = format!("{e}");
-                        trace!(id = %id, error = %msg, "instance scrape failed");
-                        last_err = Some(msg);
-                        // EAI-7960: do NOT clear or remove gen_trackers on failure.
-                        // The tracker holds the last-observed rate for the validity
-                        // window (clamp(3×instance_tick, 6s, 30s)) and only clears
-                        // it after expiry — satisfying the "held" contract.
-                        //
-                        // Clear TTFT/TPOT baselines so recovery re-baselines from
-                        // the next successful scrape (latency clearing semantics
-                        // are unchanged; freshness generalization is out of scope).
-                        prev_ttft.remove(&id);
-                        prev_tpot.remove(&id);
-                        if let Some(mut inst) = runner.state.instances.get(&id).cloned()
-                            && (inst.ttft_ms.is_some() || inst.tpot_ms.is_some())
-                        {
-                            inst.ttft_ms = None;
-                            inst.tpot_ms = None;
-                            runner.state.apply(StateEvent::InstanceUpserted(inst));
-                        }
-                    }
-                }
-            }
-            if fail_count > 0 {
-                scrape_warns.push(match last_err {
-                    Some(e) => format!("instance scrape: {fail_count} failed (last: {e})"),
-                    None => format!("instance scrape: {fail_count} failed"),
-                });
-            }
-        }
-
-        // Lemonade per-instance scrape — reports an instantaneous rate directly
-        // (`gen_tps`), so no counter-differencing. A scrape failure leaves the
-        // last-known fields and warns; it never panics.
-        if let (Some(l), Some(id)) = (lemonade.as_ref(), lemonade_id.clone())
-            && tick_count.is_multiple_of(instance_ticks)
-        {
-            match l.fetch_stats().await {
-                Ok(sample) => {
-                    // EAI-7960: drive the tracker with a direct rate reading when
-                    // the sample carries one. A missing direct rate (None) does not
-                    // erase or refresh the tracker; the held value stays valid until
-                    // the validity window expires.
-                    if let Some(rate) = sample.gen_tps {
-                        gen_trackers
-                            .entry(id.clone())
-                            .or_insert_with(|| {
-                                GenerationObservationTracker::new(opts.instance_tick)
-                            })
-                            .observe_direct(rate, cycle_at);
-                    }
-                    let ttft_ms = avg_ms_from_histogram(
-                        &mut prev_ttft,
-                        &id,
-                        sample.ttft_sum_s,
-                        sample.ttft_count,
-                        cycle_at,
-                    );
-                    let tpot_ms = avg_ms_from_histogram(
-                        &mut prev_tpot,
-                        &id,
-                        sample.tpot_sum_s,
-                        sample.tpot_count,
-                        cycle_at,
-                    );
-                    if let Some(mut inst) = runner.state.instances.get(&id).cloned() {
-                        // gen_tps is written in the snapshot assembly below;
-                        // set the KV/request fields immediately so they are
-                        // present in state for subsequent snapshots.
-                        inst.kv_cache_usage_pct = sample.kv_cache_usage_pct;
-                        inst.running_reqs = sample.running_reqs;
-                        inst.waiting_reqs = sample.waiting_reqs;
-                        inst.ttft_ms = ttft_ms;
-                        inst.tpot_ms = tpot_ms;
-                        // See the vLLM scrape-success handler: a successful stats
-                        // fetch proves the instance is serving; promote out of Starting.
-                        if matches!(inst.status, InstanceStatus::Starting { .. }) {
-                            inst.status = InstanceStatus::Ready;
-                        }
-                        runner.state.apply(StateEvent::InstanceUpserted(inst));
-                    }
-                }
-                Err(e) => {
-                    trace!(id = %id, error = %e, "lemonade scrape failed");
-                    scrape_warns.push(format!("lemonade scrape: {e}"));
-                    // EAI-7960: retain tracker during validity window on failure.
-                    // gen_tps is assembled from the tracker snapshot below;
-                    // no explicit clearing needed here.
-                }
-            }
-        }
-
-        // Per-process VRAM attribution: refresh the per-container map on the
-        // instance cadence via one amd-smi `process` scrape, joining GPU-process
-        // host PIDs to container ids through `/proc/<pid>/cgroup`. On Err/empty
-        // the device-summed fallback still applies. `procs_nonempty` gates the
-        // fallback warning so we only warn on a real (non-empty) scrape.
-        let mut procs_nonempty = false;
-        if let Some(g) = &gpu
-            && !runner.state.instances.is_empty()
-            && tick_count.is_multiple_of(instance_ticks)
-        {
-            match g.processes().await {
-                Ok(procs) => {
-                    procs_nonempty = !procs.is_empty();
-                    per_container_used = rocm_dash_core::vram::aggregate_process_vram(
-                        &procs,
-                        rocm_dash_collectors::cgroup::container_id_for_pid,
-                    );
-                }
-                Err(e) => {
-                    // Keep the last-known map; device fallback covers the gap.
-                    trace!(error = %e, "amd-smi process scrape failed");
-                }
-            }
-        }
-
-        let mut instances: Vec<Instance> = runner.state.instances.values().cloned().collect();
-        // EAI-7960: apply per-instance tracker snapshots (gen_tps + observation
-        // metadata) before computing tokens_per_watt so the efficiency field
-        // always derives from the current cycle's valid/held/expired rate.
-        for inst in &mut instances {
-            let (gen_tps, meta) = gen_trackers
-                .get_mut(&inst.container_id)
-                .map_or((None, None), |t| t.snapshot(cycle_at));
-            inst.gen_tps = gen_tps;
-            inst.gen_tps_observation = meta;
-        }
-        // Derive per-instance efficiency now that this tick's GPU power is known
-        // and gen_tps reflects the tracker state for this cycle.
-        // Count instances that have throughput + live GPUs but whose gpu_ids
-        // don't line up with any amd-smi device_id — the silent-None failure
-        // mode on real hardware, surfaced via the header ⚠ badge.
-        let mut id_join_misses = 0usize;
-        for inst in &mut instances {
-            inst.tokens_per_watt =
-                rocm_dash_core::efficiency::tokens_per_watt(inst.gen_tps, &inst.gpu_ids, &gpus);
-            if inst.gen_tps.is_some()
-                && !inst.gpu_ids.is_empty()
-                && !gpus.is_empty()
-                && !rocm_dash_core::efficiency::gpu_ids_overlap(&inst.gpu_ids, &gpus)
-            {
-                id_join_misses += 1;
-            }
-        }
-        if id_join_misses > 0 {
-            warnings.push(format!(
-                "tokens_per_watt: gpu_ids matched no GPU for {id_join_misses} instance(s) \
-                 (check HIP_VISIBLE_DEVICES vs amd-smi device_id)"
-            ));
-        }
-        // Write tracker-derived gen_tps, observation metadata, and TPW back into
-        // runner.state.instances so that the next discovery merge reads current
-        // values (not stale pre-snapshot values from the last upsert).
-        for inst in &instances {
-            if let Some(entry) = runner.state.instances.get_mut(&inst.container_id) {
-                entry.gen_tps = inst.gen_tps;
-                entry.gen_tps_observation = inst.gen_tps_observation.clone();
-                entry.tokens_per_watt = inst.tokens_per_watt;
-            }
-        }
-        // Attribute per-instance VRAM (per-process where the cgroup join hit,
-        // device-summed otherwise). Pure; uses this tick's `gpus` for totals.
-        enrich_instance_vram(&mut instances, &gpus, &per_container_used);
-        // Warn only when a real process scrape happened but an instance with
-        // live GPUs still fell back to device-summed (cgroup join missed).
-        if procs_nonempty {
-            let vram_fallbacks = instances
-                .iter()
-                .filter(|i| {
-                    !i.gpu_ids.is_empty()
-                        && rocm_dash_core::efficiency::gpu_ids_overlap(&i.gpu_ids, &gpus)
-                        && !per_container_used.contains_key(&i.container_id)
-                })
-                .count();
-            if vram_fallbacks > 0 {
-                scrape_warns.push(format!(
-                    "vram attribution: {vram_fallbacks} instance(s) fell back to device-summed \
-                     VRAM (no per-process cgroup match; check /proc access)"
-                ));
-            }
-        }
-        warnings.extend(docker_warn.iter().cloned());
-        warnings.extend(scrape_warns.iter().cloned());
-        let snap = Snapshot {
-            timestamp: cycle_at,
-            host: host.tick(),
-            gpus,
-            gpu_system_info: gpu_system_info.clone(),
-            instances,
-            warnings,
-        };
-        runner.state.apply(StateEvent::Tick(snap.clone()));
-        if let Ok(mut r) = ring.lock() {
-            r.push(snap.clone());
-        }
-        broadcast_and_persist(&tx, persist.as_ref(), Event::Snapshot(snap));
-        trace!(tick = tick_count, "snapshot broadcast");
-
-        // Drain any new benchmark rows that landed since the last tick.
-        if let Some(b) = bench.as_mut() {
-            match b.drain() {
-                Ok(rows) if !rows.is_empty() => {
-                    info!(count = rows.len(), "bench rows broadcast");
-                    runner.state.apply(StateEvent::BenchmarkRows(rows.clone()));
-                    if let Ok(mut br) = bench_ring.lock() {
-                        for row in &rows {
-                            br.push(row.clone());
-                        }
-                    }
-                    broadcast_and_persist(
-                        &tx,
-                        persist.as_ref(),
-                        Event::BenchmarkRowsAppended { rows },
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "bench tailer drain failed"),
-            }
-        }
+        state.cycle().await;
     }
 }
 
-/// Remove all per-service telemetry state for `id`: tracker, TTFT, and TPOT
-/// baselines.  Call on explicit removal (Docker Gone, Lemonade Gone, managed
-/// Gone) and whenever an identity change requires a clean slate.
-pub(crate) fn purge_telemetry_state(
-    id: &str,
-    gen_trackers: &mut HashMap<String, GenerationObservationTracker>,
-    prev_ttft: &mut HashMap<String, (f64, f64, DateTime<Utc>)>,
-    prev_tpot: &mut HashMap<String, (f64, f64, DateTime<Utc>)>,
-) {
-    gen_trackers.remove(id);
-    prev_ttft.remove(id);
-    prev_tpot.remove(id);
-}
-
-/// Invalidate the generation tracker for `id` (reset baseline without
-/// removing the map entry) and clear the TTFT/TPOT latency windows.
-/// Called when an endpoint changes within the same container/service id so
-/// the new scrape address starts with a fresh rate baseline.
-pub(crate) fn invalidate_on_endpoint_change(
-    id: &str,
-    gen_trackers: &mut HashMap<String, GenerationObservationTracker>,
-    prev_ttft: &mut HashMap<String, (f64, f64, DateTime<Utc>)>,
-    prev_tpot: &mut HashMap<String, (f64, f64, DateTime<Utc>)>,
-) {
-    if let Some(t) = gen_trackers.get_mut(id) {
-        t.invalidate();
-    }
-    prev_ttft.remove(id);
-    prev_tpot.remove(id);
+/// Instances that *could* have joined the per-process VRAM map but did not.
+///
+/// Two kinds of instance can hit the map: one whose id is a docker/containerd
+/// id read from `/proc/<pid>/cgroup`, and a managed `rocm serve` service that
+/// has recorded `roots` (its engine/supervisor PIDs) to match by ancestry. A
+/// managed service with no roots cannot join and falls back to device-summed
+/// VRAM by design, so it is not counted. One that is not yet `Ready`/`Running`
+/// may still be loading its model with no GPU process to attribute, so it is
+/// not counted either; a serving one always holds VRAM, so a missing entry
+/// means its ancestry walk failed (unreadable `/proc`, a recycled root PID).
+/// A non-vLLM managed service (e.g. Lemonade on a backend `amd-smi` does not
+/// list) is not counted: it may hold GPU memory without ever appearing in the
+/// process list, which is not an access problem.
+fn count_vram_join_misses<S: std::hash::BuildHasher>(
+    instances: &[Instance],
+    gpus: &[GpuMetrics],
+    per_container_used: &HashMap<String, u64, S>,
+    roots: &[rocm_dash_collectors::ancestry::Root],
+    non_vllm: &HashSet<String>,
+) -> usize {
+    instances
+        .iter()
+        .filter(|i| {
+            let can_join = rocm_dash_collectors::cgroup::is_container_id(&i.container_id)
+                || (matches!(i.status, InstanceStatus::Ready | InstanceStatus::Running)
+                    && !non_vllm.contains(&i.container_id)
+                    && roots.iter().any(|r| r.owner == i.container_id));
+            can_join
+                && !i.gpu_ids.is_empty()
+                && rocm_dash_core::efficiency::gpu_ids_overlap(&i.gpu_ids, gpus)
+                && !per_container_used.contains_key(&i.container_id)
+        })
+        .count()
 }
 
 /// Build an `Instance` from a `DiscoveredService` with no live KV/req sample yet.
@@ -1105,7 +722,8 @@ pub(crate) fn instance_from_discovered(svc: &DiscoveredService) -> Instance {
 /// preserving live collector-owned fields from the existing state when the
 /// identity is unchanged.
 ///
-/// **Discovery metadata wins** (model name, GPU ids, port, status, launch args).
+/// **Discovery metadata wins** (model name, GPU ids, port, status, launch args, the
+/// backend's ROCm version).
 /// **Collector-owned fields survive** (KV/running/waiting, gen_tps, observation
 /// metadata, tokens_per_watt, TTFT/TPOT). Passing `existing = None` — on a new
 /// identity or after an endpoint change — starts the instance with all-None live
@@ -1126,9 +744,13 @@ pub(crate) fn merge_discovery_refresh(
         inst.waiting_reqs = ex.waiting_reqs;
         inst.gen_tps = ex.gen_tps;
         inst.gen_tps_observation = ex.gen_tps_observation.clone();
+        inst.gen_tps_last_request = ex.gen_tps_last_request;
         inst.tokens_per_watt = ex.tokens_per_watt;
+        inst.power_w = ex.power_w;
         inst.ttft_ms = ex.ttft_ms;
+        inst.ttft_observation = ex.ttft_observation.clone();
         inst.tpot_ms = ex.tpot_ms;
+        inst.tpot_observation = ex.tpot_observation.clone();
     }
     inst
 }
@@ -1156,7 +778,6 @@ fn enrich_instance_vram(
     }
 }
 
-/// How many `tick`s fit into `period`, rounded to the nearest, minimum 1.
 /// Broadcast `ev` to subscribers and, if a session writer is wired, append
 /// the same event to disk for `--replay`. Persistence is best-effort — a
 /// write failure logs at warn level but does not interrupt the loop.
@@ -1174,49 +795,107 @@ fn broadcast_and_persist(
     let _ = tx.send(ev);
 }
 
+/// How many `tick`s fit into `period`, rounded to the nearest, minimum 1.
 fn ticks_per(period: Duration, tick: Duration) -> u64 {
     let n = (period.as_secs_f64() / tick.as_secs_f64()).round() as i64;
     n.max(1) as u64
 }
 
-/// Upper bound on the scrape interval accepted by `avg_ms_from_histogram`.
+/// Upper bound on the scrape interval accepted by [`observe_latency`].
 /// Applies to TTFT/TPOT latency histograms only; generation-counter staleness
 /// is managed by `GenerationObservationTracker` (see `rocm-dash-core`).
-/// A gap longer than this makes the windowed delta stale (outage or forward
-/// wall-clock jump / NTP / VM resume), so the histogram falls back to the
-/// cumulative average for that sample.
+/// A gap longer than this (outage, forward wall-clock jump / NTP / VM resume)
+/// makes the windowed delta meaningless, so that sample yields no value and
+/// only re-baselines.
 const MAX_RATE_INTERVAL_S: f64 = 60.0;
 
-/// Average latency (ms) from a cumulative histogram's `_sum` (seconds) and
-/// `_count` series, windowed over successive scrapes: `(Δsum / Δcount) × 1000`.
-/// Updates the per-instance baseline in `prev`. On the FIRST reading (or after a
-/// counter reset / stale interval / no new requests) it falls back to the
-/// cumulative average `sum/count × 1000`, so a single scrape already yields a
-/// value. Returns `None` when the histogram is absent (`sum`/`count` `None`) or
-/// `count == 0` — Observe then shows `—` (never a fabricated number).
-fn avg_ms_from_histogram(
-    prev: &mut HashMap<String, (f64, f64, DateTime<Utc>)>,
+/// Per-instance latency state for one histogram: the previous cumulative
+/// reading and the tracker that holds and then expires the derived average.
+pub(crate) struct LatencyWindow {
+    /// Previous `(sum_s, count, at)` reading; `None` until baselined.
+    prev: Option<(f64, f64, DateTime<Utc>)>,
+    /// Holds the last windowed average for the observation validity window.
+    tracker: GenerationObservationTracker,
+}
+
+pub(crate) type LatencyWindows = HashMap<String, LatencyWindow>;
+
+/// Feed one scrape of a cumulative latency histogram (`_sum` in seconds,
+/// `_count`) into `id`'s window. A value is recorded only when the window saw
+/// new requests: `(Δsum / Δcount) × 1000` ms. The first reading, a counter
+/// reset, a stale interval, or a window with no new requests only moves the
+/// baseline; the lifetime average is never reported, so an idle server's old
+/// latency ages out instead of persisting. An absent histogram (`None`) leaves
+/// the window untouched.
+fn observe_latency(
+    windows: &mut LatencyWindows,
     id: &str,
+    instance_tick: Duration,
     sum_s: Option<f64>,
     count: Option<f64>,
     now: DateTime<Utc>,
-) -> Option<f64> {
-    let (sum_s, count) = (sum_s?, count?);
-    let last = prev.insert(id.to_string(), (sum_s, count, now));
-    if let Some((psum, pcount, pat)) = last {
+) {
+    let (Some(sum_s), Some(count)) = (sum_s, count) else {
+        return;
+    };
+    let w = latency_window(windows, id, instance_tick);
+    if let Some((psum, pcount, pat)) = w.prev.replace((sum_s, count, now)) {
         let dcount = count - pcount;
         let dsum = sum_s - psum;
         let dt = (now - pat).num_milliseconds() as f64 / 1000.0;
         if dcount > 0.0 && dsum >= 0.0 && dt > 0.0 && dt <= MAX_RATE_INTERVAL_S {
-            return Some(dsum / dcount * 1000.0);
+            w.tracker.observe_direct(dsum / dcount * 1000.0, now);
         }
     }
-    // Cumulative-average fallback: first scrape, no new requests, or a reset.
-    if count > 0.0 {
-        Some(sum_s / count * 1000.0)
-    } else {
-        None
+}
+
+/// Record a latency (seconds) an endpoint reports for its most recent request.
+/// Like the rate reported beside it, it is current for as long as the endpoint
+/// keeps answering, so it is taken as is instead of differenced.
+fn observe_last_request_latency(
+    windows: &mut LatencyWindows,
+    id: &str,
+    instance_tick: Duration,
+    latency_s: Option<f64>,
+    now: DateTime<Utc>,
+) {
+    if let Some(latency_s) = latency_s {
+        latency_window(windows, id, instance_tick)
+            .tracker
+            .observe_direct(latency_s * 1000.0, now);
     }
+}
+
+fn latency_window<'a>(
+    windows: &'a mut LatencyWindows,
+    id: &str,
+    instance_tick: Duration,
+) -> &'a mut LatencyWindow {
+    windows
+        .entry(id.to_string())
+        .or_insert_with(|| LatencyWindow {
+            prev: None,
+            tracker: GenerationObservationTracker::new(instance_tick),
+        })
+}
+
+/// Forget the previous reading after a failed scrape so recovery re-baselines,
+/// while the tracker keeps the last value held until it expires.
+fn rebaseline_latency(windows: &mut LatencyWindows, id: &str) {
+    if let Some(w) = windows.get_mut(id) {
+        w.prev = None;
+    }
+}
+
+/// Current held/fresh/expired latency for `id` at `now`.
+fn snapshot_latency(
+    windows: &mut LatencyWindows,
+    id: &str,
+    now: DateTime<Utc>,
+) -> (Option<f64>, Option<ObservationMetadata>) {
+    windows
+        .get_mut(id)
+        .map_or((None, None), |w| w.tracker.snapshot(now))
 }
 
 #[cfg(test)]
@@ -1224,36 +903,21 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// Pins the `None` binary arm specifically: a revert back to hardcoding
-    /// `false` here (rather than threading `gpu_reachable` through, as the
-    /// `Some` arm already does) would not be caught by any integration test,
-    /// since exercising it end to end needs a real or PATH-resolved `amd-smi`
-    /// binary named literally `amd-smi`.
+    /// Pins the `None` binary arm specifically: it must still run the real
+    /// pre-flight, against the literal `amd-smi` command name. Exercising it end
+    /// to end needs a real or PATH-resolved `amd-smi` binary named literally
+    /// `amd-smi`, so no integration test reaches it.
     #[test]
-    fn detect_plan_threads_gpu_reachable_through_the_none_binary_arm() {
-        match amd_smi_detect_plan(None, false, true, PathBuf::from("/fake-root/dev/kfd")) {
-            AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device) => {
-                assert_eq!(binary, OsString::from("amd-smi"));
-                assert!(gpu_reachable);
-                assert_eq!(host_kfd_device, PathBuf::from("/fake-root/dev/kfd"));
-            }
-            AmdSmiDetectPlan::SkipDevicePreflight(_) => panic!("expected Detect"),
-        }
-
-        match amd_smi_detect_plan(None, false, false, PathBuf::from(KFD_DEVICE)) {
-            AmdSmiDetectPlan::Detect(_, gpu_reachable, _) => assert!(!gpu_reachable),
+    fn detect_plan_runs_the_preflight_against_the_bare_name_when_no_binary_is_given() {
+        match amd_smi_detect_plan(None, false) {
+            AmdSmiDetectPlan::Detect(binary) => assert_eq!(binary, OsString::from("amd-smi")),
             AmdSmiDetectPlan::SkipDevicePreflight(_) => panic!("expected Detect"),
         }
     }
 
     #[test]
     fn detect_plan_skip_preflight_takes_priority_over_an_explicit_binary() {
-        match amd_smi_detect_plan(
-            Some("fake-amd-smi".into()),
-            true,
-            false,
-            PathBuf::from(KFD_DEVICE),
-        ) {
+        match amd_smi_detect_plan(Some("fake-amd-smi".into()), true) {
             AmdSmiDetectPlan::SkipDevicePreflight(binary) => {
                 assert_eq!(binary, OsString::from("fake-amd-smi"));
             }
@@ -1378,40 +1042,199 @@ mod tests {
         );
     }
 
-    fn at(secs: i64) -> DateTime<Utc> {
+    pub(super) fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).unwrap()
     }
 
+    use rocm_dash_core::metrics::ObservationFreshness;
+
+    const TICK: Duration = Duration::from_secs(2);
+
+    pub(super) fn baseline(sum_s: f64, count: f64) -> LatencyWindow {
+        LatencyWindow {
+            prev: Some((sum_s, count, at(10))),
+            tracker: GenerationObservationTracker::new(TICK),
+        }
+    }
+
+    fn snap_at(
+        w: &mut LatencyWindows,
+        id: &str,
+        secs: i64,
+    ) -> (Option<f64>, Option<ObservationFreshness>) {
+        let (v, m) = snapshot_latency(w, id, at(secs));
+        (v, m.map(|m| m.freshness))
+    }
+
+    fn inst_on(id: &str, gpu: &str) -> Instance {
+        Instance {
+            container_id: id.into(),
+            gpu_ids: vec![gpu.into()],
+            ..Instance::default()
+        }
+    }
+
     #[test]
-    fn avg_ms_first_scrape_uses_cumulative_then_windows() {
-        let mut prev = HashMap::new();
-        // First scrape: cumulative average = 2.0s / 4 × 1000 = 500 ms.
+    fn only_instances_that_can_join_count_as_vram_join_misses() {
+        use rocm_dash_collectors::ancestry::Root;
+        let docker_id = "ab".repeat(32);
+        let rooted = "vllm-qwen-qwen2-5-0-5b-instru-1793361705247";
+        let unrooted = "vllm-other-1793361705248";
+        let gpus = [gpu("gpu-0", 1000, 8000)];
+        let serving = |id: &str| Instance {
+            status: InstanceStatus::Ready,
+            ..inst_on(id, "0")
+        };
+        let insts = [serving(rooted), serving(unrooted), inst_on(&docker_id, "0")];
+        let roots = [Root {
+            pid: 10,
+            start_ticks: None,
+            owner: rooted.into(),
+        }];
+        // The docker instance and the rooted managed service could both have
+        // joined and did not; the managed service with no roots never could.
+        let empty: HashMap<String, u64> = HashMap::new();
         assert_eq!(
-            avg_ms_from_histogram(&mut prev, "a", Some(2.0), Some(4.0), at(10)),
-            Some(500.0)
+            count_vram_join_misses(&insts, &gpus, &empty, &roots, &HashSet::new()),
+            2
         );
-        // Second scrape: Δsum=1.0s over Δcount=10 → 100 ms (windowed).
+        // With no roots recorded, only the docker instance is a miss.
         assert_eq!(
-            avg_ms_from_histogram(&mut prev, "a", Some(3.0), Some(14.0), at(12)),
-            Some(100.0)
+            count_vram_join_misses(&insts, &gpus, &empty, &[], &HashSet::new()),
+            1
         );
-        // Absent histogram → None (Observe shows `—`).
+        // Once both joined, nothing is missed.
+        let joined: HashMap<String, u64> = [(docker_id, 512), (rooted.to_string(), 256)].into();
         assert_eq!(
-            avg_ms_from_histogram(&mut prev, "b", None, None, at(12)),
-            None
+            count_vram_join_misses(&insts, &gpus, &joined, &roots, &HashSet::new()),
+            0
         );
-        // count == 0 (no requests yet) → None, never a divide-by-zero number.
+    }
+
+    #[test]
+    fn a_rooted_non_vllm_service_is_not_a_vram_join_miss() {
+        use rocm_dash_collectors::ancestry::Root;
+        let id = "lemonade-gguf-1793361705247";
+        let gpus = [gpu("gpu-0", 1000, 8000)];
+        let serving = Instance {
+            status: InstanceStatus::Ready,
+            ..inst_on(id, "0")
+        };
+        let roots = [Root {
+            pid: 10,
+            start_ticks: None,
+            owner: id.into(),
+        }];
+        let empty: HashMap<String, u64> = HashMap::new();
+        // As a vLLM service it would be a miss; marked non-vLLM it is not, since
+        // its backend may hold GPU memory without `amd-smi` listing the process.
         assert_eq!(
-            avg_ms_from_histogram(&mut prev, "c", Some(0.0), Some(0.0), at(12)),
-            None
+            count_vram_join_misses(
+                std::slice::from_ref(&serving),
+                &gpus,
+                &empty,
+                &roots,
+                &HashSet::new()
+            ),
+            1
         );
-        // A counter reset (sum drops) re-bases to the cumulative average.
-        let mut p2 = HashMap::new();
-        avg_ms_from_histogram(&mut p2, "d", Some(10.0), Some(100.0), at(10));
+        let non_vllm: HashSet<String> = [id.to_string()].into();
         assert_eq!(
-            avg_ms_from_histogram(&mut p2, "d", Some(0.2), Some(2.0), at(12)),
-            Some(100.0),
-            "reset falls back to cumulative 0.2/2×1000"
+            count_vram_join_misses(&[serving], &gpus, &empty, &roots, &non_vllm),
+            0
+        );
+    }
+
+    #[test]
+    fn a_rooted_service_still_loading_is_not_a_vram_join_miss() {
+        use rocm_dash_collectors::ancestry::Root;
+        let id = "vllm-qwen-1793361705247";
+        let gpus = [gpu("gpu-0", 1000, 8000)];
+        let loading = Instance {
+            status: InstanceStatus::Starting { phase: None },
+            ..inst_on(id, "0")
+        };
+        let roots = [Root {
+            pid: 10,
+            start_ticks: None,
+            owner: id.into(),
+        }];
+        let empty: HashMap<String, u64> = HashMap::new();
+        assert_eq!(
+            count_vram_join_misses(&[loading], &gpus, &empty, &roots, &HashSet::new()),
+            0
+        );
+    }
+
+    #[test]
+    fn latency_first_scrape_reports_nothing_then_windows() {
+        let mut w = LatencyWindows::new();
+        // First scrape only baselines: the lifetime average is not reported.
+        observe_latency(&mut w, "a", TICK, Some(2.0), Some(4.0), at(10));
+        assert_eq!(snap_at(&mut w, "a", 10), (None, None));
+        // Second scrape: Δsum=1.0s over Δcount=10 → 100 ms, fresh.
+        observe_latency(&mut w, "a", TICK, Some(3.0), Some(14.0), at(12));
+        assert_eq!(
+            snap_at(&mut w, "a", 12),
+            (Some(100.0), Some(ObservationFreshness::Fresh))
+        );
+    }
+
+    #[test]
+    fn latency_is_held_without_new_requests_then_expires() {
+        let mut w = LatencyWindows::new();
+        observe_latency(&mut w, "a", TICK, Some(2.0), Some(4.0), at(10));
+        observe_latency(&mut w, "a", TICK, Some(3.0), Some(14.0), at(12));
+        // Idle scrapes: counters unchanged → no new value, previous is held.
+        observe_latency(&mut w, "a", TICK, Some(3.0), Some(14.0), at(14));
+        assert_eq!(
+            snap_at(&mut w, "a", 14),
+            (Some(100.0), Some(ObservationFreshness::Held))
+        );
+        // Validity for a 2 s tick is the 6 s floor: still held at +6 s...
+        assert_eq!(
+            snap_at(&mut w, "a", 18),
+            (Some(100.0), Some(ObservationFreshness::Held))
+        );
+        // ...and gone just past it. The stale lifetime average never returns.
+        observe_latency(&mut w, "a", TICK, Some(3.0), Some(14.0), at(19));
+        assert_eq!(snap_at(&mut w, "a", 19), (None, None));
+    }
+
+    #[test]
+    fn latency_absent_empty_reset_and_stale_interval_report_nothing() {
+        let mut w = LatencyWindows::new();
+        // Absent histogram / zero count never fabricate a number.
+        observe_latency(&mut w, "b", TICK, None, None, at(12));
+        assert_eq!(snap_at(&mut w, "b", 12), (None, None));
+        observe_latency(&mut w, "c", TICK, Some(0.0), Some(0.0), at(12));
+        observe_latency(&mut w, "c", TICK, Some(0.0), Some(0.0), at(14));
+        assert_eq!(snap_at(&mut w, "c", 14), (None, None));
+        // A counter reset (sum drops) only re-baselines.
+        observe_latency(&mut w, "d", TICK, Some(10.0), Some(100.0), at(10));
+        observe_latency(&mut w, "d", TICK, Some(0.2), Some(2.0), at(12));
+        assert_eq!(snap_at(&mut w, "d", 12), (None, None));
+        // A gap beyond MAX_RATE_INTERVAL_S is not a usable window.
+        observe_latency(&mut w, "e", TICK, Some(1.0), Some(10.0), at(0));
+        observe_latency(&mut w, "e", TICK, Some(2.0), Some(20.0), at(100));
+        assert_eq!(snap_at(&mut w, "e", 100), (None, None));
+    }
+
+    #[test]
+    fn failed_scrape_rebaselines_but_keeps_value_held() {
+        let mut w = LatencyWindows::new();
+        observe_latency(&mut w, "a", TICK, Some(2.0), Some(4.0), at(10));
+        observe_latency(&mut w, "a", TICK, Some(3.0), Some(14.0), at(12));
+        rebaseline_latency(&mut w, "a");
+        assert_eq!(
+            snap_at(&mut w, "a", 14),
+            (Some(100.0), Some(ObservationFreshness::Held))
+        );
+        // Recovery re-baselines: the first post-failure scrape yields nothing new.
+        observe_latency(&mut w, "a", TICK, Some(9.0), Some(50.0), at(15));
+        assert_eq!(
+            snap_at(&mut w, "a", 15),
+            (Some(100.0), Some(ObservationFreshness::Held))
         );
     }
 
@@ -1525,76 +1348,6 @@ mod tests {
         assert_eq!(
             ticks_per(Duration::from_secs(30), Duration::from_millis(250)),
             120
-        );
-    }
-
-    // -- Identity/endpoint cleanup helper tests -----------------------------------
-
-    fn make_tracker(tick_secs: u64) -> GenerationObservationTracker {
-        GenerationObservationTracker::new(Duration::from_secs(tick_secs))
-    }
-
-    /// `purge_telemetry_state` removes the tracker entry, TTFT baseline, and
-    /// TPOT baseline for the target id and leaves other ids untouched.
-    #[test]
-    fn purge_telemetry_state_removes_all_three_maps_for_id() {
-        let mut trackers: HashMap<String, GenerationObservationTracker> = HashMap::new();
-        let mut ttft: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-        let mut tpot: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-
-        // Populate two ids.
-        trackers.insert("a".into(), make_tracker(2));
-        trackers.insert("b".into(), make_tracker(2));
-        ttft.insert("a".into(), (1.0, 1.0, at(10)));
-        ttft.insert("b".into(), (2.0, 2.0, at(10)));
-        tpot.insert("a".into(), (3.0, 3.0, at(10)));
-        tpot.insert("b".into(), (4.0, 4.0, at(10)));
-
-        purge_telemetry_state("a", &mut trackers, &mut ttft, &mut tpot);
-
-        // "a" must be gone from all maps.
-        assert!(!trackers.contains_key("a"), "tracker for a must be removed");
-        assert!(!ttft.contains_key("a"), "ttft for a must be removed");
-        assert!(!tpot.contains_key("a"), "tpot for a must be removed");
-        // "b" must be unaffected.
-        assert!(trackers.contains_key("b"), "tracker for b must survive");
-        assert!(ttft.contains_key("b"), "ttft for b must survive");
-        assert!(tpot.contains_key("b"), "tpot for b must survive");
-    }
-
-    /// `invalidate_on_endpoint_change` invalidates the tracker (resets its
-    /// window so subsequent snapshots return None) and removes the latency
-    /// baselines, without removing the tracker entry itself.
-    #[test]
-    fn invalidate_on_endpoint_change_resets_tracker_and_clears_latency() {
-        let mut trackers: HashMap<String, GenerationObservationTracker> = HashMap::new();
-        let mut ttft: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-        let mut tpot: HashMap<String, (f64, f64, DateTime<Utc>)> = HashMap::new();
-
-        let mut tracker = make_tracker(2);
-        // Give the tracker a reading so it has a non-None baseline.
-        tracker.observe_counter(100.0, at(10));
-        tracker.observe_counter(200.0, at(12));
-        trackers.insert("svc".into(), tracker);
-        ttft.insert("svc".into(), (1.0, 10.0, at(10)));
-        tpot.insert("svc".into(), (0.5, 8.0, at(10)));
-
-        invalidate_on_endpoint_change("svc", &mut trackers, &mut ttft, &mut tpot);
-
-        // Tracker still exists but its window is reset: snapshot returns None.
-        let (rate, _meta) = trackers
-            .get_mut("svc")
-            .expect("tracker entry must remain")
-            .snapshot(at(12));
-        assert!(rate.is_none(), "invalidated tracker must yield None rate");
-        // Latency baselines must be cleared.
-        assert!(
-            !ttft.contains_key("svc"),
-            "ttft baseline must be cleared on endpoint change"
-        );
-        assert!(
-            !tpot.contains_key("svc"),
-            "tpot baseline must be cleared on endpoint change"
         );
     }
 }

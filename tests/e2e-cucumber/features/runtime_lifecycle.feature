@@ -43,15 +43,24 @@ Feature: Runtime lifecycle state machine
     When the user dry-runs an uninstall of that runtime
     Then the dry run reports the plan without confirming or changing anything
 
+  # Of the paths that register a runtime without installing it (import, adopt,
+  # and the recovery of the runtime `rocm setup` created), only the import has a
+  # scenario; runtime-07 and runtime-26 cover adopt's refusals. A successful
+  # adopt needs a Python environment to probe, and the recovery needs a setup,
+  # so unit tests in apps/rocm/src/runtimes_cmd.rs assert each path's file set
+  # instead (`runtime_adopt_writes_the_registry_entry_only_and_refuses_a_duplicate`,
+  # `setup_recovery_restores_the_registry_entry_and_keeps_the_install_root_manifest`).
   @id:runtime-lifecycle-import-rejects-duplicate-unless-replacing
   Scenario: runtime-lifecycle-06 - Importing a runtime, then rejecting a duplicate unless replacing
     Given a runtime manifest to import
     When the user imports the runtime
     Then the runtime is registered as read-only
+    And the registry records the import and its folder gains no manifest file
     When the user imports the same runtime again
     Then the CLI refuses because it already exists
     When the user imports it again allowing replacement
     Then the import succeeds
+    And the registry records the import and its folder gains no manifest file
 
   # `rocm runtimes list` prefixes each row with `*`/`-`/a blank to mark active,
   # rollback-target, and neither, with nothing else on the page explaining what
@@ -90,7 +99,10 @@ Feature: Runtime lifecycle state machine
   # keys that differ only in case are two registry files, so they can only
   # coexist on a case-sensitive filesystem — which Linux does not guarantee,
   # since the scenario's root follows $TMPDIR. Linux-only, and skipped where
-  # that temp root folds case.
+  # that temp root folds case. Two surfaces do not refuse yet: ComfyUI's
+  # installer (`comfyui install --runtime-id`) keeps its own lookup and takes the
+  # first case-insensitive match, and `config set-default-runtime` and
+  # `config set-engine --runtime-id` store a selector without resolving it.
   @id:runtime-lifecycle-case-twin-selector-refused @requires-os:linux @requires-case-sensitive-fs
   Scenario: runtime-lifecycle-09 - A selector matching two runtimes only by letter case is refused with both named
     Given two registered runtimes whose keys differ only in letter case
@@ -260,3 +272,354 @@ Feature: Runtime lifecycle state machine
     And the server is still counted as left on the first runtime
     And the switch to the second runtime was kept
     And the server record still names the first runtime
+
+  # ROCm 10 is published in its own layout, beside the canonical one the CLI
+  # installed from before. A runtime installed from it records that layout, and
+  # its key carries a fingerprint of the exact packages it was built from; a
+  # runtime installed before that layout existed has no top-level
+  # `source_layout_generation` or `devel` field: it records its layout and
+  # toolchain only inside `wheel_composition`. Both kinds stay installed side by
+  # side, so the CLI has to keep reading the older record as it was written while
+  # it lists, switches between and removes the newer ones. These scenarios plant
+  # three managed runtimes as an install would leave them — a registry entry, the
+  # same record inside the runtime's own folder, and stub files where the
+  # readiness check looks — without downloading anything. Every command runs
+  # with the startup update check disabled, since it would otherwise ask the
+  # package index about the planted runtimes. The Windows release lane in CI
+  # selects them by id, so they run on both supported platforms.
+  @id:runtime-lifecycle-side-by-side-across-packaging-change
+  Scenario: runtime-lifecycle-19 - Runtimes installed before and after the ROCm 10 layout are used side by side
+    Given a ROCm 7 runtime installed before the ROCm 10 layout existed, a ROCm 10 release runtime and a ROCm 10 nightly runtime, all for one GPU family
+    When the user lists the installed runtimes
+    Then all three runtimes are listed as ready, each under its own key
+    When the user activates each of the three runtimes in turn
+    Then each one becomes the runtime in use in turn
+    And none of the three runtimes' install records was rewritten
+
+  @id:runtime-lifecycle-side-by-side-uninstall-keeps-the-others
+  Scenario: runtime-lifecycle-20 - Uninstalling one side-by-side runtime leaves the others usable
+    Given a ROCm 7 runtime installed before the ROCm 10 layout existed, a ROCm 10 release runtime and a ROCm 10 nightly runtime, all for one GPU family
+    And the nightly runtime is in use after the ROCm 10 release runtime
+    When the user uninstalls the ROCm 10 release runtime
+    Then that runtime's folder and record are gone
+    And the other two runtimes keep their folders and unchanged records
+    And the nightly runtime is still in use, with no rollback target left
+    When the user uninstalls the runtime in use
+    Then no runtime is in use
+    When the user activates the ROCm 7 runtime
+    Then the ROCm 7 runtime is the runtime in use
+
+  # The ROCm 7 and ROCm 10 release runtimes share a name: the runtime id is
+  # derived from the channel and GPU family alone. Picking either silently could
+  # put the user on the wrong ROCm major version.
+  @id:runtime-lifecycle-side-by-side-shared-name-refused
+  Scenario: runtime-lifecycle-21 - A name shared by side-by-side runtimes is refused with each runtime named
+    Given a ROCm 7 runtime installed before the ROCm 10 layout existed, a ROCm 10 release runtime and a ROCm 10 nightly runtime, all for one GPU family
+    When the user activates a runtime by the name the two release runtimes share
+    Then the CLI refuses and names both release runtimes
+    And no runtime is in use
+
+  # The install report names a runtime's channel, package source, source layout
+  # and exact GPU target; afterwards only its manifest still knows them. The
+  # listing reads them back and says when one was never recorded rather than
+  # inferring it — the older runtime's family is itself an exact target, so a
+  # guess would look like a recorded value. An adopted runtime installed
+  # nothing, so it has no package source; its manifest holds only the marker
+  # adoption writes in place of one, in the on-disk form earlier releases wrote,
+  # and the listing must not show that marker as a source. The planted manifests
+  # need no SDK download or GPU, so this runs on the mock lane.
+  @id:runtime-lifecycle-list-names-runtime-provenance
+  Scenario: runtime-lifecycle-22 - Listing runtimes says which stream, source and GPU each runtime was installed from
+    Given a registered nightly runtime installed for one exact GPU
+    And a registered runtime installed before its source layout and GPU target were recorded
+    And a registered runtime adopted from an environment ROCm CLI did not install
+    When the user lists the registered runtimes
+    Then the nightly runtime's listing names its channel, package source, source layout and exact GPU target
+    And its version shows its build date
+    And the older runtime's listing says which of those facts were not recorded instead of guessing
+    And the adopted runtime's listing says it has no recorded package source
+
+  # A script reads the runtime list without scraping the table. stdout must hold
+  # one JSON document and nothing else; diagnostics belong on stderr. The active
+  # and rollback flags are the facts the text marks with `*` and `-`, so the
+  # scenario also lists the same state as text and checks that both forms mark
+  # the same runtimes. No scenario checks the listing's order: these runtimes
+  # share one install time and the registry is read in filesystem order, which
+  # can match key order by chance. `registry_sort_is_newest_install_first_then_by_key`
+  # and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`
+  # pin it.
+  @id:runtime-lifecycle-list-json-marks-active-and-rollback
+  Scenario: runtime-lifecycle-23 - A script reads the runtime list as JSON
+    Given two registered runtimes with the second active after the first
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON lists both runtimes with their recorded values
+    And the JSON marks the second runtime active and the first as the rollback target
+    And the text listing marks the same runtimes as the JSON
+
+  # The empty registry is where the text form prints placeholders (`<unset>`)
+  # and a next-step hint; the JSON form has to stay a parseable document with
+  # nulls instead, not fall back to that text.
+  @id:runtime-lifecycle-list-json-empty-registry
+  Scenario: runtime-lifecycle-24 - Listing runtimes as JSON with none registered
+    Given no ROCm runtime is registered
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON lists no runtimes and no active runtime
+
+  # A runtime whose folder was deleted outside the CLI stays registered, but
+  # activation would refuse it. A script has to see that from the document
+  # alone, without trying the activation.
+  @id:runtime-lifecycle-list-json-reports-unusable-runtime
+  Scenario: runtime-lifecycle-25 - The JSON runtime list reports a runtime whose folder is gone as unusable
+    Given two registered runtimes with the second active after the first
+    And the first runtime's folder has been deleted
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON reports the first runtime unusable because its folder is missing
+    And the JSON reports the second runtime ready
+
+  # The active runtime's registry entry was removed by hand while the config
+  # still names it. The document has to say so, not just mark nothing active.
+  @id:runtime-lifecycle-list-json-reports-missing-active-manifest
+  Scenario: runtime-lifecycle-26 - The JSON runtime list says when the active runtime's registry entry is gone
+    Given two registered runtimes with the second active after the first
+    And the second runtime's registry entry has been deleted
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON reports that the active runtime key has no registered runtime
+    And the JSON marks no runtime active
+
+  # `rocm config set-default-runtime` stores the id as typed and clears the
+  # active key, so the list decides the active runtime from the default id
+  # alone. An id that differs from a runtime's only in letter case still names
+  # that runtime, and the list must not also report its registry entry missing.
+  @id:runtime-lifecycle-list-default-id-in-other-letter-case
+  Scenario: runtime-lifecycle-27 - A default runtime set in other letter case is listed as active with no problem
+    Given two registered runtimes and none active
+    When the user sets the default runtime to the first runtime's id in other letter case
+    And the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON shows the default runtime as typed and no active runtime key
+    And the JSON marks only the first runtime active and reports no problem
+    And the text listing marks the first runtime active with no active_status line
+
+  # A config edited by hand can name the active runtime in other letter case.
+  # The commands that act on the active runtime match its key ignoring case, so
+  # the list has to mark the runtime they act on, and `rocm examine` has to
+  # report that same runtime. The default runtime still names the second
+  # runtime, so a list that fell back to it would mark the wrong one.
+  @id:runtime-lifecycle-list-active-key-in-other-letter-case
+  Scenario: runtime-lifecycle-28 - An active runtime named in other letter case is listed as the one examine reports
+    Given two registered runtimes with the second active after the first
+    And the configuration names the first runtime as active in other letter case
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON marks only the first runtime active and reports no problem
+    And the text listing marks the first runtime active with no active_status line
+    And examine reports the first runtime as the active one
+
+  # The configured active runtime is not registered, but the default runtime
+  # still names a registered one and the commands fall back to it. The list
+  # marks that runtime active, as `rocm examine` reports it, and still says the
+  # configured active runtime is missing, in both forms.
+  @id:runtime-lifecycle-list-dead-active-key-falls-back-to-default
+  Scenario: runtime-lifecycle-29 - A missing active runtime is reported while the default runtime the commands use is listed active
+    Given two registered runtimes with the second active after the first
+    And the configuration names an unregistered runtime as active
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON marks only the second runtime active
+    And the JSON reports that the active runtime key has no registered runtime
+    And the text listing marks the same runtimes as the JSON
+    And the text listing says the active runtime key has no registered runtime
+    And examine reports the second runtime as the active one
+
+  # `--json` changes what a successful list prints, not how a failure is
+  # reported: errors are not JSON. A registry entry the CLI cannot read stops
+  # the list, so a script has to learn that from the exit code and an empty
+  # stdout rather than from a document that looks like a shorter list.
+  @id:runtime-lifecycle-list-json-failure-prints-nothing-on-stdout
+  Scenario: runtime-lifecycle-30 - A runtime list that cannot be read fails as JSON with nothing on stdout
+    Given two registered runtimes with the second active after the first
+    And the first runtime's registry entry cannot be read
+    When the user lists the registered runtimes as JSON
+    Then the list fails with nothing printed on stdout
+    And the error on stderr is plain text naming the unreadable registry entry
+
+  # A script reads where each runtime came from out of the JSON listing instead
+  # of parsing the text's `provenance:` line. A fact the manifest never recorded
+  # has no value there, where the text prints `unrecorded`, so a script cannot
+  # take the placeholder for a recorded value. The same runtimes as
+  # `runtime-lifecycle-22` are planted, and the text listing of the same state
+  # is compared fact by fact, so the two forms are shown to agree. The startup
+  # update check is off: with wheel runtimes registered it looks for a Python
+  # and asks the package index, and the lookups would make the outcome depend on
+  # the runner, which is not what this scenario is about. The planted manifests
+  # need no SDK download or GPU, so this runs on the mock lane.
+  @id:runtime-lifecycle-list-json-names-runtime-provenance
+  Scenario: runtime-lifecycle-31 - A script reads from the JSON runtime list which stream, source and GPU each runtime was installed from
+    Given a registered nightly runtime installed for one exact GPU
+    And a registered runtime installed before its source layout and GPU target were recorded
+    And a registered runtime adopted from an environment ROCm CLI did not install
+    And ROCm CLI does not check for runtime updates when it starts
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON names the nightly runtime's channel, package source, source layout and exact GPU target
+    And the JSON gives no value for each fact the older runtime did not record instead of guessing
+    And the JSON gives no package source for the adopted runtime
+    And the text listing names the same provenance as the JSON for every runtime
+
+  # Every `rocm` error report goes through the same cleaning as a chat reply,
+  # because an error can quote text a user, a model or a remote service
+  # supplied. Here the runtime the user names carries a window-title sequence
+  # and an erase-line sequence: the report still names that runtime, with the
+  # sequences removed, and nothing is activated. Mock lane: no SDK or GPU.
+  @id:runtime-lifecycle-error-report-carries-no-escape
+  Scenario: runtime-lifecycle-32 - An error naming a runtime prints the name without its terminal escape sequences
+    Given two registered runtimes and none active
+    When the user tries to activate a runtime whose name carries terminal escape sequences
+    Then the activation fails naming that runtime without its escape sequences
+    And the error report carries no terminal control character
+    And no runtime is active
+
+  # ROCm SDK 10.2.0 on WSL2 copied pageable host memory to the GPU at about
+  # 20 MiB/s (issue #1143), so a model load that takes seconds on 10.1.0 can take
+  # many minutes. The CLI cannot fix the runtime; it says so when the runtime is
+  # activated, and the way out it names has to work: activating a registered
+  # 10.1.0 runtime ends the warning. The host is simulated (`/dev/dxg` under a
+  # test host root), so the scenario holds on a machine that is not WSL2 and on
+  # one that is. The same warning is printed by `rocm runtimes rollback`
+  # (runtime-lifecycle-35 below), `rocm update --apply --activate`,
+  # `rocm install sdk` and a Lemonade `rocm serve` (runtime-lifecycle-36 below).
+  # The update and the install cannot run on the mock lane without a download, so
+  # their wiring is covered by unit tests (the planted-manifest lookup in
+  # apps/rocm/src/runtime_advisory.rs, the activation step of the update in
+  # apps/rocm/src/update_cmd.rs and the finalized install report in
+  # apps/rocm/src/runtime_install_finalize.rs).
+  @id:runtime-lifecycle-activate-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-33 - Activating ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow, and activating 10.1.0 ends the warning
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    When the user activates the ROCm SDK 10.2.0 runtime
+    Then the activation succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
+    When the user activates the ROCm SDK 10.1.0 runtime
+    Then the activation succeeds without that warning
+    And the ROCm SDK 10.1.0 runtime is the active runtime
+
+  # The measurement was made on WSL2 only, so the same runtime elsewhere must not
+  # be called slow.
+  @id:runtime-lifecycle-slow-sdk-warning-is-wsl-only @requires-os:linux
+  Scenario: runtime-lifecycle-34 - Activating ROCm SDK 10.2.0 on a host that is not WSL2 prints no slow-loading warning
+    Given a host that is not WSL2
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    When the user activates the ROCm SDK 10.2.0 runtime
+    Then the activation succeeds without that warning
+
+  # `rocm runtimes rollback` is the other command that makes a runtime active again,
+  # so rolling back onto the slow runtime owes the same warning, and the rollback
+  # must really have switched to it.
+  @id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-35 - Rolling back to ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime
+    When the user rolls back on that host
+    Then the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
+    And the ROCm SDK 10.2.0 runtime is the active runtime
+
+  # The serve is the command a user is staring at while a slow load runs, so it
+  # warns too. The mock lane cannot load a model, but it can reach the engine
+  # launch: the engine is scripted to die at startup, and the warning is printed
+  # before that launch. The warning has to be about the runtime the serve resolved
+  # (the plan names it) and has to go to stderr, which leaves stdout the plan.
+  # This is the only test that reaches `serve_cmd.rs`'s call to `advise_serve`:
+  # the unit tests drive `advise_serve` itself and stay green without the call.
+  @id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-36 - Serving with Lemonade on ROCm SDK 10.2.0 on WSL2 warns on stderr that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.2.0 runtime is active
+    And the managed engine dies during startup
+    When the user serves a model with Lemonade on that host
+    Then the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2
+
+  # Declining is not success and not failure: a script that runs the command at a
+  # terminal can tell "the person said no" from both. The same status as
+  # `rocm uninstall` and `rocm fix`.
+  @id:runtime-lifecycle-uninstall-declined-at-a-terminal @requires-os:linux
+  Scenario: runtime-lifecycle-37 - Declining a runtime uninstall tells the caller nothing was removed
+    Given a registered read-only runtime
+    When the user is asked to confirm uninstalling that runtime on a real terminal and types no
+    Then the runtime uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
+    And the runtime's registry entry is still there
+
+  # `--channel` used to be a free string, so a typo got past the argument parser
+  # and failed inside the install as an ordinary runtime error: exit 1, one line,
+  # no list of channels. That is the status a script reads as "the install went
+  # wrong", and `--format` already refuses its bad values the way the rest of the
+  # CLI does, as a usage error with the accepted values listed. A preview with a
+  # family is enough: the parser refuses the value before anything is planned.
+  @id:runtime-lifecycle-install-sdk-unknown-channel-is-a-usage-error
+  Scenario: runtime-lifecycle-38 - An SDK install from a channel that does not exist is a usage error that lists the channels
+    Given a machine with no CLI-managed runtimes
+    When the user previews an SDK install from a channel that does not exist
+    Then the CLI refuses the channel as a usage error that lists release and nightly
+    And no runtime is registered
+
+  # The same flag on `runtimes adopt` was checked only after the interpreter had
+  # been probed, so a typo cost a probe and then failed with exit 1. The
+  # interpreter here does not exist, so the refusal has to come from the channel.
+  @id:runtime-lifecycle-adopt-unknown-channel-is-a-usage-error
+  Scenario: runtime-lifecycle-39 - Adopting a runtime into a channel that does not exist is a usage error that lists the channels
+    Given a machine with no CLI-managed runtimes
+    When the user adopts an interpreter into a channel that does not exist
+    Then the CLI refuses the channel as a usage error that lists release and nightly
+    And no runtime is registered
+
+  # A system SDK has no Python environment, so a vLLM server cannot be restarted
+  # onto it: the restart would stop the working server and then fail to start its
+  # replacement. The report must therefore not offer the restart it offers for
+  # every other runtime (`runtime-lifecycle-10`).
+  @id:runtime-lifecycle-adopt-system-does-not-offer-to-move-servers @requires-os:linux
+  Scenario: runtime-lifecycle-40 - Adopting and activating a system SDK says running servers cannot be moved to it
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime is active
+    And a system ROCm SDK on this machine
+    When the user adopts the system SDK and activates it
+    Then the report names the server left on the first runtime and says it cannot be moved to the system SDK
+    And the system SDK is the active runtime
+    And the server record still names the first runtime
+
+  # The same restart asked for by hand. The refusal has to come before the
+  # switch: the active runtime and the server are both as they were.
+  @id:runtime-lifecycle-activate-system-refuses-restart-services @requires-os:linux
+  Scenario: runtime-lifecycle-41 - Activating a system SDK with --restart-services is refused and leaves the server running
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime is active
+    And an adopted system ROCm SDK that is not active
+    When the user activates the system SDK restarting services with confirmation
+    Then the CLI refuses to move servers to the system SDK and names activating without the restart
+    And the first runtime was left active
+    And the server record still names the first runtime
+
+  # `rollback` reaches a system SDK through the recorded rollback target rather
+  # than a name the user typed, so it needs its own proof.
+  @id:runtime-lifecycle-rollback-to-system-refuses-restart-services @requires-os:linux
+  Scenario: runtime-lifecycle-42 - Rolling back to a system SDK with --restart-services is refused and leaves the server running
+    Given two registered runtimes and a publicly bound local server recorded on the first
+    And the first runtime was activated after a system ROCm SDK
+    When the user rolls back restarting services with confirmation
+    Then the CLI refuses to move servers to the system SDK and names rolling back without the restart
+    And the first runtime was left active
+    And the server record still names the first runtime
+
+  # A key is kept as given, so two runtimes can have keys that differ only in the
+  # spaces around them. Activating one by its key must not be read as a request
+  # for the other.
+  @id:runtime-lifecycle-activates-the-key-as-registered @requires-os:linux
+  Scenario: runtime-lifecycle-43 - Adopting and activating a runtime whose key differs from another only in surrounding spaces activates that runtime
+    Given an adopted system ROCm SDK that is not active
+    When the user adopts and activates the system SDK under the same key with a space on each side
+    Then the runtime with the spaced key is the active runtime

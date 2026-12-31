@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The mock OpenAI-compatible server the scenarios and `rocm-demo-env` point the CLI at, and the
+//! writer for planted managed-service records.
+//!
+//! [`write_service_record_with`] writes a service record as plain JSON, not through the
+//! rocm-cli types, so a change to the on-disk schema is not hidden by a shared definition.
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,9 +121,9 @@ vllm:num_requests_running{{model=\"mock\"}} {running}
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -125,10 +131,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -149,10 +155,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -168,9 +174,9 @@ vllm:num_requests_running{model=\"mock\"} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model=\"mock\"} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{model=\"mock\"} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model=\"mock\"} 0.25
 "
                     .to_string(),
                 )
@@ -200,10 +206,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tick}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tick}
 "
                 ))
             }
@@ -338,6 +344,7 @@ mod scripted_metrics_tests {
         );
     }
 }
+/// One inference request the mock received, on whichever protocol route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedRequest {
     pub path: String,
@@ -346,7 +353,12 @@ pub struct CapturedRequest {
 
 #[derive(Clone)]
 struct ServerState {
-    model_names: Vec<String>,
+    model_name: String,
+    /// Extra ids `/v1/models` lists *before* `model_name`, so a scenario can
+    /// simulate a Lemonade server that lists every model it has downloaded
+    /// rather than the one it has loaded. Empty for every server that does not
+    /// care, which lists `model_name` alone.
+    models_listed_before: Vec<String>,
     /// `Some` only when this server was started via
     /// [`MockServer::start_with_metrics`]; drives the `/metrics` route. Kept as
     /// an `Option` (rather than always registering the route) so a plain
@@ -370,12 +382,94 @@ struct ServerState {
     /// `/v1` prefix would pass while 404ing against a real engine. Recording the
     /// path lets a scenario assert the versioned route was the one used.
     chat_paths: Arc<Mutex<Vec<String>>>,
-    protocol_requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    /// Every completion request, with the route it arrived on, in arrival order:
+    /// chat completions (on either chat route), and the Responses and Messages
+    /// requests [`MockServer::protocol_requests`] also reports. Unlike `last_chat_request` this keeps the whole history, so a
+    /// scenario can count how many completions the CLI asked for and read each
+    /// prompt — the only way to prove a request was planned once rather than
+    /// twice, when the two calls would otherwise leave nothing but the final
+    /// body behind.
+    completion_requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    /// `Some` only when started via [`MockServer::start_with_chat_script`]; the
+    /// replies to hand out, in request order. `None` keeps the fixed stub reply.
+    chat_script: Option<Arc<Vec<Value>>>,
+    /// `Some` only when started via [`MockServer::start_with_tool_call`]; makes
+    /// the chat route answer one user turn with a tool call instead of text.
+    tool_call: Option<Arc<ScriptedToolCall>>,
+    /// `Some` only when started via
+    /// [`MockServer::start_refusing_as_context_overflow`]; every chat completion
+    /// is answered with HTTP 400 and this body instead of a reply. Consulted
+    /// after the request has been recorded, so the history still holds what the
+    /// client sent.
+    chat_refusal: Option<Arc<Value>>,
+    /// `true` only when started via [`MockServer::start_reporting_no_model`]:
+    /// `/v1/models` lists zero entries while every other route answers
+    /// normally, simulating an endpoint that is reachable and can serve chat
+    /// but never says which model it is running.
+    models_hidden: bool,
+}
+
+/// A tool call the mock model makes in reply to a user turn containing
+/// `trigger` (case-insensitive). Once the client answers with the tool's
+/// result, the mock goes back to its canned text reply, so the client's tool
+/// loop ends after one round.
+///
+/// Keyed on the user's words rather than on the request's position (as
+/// [`MockServer::start_with_chat_script`] is) because an interactive chat
+/// sends other completions first — the local-endpoint detection probe — and
+/// their number is not this harness's to fix.
+#[derive(Debug)]
+struct ScriptedToolCall {
+    trigger: String,
+    name: String,
+    arguments: Value,
+}
+
+impl ScriptedToolCall {
+    /// Whether `body`'s newest message is a user turn asking for this call.
+    fn fires_for(&self, body: &Value) -> bool {
+        let Some(last) = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.last())
+        else {
+            return false;
+        };
+        last.get("role").and_then(Value::as_str) == Some("user")
+            && chat_message_text(last.get("content").unwrap_or(&Value::Null))
+                .to_lowercase()
+                .contains(&self.trigger)
+    }
+}
+
+/// The text of one OpenAI-format message `content`.
+///
+/// A bare string, or an array of typed parts whose `text` fields are joined.
+/// `content` is a bare string on the turns the TUI builds, but an array of
+/// typed parts on the system message the chat client emits — read both, or
+/// text looks absent when it is simply wrapped.
+#[must_use]
+pub fn chat_message_text(content: &Value) -> String {
+    content.as_str().map_or_else(
+        || {
+            content
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        },
+        str::to_owned,
+    )
 }
 
 /// Deterministic, monotonically-advancing state behind the mock `/metrics`
 /// route, so successive scrapes exercise the daemon's rate/average windowing
-/// (`gen_tps_from_delta`, `avg_ms_from_histogram` in
+/// (`gen_tps_from_delta`, `observe_latency` in
 /// `rocm-dash-daemon::runner`) the same way a real vLLM would:
 ///   * `vllm:generation_tokens_total` strictly increases every scrape, so the
 ///     counter-delta windowing yields a positive, visible generation rate
@@ -421,9 +515,9 @@ vllm:num_requests_running{{model=\"mock\"}} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -431,10 +525,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {ttft_count}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
         )
     }
@@ -447,22 +541,52 @@ pub struct MockServer {
     last_chat_request: Arc<Mutex<Option<Value>>>,
     /// Shared with the running server's `ServerState`; see the field doc there.
     chat_paths: Arc<Mutex<Vec<String>>>,
-    protocol_requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    /// Shared with the running server's `ServerState`; see the field doc there.
+    completion_requests: Arc<Mutex<Vec<CapturedRequest>>>,
     /// `Some` only when started with [`MockServer::start_with_scripted_metrics`].
     scripted: Option<Arc<ScriptedMetrics>>,
 }
 
 impl MockServer {
     pub async fn start(model_name: &str) -> Self {
-        Self::spawn(&[model_name], false, true).await
+        Self::spawn(model_name, false).await
     }
 
-    pub async fn start_with_models(model_names: &[&str]) -> Self {
-        Self::spawn(model_names, false, true).await
-    }
-
-    pub async fn start_models_only(model_name: &str) -> Self {
-        Self::spawn(&[model_name], false, false).await
+    /// Like [`Self::start`], but binds a caller-specified port instead of an
+    /// ephemeral one — for scenarios that plant a managed-service record
+    /// naming an exact port and need a real listener behind it, so the CLI's
+    /// liveness probe reports the model as listed instead of demoting the
+    /// record before an explicit-port collision check ever runs.
+    pub async fn start_on_port(model_name: &str, port: u16) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: false,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn_on_port(app, port).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
+        }
     }
 
     /// Like [`Self::start`], but also opts into a deterministic vLLM-flavoured
@@ -472,7 +596,7 @@ impl MockServer {
     /// all, so it keeps returning a 404 there, same as before this method
     /// existed.
     pub async fn start_with_metrics(model_name: &str) -> Self {
-        Self::spawn(&[model_name], true, true).await
+        Self::spawn(model_name, true).await
     }
 
     /// Like [`Self::start_with_metrics`] but the `/metrics` endpoint starts in
@@ -483,23 +607,26 @@ impl MockServer {
     pub async fn start_with_scripted_metrics(model_name: &str) -> Self {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
-        let protocol_requests = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let scripted = Arc::new(ScriptedMetrics::new());
         let state = ServerState {
-            model_names: vec![model_name.to_string()],
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: Some(Arc::clone(&scripted)),
             last_chat_request: Arc::clone(&last_chat_request),
             chat_paths: Arc::clone(&chat_paths),
-            protocol_requests: Arc::clone(&protocol_requests),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
             .route("/models", get(handle_models))
             .route("/v1/chat/completions", post(handle_chat))
             .route("/chat/completions", post(handle_chat))
-            .route("/v1/responses", post(handle_responses))
-            .route("/v1/messages", post(handle_messages))
             .route("/metrics", get(handle_scripted_metrics))
             .with_state(state);
         Self {
@@ -507,7 +634,7 @@ impl MockServer {
             last_chat_request,
             scripted: Some(scripted),
             chat_paths,
-            protocol_requests,
+            completion_requests,
         }
     }
 
@@ -537,24 +664,91 @@ impl MockServer {
             .failure_count()
     }
 
-    async fn spawn(model_names: &[&str], with_metrics: bool, with_protocols: bool) -> Self {
-        assert!(
-            !model_names.is_empty(),
-            "mock server needs at least one model"
-        );
+    /// Like [`Self::start`], but a user turn containing `trigger`
+    /// (case-insensitive) is answered with one call to the tool `name` with
+    /// `arguments`, as a model using the client's tools would. The client's
+    /// follow-up request carries the tool's result; it gets the canned text
+    /// reply, so the scenario can assert on what the client reported back.
+    pub async fn start_with_tool_call(
+        model_name: &str,
+        trigger: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Self {
+        Self::spawn_with(
+            model_name,
+            false,
+            Some(Arc::new(ScriptedToolCall {
+                trigger: trigger.to_lowercase(),
+                name: name.to_string(),
+                arguments,
+            })),
+        )
+        .await
+    }
+
+    /// A server that lists `models_listed_before` ahead of `model_name` on
+    /// `/v1/models`, as Lemonade does when the host has several models
+    /// downloaded: the listing is the catalogue on disk, not the loaded model,
+    /// so the served one need not be first.
+    pub async fn start_listing_other_models_first(
+        model_name: &str,
+        models_listed_before: &[&str],
+    ) -> Self {
+        Self::spawn_listing(
+            model_name,
+            models_listed_before
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect(),
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// Like [`Self::start`], but only the model listing answers: every
+    /// completion route is absent, as on a server that speaks none of the
+    /// protocols a client needs.
+    pub async fn start_models_only(model_name: &str) -> Self {
+        Self::spawn_listing(model_name, Vec::new(), false, None, false).await
+    }
+
+    async fn spawn(model_name: &str, with_metrics: bool) -> Self {
+        Self::spawn_with(model_name, with_metrics, None).await
+    }
+
+    async fn spawn_with(
+        model_name: &str,
+        with_metrics: bool,
+        tool_call: Option<Arc<ScriptedToolCall>>,
+    ) -> Self {
+        Self::spawn_listing(model_name, Vec::new(), with_metrics, tool_call, true).await
+    }
+
+    async fn spawn_listing(
+        model_name: &str,
+        models_listed_before: Vec<String>,
+        with_metrics: bool,
+        tool_call: Option<Arc<ScriptedToolCall>>,
+        with_protocols: bool,
+    ) -> Self {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
-        let protocol_requests = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
-            model_names: model_names
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
+            model_name: model_name.to_string(),
+            models_listed_before,
             metrics: with_metrics.then(|| Arc::new(MetricsCounter::new())),
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
             chat_paths: Arc::clone(&chat_paths),
-            protocol_requests: Arc::clone(&protocol_requests),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call,
+            chat_refusal: None,
+            models_hidden: false,
         };
 
         let mut app = Router::new()
@@ -577,7 +771,53 @@ impl MockServer {
             scripted: None,
             last_chat_request,
             chat_paths,
-            protocol_requests,
+            completion_requests,
+        }
+    }
+
+    /// Like [`Self::start`], but chat completions are answered from `script`
+    /// instead of the fixed stub: the Nth chat completion request, on either the
+    /// `/v1/chat/completions` or the unversioned `/chat/completions` route, gets
+    /// `script[N]` as its complete response body (build entries with
+    /// [`chat_text_reply`] / [`chat_tool_call_reply`]).
+    ///
+    /// For scenarios whose claim is about the *sequence* of completions a
+    /// command makes — "asked exactly once", "the plan shown is the one the
+    /// planning assistant gave" — and which therefore need each call to answer
+    /// differently, so a repeated call is visible in the output rather than
+    /// returning the same bytes. A request past the end of the script is answered
+    /// with HTTP 500 (and still recorded), so asking more often than scripted
+    /// fails loudly instead of recycling an earlier reply. `GET /v1/models` does
+    /// not consume an entry.
+    pub async fn start_with_chat_script(model_name: &str, script: Vec<Value>) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: Some(Arc::new(script)),
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: false,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
+            scripted: None,
         }
     }
 
@@ -593,6 +833,104 @@ impl MockServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Every chat completion request body received so far, oldest first.
+    ///
+    /// Includes requests answered with an error, so a count taken after a
+    /// command finishes is the number of completions it asked for. Recovers a
+    /// poisoned lock for the same reason [`Self::last_chat_request`] does.
+    #[must_use]
+    pub fn chat_requests(&self) -> Vec<Value> {
+        self.protocol_requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/chat/completions"))
+            .map(|request| request.body)
+            .collect()
+    }
+
+    /// Every completion request received so far on any protocol route (Chat
+    /// Completions, Responses, Messages), with the route it used, oldest first.
+    #[must_use]
+    pub fn protocol_requests(&self) -> Vec<CapturedRequest> {
+        self.completion_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forget every recorded completion request, so a scenario can count what a
+    /// later command sends on its own.
+    pub fn clear_protocol_requests(&self) {
+        self.completion_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// A server that serves a model but refuses every chat completion the way
+    /// a llama.cpp-backed endpoint refuses a request larger than the context
+    /// window it was loaded with: HTTP 400 carrying its own
+    /// `exceed_context_size_error` body, with the two token counts in it.
+    ///
+    /// `/v1/models` still answers normally, so the CLI discovers and offers the
+    /// endpoint exactly as it would a healthy one and the refusal lands on the
+    /// user's own turn rather than on discovery. Plant the service record with
+    /// `ServiceRecordOptions { inference_verified: true, .. }` for the same
+    /// reason a scripted mock does: without the latch the CLI's readiness check
+    /// sends its own `Say ok.` completion, which this server would also refuse,
+    /// and the model would be demoted before the scenario starts.
+    ///
+    /// The body shape is a real one, not an invention -- it is the body behind
+    /// `CONTEXT_OVERFLOW_ERROR` in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`, and behind
+    /// `LOCAL_CONTEXT_OVERFLOW_BODY` in `apps/rocm/src/providers.rs`, whose
+    /// unit tests fabricate it instead of receiving it. Change them together.
+    pub async fn start_refusing_as_context_overflow(
+        model_name: &str,
+        prompt_tokens: u64,
+        context_tokens: u64,
+    ) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: Some(Arc::new(json!({
+                "error": {
+                    "code": 400,
+                    "message": format!(
+                        "request ({prompt_tokens} tokens) exceeds the available context size \
+                         ({context_tokens} tokens), try increasing it"
+                    ),
+                    "type": "exceed_context_size_error",
+                    "n_prompt_tokens": prompt_tokens,
+                    "n_ctx": context_tokens,
+                }
+            }))),
+            models_hidden: false,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
+            scripted: None,
+        }
     }
 
     /// A server that is reachable but rejects every request with `503`.
@@ -617,8 +955,50 @@ impl MockServer {
             server: http_server::spawn(app).await,
             last_chat_request: Arc::new(Mutex::new(None)),
             chat_paths: Arc::new(Mutex::new(Vec::new())),
-            protocol_requests: Arc::new(Mutex::new(Vec::new())),
+            completion_requests: Arc::new(Mutex::new(Vec::new())),
             scripted: None,
+        }
+    }
+
+    /// Like [`Self::start`], but `/v1/models` lists zero entries while chat
+    /// completions still answer normally — an endpoint that is reachable and
+    /// can serve, but never says which model it is running (distinct from
+    /// [`Self::start_rejecting`], where nothing answers at all). `model_name`
+    /// only labels the fixture for the caller; it never reaches a client over
+    /// HTTP through this constructor. `/v1/models` stays an empty list
+    /// unconditionally (`models_hidden`, `handle_models`), so the one place
+    /// `model_name` would otherwise appear in that listing is unreachable
+    /// here, and `/v1/chat/completions`'s reply echoes back whatever `model`
+    /// the client's own request body named (`handle_chat`), never this field.
+    pub async fn start_reporting_no_model(model_name: &str) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: true,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
         }
     }
 
@@ -664,21 +1044,6 @@ impl MockServer {
         }
     }
 
-    #[must_use]
-    pub fn protocol_requests(&self) -> Vec<CapturedRequest> {
-        self.protocol_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn clear_protocol_requests(&self) {
-        self.protocol_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
     /// Poll for a chat request that satisfies `matches`, so a scenario asserting
     /// on the user's turn cannot be answered by an earlier unrelated one.
     ///
@@ -686,8 +1051,10 @@ impl MockServer {
     /// first, and the local-endpoint detection probe (`Say ok.`, `max_tokens: 2`)
     /// is itself a chat request that lands before the user has typed anything.
     /// A scenario with no intervening screen wait therefore sees the probe and
-    /// reports the real turn as missing. Only `last_chat_request` is retained,
-    /// so this narrows to the newest body rather than searching a history.
+    /// reports the real turn as missing. Each poll tests only the newest body
+    /// ([`Self::last_chat_request`]), not the full history that
+    /// [`Self::chat_requests`] keeps, so a matching request that a later one
+    /// has already replaced is not found.
     pub async fn wait_for_chat_request_where(
         &self,
         timeout: Duration,
@@ -730,6 +1097,11 @@ impl MockServer {
 /// record shape.
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceRecordOptions {
+    /// Engine name recorded for the service. Defaults to `"vllm"`, the engine
+    /// the mock server stands in for. A scenario that needs the CLI to match
+    /// this record against a *different* engine — e.g. the self-managing
+    /// `lemonade` path — overrides it.
+    pub engine: &'static str,
     pub status: &'static str,
     pub startup_phase: Option<&'static str>,
     pub supervisor_pid: u32,
@@ -758,11 +1130,32 @@ pub struct ServiceRecordOptions {
     /// refused before anything is stopped, which makes a failed restart
     /// observable without an engine.
     pub host: Option<&'static str>,
+    /// Whether the record already carries the "inference was verified" latch
+    /// (`inference_verified_at_unix_ms`) a real launch writes once a completion
+    /// first succeeds. `false` (the default) keeps the historical record with
+    /// no latch, so the CLI's readiness check sends its own `Say ok.` completion
+    /// probe to the service. Set it when the mock's chat replies are scripted
+    /// ([`MockServer::start_with_chat_script`]): with the latch the CLI skips
+    /// that probe, so the first scripted reply goes to the request the scenario
+    /// is about instead of being consumed by readiness.
+    pub inference_verified: bool,
+    /// The engine recipe the service recorded when it was launched, as the JSON
+    /// string `rocm serve` writes (`engine_recipe_json`). `None` (the default)
+    /// keeps the historical `null`, a service launched with no recipe. Reuse
+    /// requires it to equal the requested recipe, so a scenario about reusing a
+    /// server started with a recipe sets it.
+    pub engine_recipe_json: Option<&'static str>,
+    /// The ROCm version of the engine's GPU backend, as the record carries it once
+    /// an engine has published one (`backend_rocm_version` on disk). `None` (the
+    /// default) writes `null`, the record of an engine that publishes none or a
+    /// server that is not ready yet.
+    pub backend_rocm_version: Option<&'static str>,
 }
 
 impl Default for ServiceRecordOptions {
     fn default() -> Self {
         Self {
+            engine: "vllm",
             status: "ready",
             startup_phase: None,
             supervisor_pid: 0,
@@ -770,6 +1163,9 @@ impl Default for ServiceRecordOptions {
             supervisor_start_ticks: None,
             runtime_id: None,
             host: None,
+            inference_verified: false,
+            engine_recipe_json: None,
+            backend_rocm_version: None,
         }
     }
 }
@@ -802,6 +1198,8 @@ pub fn write_service_record_with(
     write_service_record_named_with(services_dir, "e2e-mock", model, port, options);
 }
 
+/// Like [`write_service_record_with`], under a caller-chosen service id, so a
+/// scenario can plant more than one service.
 pub fn write_service_record_named_with(
     services_dir: &Path,
     service_id: &str,
@@ -810,10 +1208,12 @@ pub fn write_service_record_named_with(
     options: ServiceRecordOptions,
 ) {
     std::fs::create_dir_all(services_dir).expect("failed to create services dir");
-    let manifest_path = services_dir.join(format!("{service_id}.json"));
+
+    // The CLI only extracts host:port from `endpoint_url` and appends
+    // `/v1/models` for its readiness probe, which the mock serves.
     let record = json!({
         "service_id": service_id,
-        "engine": "vllm",
+        "engine": options.engine,
         "model_ref": model,
         "canonical_model_id": model,
         "host": options.host.unwrap_or("127.0.0.1"),
@@ -829,13 +1229,15 @@ pub fn write_service_record_named_with(
         "supervisor_start_ticks": options.supervisor_start_ticks,
         "engine_pid": options.engine_pid,
         "runtime_id": options.runtime_id,
+        "inference_verified_at_unix_ms": options.inference_verified.then_some(1_u64),
+        "backend_rocm_version": options.backend_rocm_version,
         "env_id": null,
         "device_policy": null,
         "gpu_indices": [],
-        "engine_recipe_json": null,
+        "engine_recipe_json": options.engine_recipe_json,
         "restart_count": 0,
         "last_restart_unix_ms": null,
-        "manifest_path": manifest_path,
+        "manifest_path": services_dir.join(format!("{service_id}.json")),
         "log_path": services_dir.join(format!("{service_id}.log")),
         "engine_state_path": services_dir.join(format!("{service_id}.state.json")),
         "created_at_unix_ms": 1_700_000_000_000_u64,
@@ -848,12 +1250,19 @@ pub fn write_service_record_named_with(
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!({
-        "object": "list",
-        "data": state.model_names.into_iter()
-            .map(|id| json!({"id": id, "object": "model"}))
-            .collect::<Vec<_>>()
-    }))
+    // An endpoint started via `start_reporting_no_model` is reachable and can
+    // still serve chat completions, but never says which model it is running —
+    // the listing itself is the thing being withheld, not a failure response.
+    if state.models_hidden {
+        return Json(json!({"object": "list", "data": []}));
+    }
+    let data = state
+        .models_listed_before
+        .iter()
+        .chain(std::iter::once(&state.model_name))
+        .map(|id| json!({"id": id, "object": "model"}))
+        .collect::<Vec<_>>();
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> String {
@@ -876,27 +1285,12 @@ async fn handle_scripted_metrics(State(state): State<ServerState>) -> (StatusCod
     }
 }
 
-async fn handle_chat(
-    State(state): State<ServerState>,
-    uri: axum::http::Uri,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    state
-        .chat_paths
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(uri.path().to_string());
-    let model = request_model(&body);
-    capture_request(&state, &uri, &body);
-    *state
-        .last_chat_request
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body);
-
-    let content = std::env::var("ROCM_MOCK_CHAT_REPLY")
-        .unwrap_or_else(|_| "This is a mock response for testing.".to_string());
-
-    Json(json!({
+/// A complete `chat.completion` response body whose assistant message is plain
+/// text. The shape [`MockServer`] answers with by default, and what a
+/// [`MockServer::start_with_chat_script`] entry usually is.
+#[must_use]
+pub fn chat_text_reply(model: &str, content: &str) -> Value {
+    json!({
         "id": "mock-completion-1",
         "object": "chat.completion",
         "created": 1_700_000_000_u64,
@@ -915,7 +1309,125 @@ async fn handle_chat(
             "completion_tokens": 8,
             "total_tokens": 18
         }
-    }))
+    })
+}
+
+/// A `chat.completion` response body in which the assistant calls tool `name`.
+///
+/// An OpenAI-style `tool_calls` entry with `arguments` serialized as a JSON
+/// string, and no text content.
+#[must_use]
+pub fn chat_tool_call_reply(model: &str, name: &str, arguments: &Value) -> Value {
+    json!({
+        "id": "mock-completion-1",
+        "object": "chat.completion",
+        "created": 1_700_000_000_u64,
+        "model": model,
+        "system_fingerprint": null,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments.to_string()
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "total_tokens": 18
+        }
+    })
+}
+
+async fn handle_chat(
+    State(state): State<ServerState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    // Record which of the two chat routes the client actually used, so a
+    // scenario can distinguish the versioned path from the unversioned one.
+    state
+        .chat_paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
+    let model = request_model(&body);
+
+    let tool_call_reply = state
+        .tool_call
+        .as_ref()
+        .filter(|tool_call| tool_call.fires_for(&body))
+        .map(|tool_call| chat_tool_call_reply(&model, &tool_call.name, &tool_call.arguments));
+
+    // Record the request body so scenarios can assert on exactly what the CLI
+    // sent (see `MockServer::last_chat_request` / `wait_for_chat_request`) —
+    // the canned reply below never varies with the prompt, so without this a
+    // corrupted or missing request would pass unnoticed.
+    *state
+        .last_chat_request
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.clone());
+
+    // The history doubles as the script cursor: the index this request takes is
+    // the number of requests recorded before it, read under the same lock that
+    // appends it, so two concurrent requests can never be handed one entry.
+    let index = {
+        let mut history = state
+            .completion_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.push(CapturedRequest {
+            path: uri.path().to_string(),
+            body,
+        });
+        history.len() - 1
+    };
+
+    // After the recording above, so a refused completion still leaves behind
+    // what the client sent.
+    if let Some(refusal) = &state.chat_refusal {
+        return (StatusCode::BAD_REQUEST, Json((**refusal).clone()));
+    }
+
+    if let Some(script) = &state.chat_script {
+        return script.get(index).map_or_else(
+            || {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!(
+                            "mock chat script exhausted: request {} arrived but only {} \
+                             replies were scripted",
+                            index + 1,
+                            script.len()
+                        )
+                    })),
+                )
+            },
+            |reply| (StatusCode::OK, Json(reply.clone())),
+        );
+    }
+
+    if let Some(reply) = tool_call_reply {
+        return (StatusCode::OK, Json(reply));
+    }
+
+    // Tests assert on the request contract, not the reply text, so the default
+    // is a fixed stub. Demos (`rocm-demo-env`) set `ROCM_MOCK_CHAT_REPLY` to a
+    // realistic answer so the recorded screencast reads naturally.
+    let content = std::env::var("ROCM_MOCK_CHAT_REPLY")
+        .unwrap_or_else(|_| "This is a mock response for testing.".to_string());
+
+    (StatusCode::OK, Json(chat_text_reply(&model, &content)))
 }
 
 async fn handle_responses(
@@ -924,7 +1436,7 @@ async fn handle_responses(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let model = request_model(&body);
-    capture_request(&state, &uri, &body);
+    capture_request(&state, &uri, body);
     Json(json!({
         "id": "resp_mock_1",
         "object": "response",
@@ -945,7 +1457,7 @@ async fn handle_messages(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let model = request_model(&body);
-    capture_request(&state, &uri, &body);
+    capture_request(&state, &uri, body);
     Json(json!({
         "id": "msg_mock_1",
         "type": "message",
@@ -965,13 +1477,315 @@ fn request_model(body: &Value) -> String {
         .to_string()
 }
 
-fn capture_request(state: &ServerState, uri: &axum::http::Uri, body: &Value) {
+fn capture_request(state: &ServerState, uri: &axum::http::Uri, body: Value) {
     state
-        .protocol_requests
+        .completion_requests
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(CapturedRequest {
             path: uri.path().to_string(),
-            body: body.clone(),
+            body,
         });
+}
+
+/// Tests for the scripted chat replies and the request history: the harness
+/// pieces the planner scenarios stand on, so a script that skipped, repeated or
+/// recycled an entry — or a history that lost a request — would make a
+/// "asked exactly once" assertion meaningless without failing anything itself.
+#[cfg(test)]
+mod chat_script_tests {
+    use super::{
+        MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
+        write_service_record_with,
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build HTTP client")
+    }
+
+    /// POST one chat completion whose single user message is `prompt`; returns
+    /// the HTTP status and the parsed body.
+    async fn post_chat(mock: &MockServer, prompt: &str) -> (u16, Value) {
+        let response = client()
+            .post(format!("{}/chat/completions", mock.base_url()))
+            .json(&json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": prompt}]
+            }))
+            .send()
+            .await
+            .expect("chat request failed");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("non-JSON chat reply"))
+    }
+
+    fn reply_text(body: &Value) -> &str {
+        body["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("reply carried no text")
+    }
+
+    fn user_prompt(request: &Value) -> &str {
+        request["messages"][0]["content"]
+            .as_str()
+            .expect("request carried no user prompt")
+    }
+
+    #[tokio::test]
+    async fn scripted_replies_come_back_in_request_order() {
+        let mock = MockServer::start_with_chat_script(
+            "m",
+            vec![
+                chat_text_reply("m", "first"),
+                chat_text_reply("m", "second"),
+                chat_text_reply("m", "third"),
+            ],
+        )
+        .await;
+
+        for (prompt, expected) in [("a", "first"), ("b", "second"), ("c", "third")] {
+            let (status, body) = post_chat(&mock, prompt).await;
+            assert_eq!(status, 200, "scripted request must succeed");
+            assert_eq!(
+                reply_text(&body),
+                expected,
+                "request `{prompt}` must get the reply scripted for its position"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_is_recorded_in_order_and_last_request_still_tracks() {
+        let mock = MockServer::start_with_chat_script(
+            "m",
+            vec![chat_text_reply("m", "one"), chat_text_reply("m", "two")],
+        )
+        .await;
+
+        post_chat(&mock, "alpha").await;
+        post_chat(&mock, "beta").await;
+
+        let requests = mock.chat_requests();
+        assert_eq!(requests.len(), 2, "both requests must be kept");
+        assert_eq!(user_prompt(&requests[0]), "alpha");
+        assert_eq!(user_prompt(&requests[1]), "beta");
+        let last = mock.last_chat_request().expect("no last request recorded");
+        assert_eq!(
+            user_prompt(&last),
+            "beta",
+            "`last_chat_request` must keep returning the newest body"
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_requests_keep_their_route_and_only_chat_counts_as_chat() {
+        let mock = MockServer::start("m").await;
+
+        post_chat(&mock, "hi").await;
+        for route in ["responses", "messages"] {
+            let response = client()
+                .post(format!("{}/{route}", mock.base_url()))
+                .json(&json!({"model": "m"}))
+                .send()
+                .await
+                .expect("protocol request failed");
+            assert_eq!(response.status().as_u16(), 200, "{route} must be answered");
+        }
+
+        let paths: Vec<String> = mock
+            .protocol_requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(
+            paths,
+            ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+        );
+        assert_eq!(mock.chat_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_models_does_not_consume_a_script_entry() {
+        let mock =
+            MockServer::start_with_chat_script("m", vec![chat_text_reply("m", "only")]).await;
+
+        for _ in 0..3 {
+            let listing = client()
+                .get(format!("{}/models", mock.base_url()))
+                .send()
+                .await
+                .expect("models request failed");
+            assert_eq!(listing.status().as_u16(), 200);
+        }
+        assert!(
+            mock.chat_requests().is_empty(),
+            "a model listing is not a chat completion and must not be recorded as one"
+        );
+
+        let (status, body) = post_chat(&mock, "x").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            reply_text(&body),
+            "only",
+            "the first completion must still get the first scripted reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_end_of_the_script_fails_and_is_still_recorded() {
+        let mock =
+            MockServer::start_with_chat_script("m", vec![chat_text_reply("m", "only")]).await;
+
+        let (status, _) = post_chat(&mock, "one").await;
+        assert_eq!(status, 200);
+        let (status, body) = post_chat(&mock, "two").await;
+        assert_eq!(status, 500, "an unscripted request must not get a reply");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("exhausted")),
+            "the failure must say the script ran out, got {body}"
+        );
+        let (status, _) = post_chat(&mock, "three").await;
+        assert_eq!(status, 500, "the script must not wrap around");
+
+        let requests = mock.chat_requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "requests past the end must still be counted, so over-asking is visible"
+        );
+        assert_eq!(user_prompt(&requests[2]), "three");
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_reply_carries_the_call_in_the_openai_shape() {
+        let mock = MockServer::start_with_chat_script(
+            "m",
+            vec![chat_tool_call_reply(
+                "m",
+                "natural_language_plan",
+                &json!({"request": "serve a model"}),
+            )],
+        )
+        .await;
+
+        let (_, body) = post_chat(&mock, "x").await;
+        let call = &body["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "natural_language_plan");
+        let arguments: Value =
+            serde_json::from_str(call["arguments"].as_str().expect("arguments not a string"))
+                .expect("arguments not JSON");
+        assert_eq!(arguments["request"], "serve a model");
+    }
+
+    #[tokio::test]
+    async fn a_scripted_tool_call_answers_only_the_triggering_user_turn() {
+        let mock = MockServer::start_with_tool_call(
+            "m",
+            "Start A Server",
+            "launch_server",
+            json!({"model": "shown/model"}),
+        )
+        .await;
+
+        // An unrelated turn gets the canned text, not the tool call.
+        let (_, body) = post_chat(&mock, "hello").await;
+        assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+
+        // The trigger matches case-insensitively, on both sides: the trigger was
+        // given mixed-case above and the user's words are mixed-case here.
+        let (_, body) = post_chat(&mock, "Please START a server now").await;
+        let call = &body["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "launch_server");
+        let arguments: Value =
+            serde_json::from_str(call["arguments"].as_str().expect("arguments not a string"))
+                .expect("arguments not JSON");
+        assert_eq!(arguments, json!({"model": "shown/model"}));
+
+        // The follow-up carrying the tool's result ends the loop with text,
+        // even though the triggering user turn is still in the history. Only a
+        // user turn fires the call, so a tool message repeating the trigger
+        // words does not.
+        let response = client()
+            .post(format!("{}/chat/completions", mock.base_url()))
+            .json(&json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "Please START a server now"},
+                    {"role": "tool", "content": "refused: start a server"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("chat request failed");
+        let body: Value = response.json().await.expect("non-JSON chat reply");
+        assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+        assert!(!reply_text(&body).is_empty());
+
+        // Every request is recorded, the one answered with the tool call
+        // included: a step reads the CLI's follow-up out of these.
+        let recorded = mock.chat_requests();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert_eq!(
+            recorded[1]["messages"][0]["content"],
+            "Please START a server now"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_script_every_request_gets_the_same_stub_and_is_recorded() {
+        let mock = MockServer::start("m").await;
+
+        // The stub text the unscripted server must keep answering with: the demo
+        // override when one is set, the fixed default otherwise.
+        let expected = std::env::var("ROCM_MOCK_CHAT_REPLY")
+            .unwrap_or_else(|_| "This is a mock response for testing.".to_string());
+
+        let (first_status, first) = post_chat(&mock, "a").await;
+        let (second_status, second) = post_chat(&mock, "b").await;
+
+        assert_eq!(first_status, 200);
+        assert_eq!(second_status, 200);
+        assert_eq!(reply_text(&first), expected);
+        assert_eq!(reply_text(&second), expected);
+        assert_eq!(mock.chat_requests().len(), 2);
+    }
+
+    #[test]
+    fn the_inference_latch_is_written_only_when_asked_for() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        // Read back through the product's own record type, not the literal key
+        // the writer uses: the CLI skips its readiness probe only when this
+        // field deserializes to `Some`, so a key the product does not read
+        // would leave the latch silently unset while a JSON-level check on the
+        // writer's own key still passed.
+        let latch = |options: ServiceRecordOptions| {
+            write_service_record_with(dir.path(), "m", 1, options);
+            let record: rocm_core::ManagedServiceRecord = serde_json::from_slice(
+                &std::fs::read(dir.path().join("e2e-mock.json")).expect("record not written"),
+            )
+            .expect("record is not a ManagedServiceRecord");
+            record.inference_verified_at_unix_ms
+        };
+
+        assert_eq!(
+            latch(ServiceRecordOptions::default()),
+            None,
+            "the default record must stay unlatched so existing scenarios keep probing"
+        );
+        assert!(
+            latch(ServiceRecordOptions {
+                inference_verified: true,
+                ..ServiceRecordOptions::default()
+            })
+            .is_some(),
+            "an inference-verified record must carry a latch the CLI reads"
+        );
+    }
 }

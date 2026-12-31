@@ -10,6 +10,10 @@ SPDX-License-Identifier: MIT
 
 This branch combines the local-agent harness work already committed on the branch with system ROCm SDK adoption, managed Lemonade serving corrections, dashboard telemetry improvements, and portable repository agent tooling. It is pushed to the fork for review and further preparation; it is not yet proposed upstream.
 
+This is a record of the branch as reviewed. Its paths, commands and results are
+those of the date below and are not kept current: source files have since been
+split, and `cargo xtask smoke` has replaced the smoke script it names.
+
 ## Upstream state
 
 Pre-push remote refresh on 2026-08-30:

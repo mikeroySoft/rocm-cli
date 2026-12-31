@@ -32,6 +32,34 @@
 //! `HIP_VISIBLE_DEVICES=…`) are never picked up. Contributor tooling
 //! (`xtask/`, `crates/e2e-report/`, `tests/`) is not scanned: it is not shown to
 //! users of the CLI.
+//!
+//! When it fails, fix the advice (or the CLI). Add to [`NOT_INVOCATIONS`],
+//! with its reason, only text that cannot be checked as written: text that is
+//! not advice to run anything (a log line, an error or a label naming the
+//! command), a line whose subcommand is a variable or a format argument, a
+//! prefix the code completes at run time, or a command a doc shows being
+//! refused. `dump_advised_invocations` (ignored; run
+//! with `-- --ignored --nocapture`) prints every command found and its verdict.
+//!
+//! Known gaps of the text scanner — advice written these ways is not checked,
+//! or not as written:
+//! - a raw string (`r#"…"#`), or a literal spanning lines without a trailing
+//!   `\`, is not read as one literal, and a backtick span wrapped across lines
+//!   in Rust source is not seen (Markdown and `--help` join wrapped spans);
+//! - a `--help` EXAMPLES row an author breaks onto a second line is checked
+//!   only up to the break (clap's own wrapping does not break one: the scan
+//!   renders at a fixed width, and `examples_in_every_help_text_fit_an_80_column_terminal`
+//!   in `cli.rs` keeps every row on one line down to 80 columns);
+//! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
+//!   item early or late;
+//! - advice whose verb is a format argument (`{command}` in `runtime_services.rs`,
+//!   `{action}` in `rocm_core::service_hints`, whose text is `concat!`ed from a
+//!   macro) is excluded and checked through the functions that build it;
+//!   advice assembled at run time (the uninstall
+//!   refusals' `Try:` line, from `uninstall_command_line`) has no literal and
+//!   is checked by the `uninstall_*_advice_parses_and_clears_the_refusal` tests;
+//! - separate optional groups are tried one at a time, never together (they
+//!   can be mutually exclusive), so a failure only in combination is missed.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -445,18 +473,18 @@ fn walk(dir: &Path, extensions: &[&str], skip: &[&str], files: &mut Vec<PathBuf>
     }
 }
 
-/// Every advised invocation on a source surface. Help text is collected
-/// separately by [`help_text_advice`].
-pub(crate) fn source_advice() -> Vec<Advice> {
-    let root = repo_root();
-    let rel = |path: &Path| {
-        path.strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    };
-    let mut advice = Vec::new();
+/// A path relative to the repository root, with `/` separators.
+fn repo_relative(path: &Path) -> String {
+    path.strip_prefix(repo_root())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
 
+/// The Rust files whose string literals a user can be shown: every file under
+/// `apps/`, `crates/` and `engines/` that is not test code or build tooling.
+fn production_rust_files() -> Vec<PathBuf> {
+    let root = repo_root();
     // `tests` directories and `*tests.rs` files are test code; `target` is
     // build output; `e2e-report` renders CI reports for contributors.
     let rust_skip = ["target", "tests", "e2e-report", "benches"];
@@ -465,18 +493,27 @@ pub(crate) fn source_advice() -> Vec<Advice> {
         walk(&root.join(top), &["rs"], &rust_skip, &mut rust_files);
     }
     let test_only = test_only_module_files(&rust_files);
-    for path in rust_files {
-        if std::fs::canonicalize(&path).is_ok_and(|path| test_only.contains(&path)) {
-            continue;
-        }
+    rust_files.retain(|path| {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         // This module's own fixtures are not advice.
-        if name.ends_with("tests.rs") || name == "build.rs" {
-            continue;
-        }
+        !(std::fs::canonicalize(path).is_ok_and(|path| test_only.contains(&path))
+            || name.ends_with("tests.rs")
+            || name == "build.rs")
+    });
+    rust_files
+}
+
+/// Every advised invocation on a source surface. Help text is collected
+/// separately by [`help_text_advice`].
+pub(crate) fn source_advice() -> Vec<Advice> {
+    let root = repo_root();
+    let rel = |path: &Path| repo_relative(path);
+    let mut advice = Vec::new();
+
+    for path in production_rust_files() {
         extract_rust(&path, &rel(&path), &mut advice);
     }
 
@@ -537,7 +574,13 @@ pub(crate) fn help_text_advice() -> Vec<Advice> {
 /// [`help_text_advice`] for any command tree, so a fixture tree can test it.
 fn help_advice_of(mut root: clap::Command) -> Vec<Advice> {
     fn visit(command: &mut clap::Command, path: &str, out: &mut Vec<Advice>) {
-        let help = command.render_long_help().to_string();
+        // A fixed wide width: clap wraps help to the terminal the test runs in, and a
+        // narrow one would split an EXAMPLES row this reads one line at a time.
+        let help = command
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
         let push_spans = |start: usize, prose: &str, out: &mut Vec<Advice>| {
             for raw in backtick_spans(prose) {
                 out.push(Advice {
@@ -640,6 +683,13 @@ fn split_shell_list(text: &str) -> Vec<String> {
         }
         match ch {
             '"' | '\'' => quote = Some(ch),
+            // `<<` starts a heredoc, a redirection, not a `<placeholder>`:
+            // taken whole, so neither `<` opens one.
+            '<' if next == Some('<') => {
+                current.push_str("<<");
+                index += 2;
+                continue;
+            }
             // `<` opens a placeholder only at a word start and before a
             // non-space: ` < file` is a redirection.
             '<' if at_word_start && next.is_some_and(|c| !c.is_whitespace()) => closers.push('>'),
@@ -677,7 +727,7 @@ pub(crate) fn command_parts(raw: &str) -> Vec<String> {
         }
         let mut command = command.to_owned();
         for marker in [
-            " >> ", " > ", " < ", " 2>", " (", " —", " –", " → ", " before ", " then ",
+            " >> ", " > ", " <<", " < ", " 2>", " (", " —", " –", " → ", " before ", " then ",
         ] {
             if let Some(position) = command.find(marker) {
                 command.truncate(position);
@@ -1123,20 +1173,27 @@ pub(crate) fn verdict(argv: &[String]) -> Verdict {
 // Exclusions and the contract
 // ---------------------------------------------------------------------------
 
-/// Extracted strings that start with `rocm ` / `rocmd ` but are not advice to
-/// run anything, keyed by `(file, exact extracted text)`. Each carries the
+/// Extracted strings that start with `rocm ` / `rocmd ` but cannot be checked
+/// as written (the module doc lists the kinds), keyed by
+/// `(file, exact extracted text)`. Each carries the
 /// reason. Keep it short: an entry is something the contract does not cover,
 /// and an entry whose text no longer occurs fails
 /// `exclusions_still_match_something`.
 const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
+    // Loop bodies whose subcommand and value are variables.
+    (
+        "docs/manual-testing.md",
+        "rocm config $w[0] $value | Out-Null",
+        "PowerShell loop body; the setters and values it runs are spelled out in the array above it",
+    ),
     // Prose that happens to begin with the program name.
     (
-        "crates/rocm-core/src/diagnose.rs",
+        "crates/rocm-core/src/diagnose/engine.rs",
         "rocm serve/rocm chat would see this result, a plain shell might not",
         "note naming the two commands a managed runtime affects, not advice",
     ),
     (
-        "crates/rocm-core/src/diagnose.rs",
+        "crates/rocm-core/src/diagnose/engine.rs",
         "rocm serve/rocm chat prepend the active managed runtime's own directories ahead of LD_LIBRARY_PATH, so the export below may not change what they load; reinstalling or repairing that runtime so it ships its own code object manager is the fix that reaches it directly.",
         "explanation of what the two commands load, not advice",
     ),
@@ -1146,12 +1203,20 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "error message naming the command, not advice",
     ),
     (
-        "apps/rocm/src/main.rs",
+        "crates/rocm-core/src/vllm_oom.rs",
+        "rocm diagnose --symptom",
+        "shared marker prefix (`VLLM_OOM_DIAGNOSE_COMMAND`): it exists so a log \
+         line rocm-cli authored can be told apart from one the engine printed. \
+         The runnable advice is composed from it with the user's symptom \
+         appended, and those full lines are scanned on their own",
+    ),
+    (
+        "apps/rocm/src/examine_report_text.rs",
         "rocm interactive shell",
         "heading of the non-interactive launcher report",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/turn.rs",
         "rocm tools: {}",
         "`rocm tools: enabled` status row",
     ),
@@ -1161,37 +1226,37 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "heading of the model-readiness report, `<command>: <verdict>`, naming what was run",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/intent.rs",
         "rocm install folder",
         "natural-language phrase the planner matches in a request",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/intent.rs",
         "rocm installed at",
         "natural-language phrase the planner matches in a request",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/intent.rs",
         "rocm installed",
         "natural-language phrase the planner matches in a request",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/intent.rs",
         "rocm please",
         "natural-language phrase the planner matches in a request",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/mcp_bridge.rs",
         "rocm command requires at least one argument",
         "validation error naming the chat `rocm` tool",
     ),
     (
-        "apps/rocm/src/chat.rs",
+        "apps/rocm/src/chat/turn.rs",
         "rocm command",
         "fallback label for an unrenderable chat tool call",
     ),
     (
-        "apps/rocm/src/main.rs",
+        "apps/rocm/src/gpu_policy.rs",
         "rocm serve requires ROCm GPU execution; CPU mode is not a fallback path in rocm-cli",
         "error message naming the command, not advice",
     ),
@@ -1201,34 +1266,34 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "error message",
     ),
     (
-        "apps/rocmd/src/service.rs",
+        "apps/rocmd/src/daemon.rs",
         "rocmd automation supervisor started",
         "log line",
     ),
     (
-        "apps/rocmd/src/service.rs",
+        "apps/rocmd/src/daemon.rs",
         "rocmd automation supervisor stopped",
         "log line",
     ),
     (
-        "crates/rocm-core/src/diagnose.rs",
+        "crates/rocm-core/src/diagnose/catalog.rs",
         "rocm diagnose covers Linux, Windows and WSL2. This host reports '{}', which the \
          catalog has no entries for, so nothing was checked -- this is not a clean bill of \
          health. Run `rocm examine --json` and report the platform upstream.",
         "out-of-scope report prose",
     ),
     (
-        "crates/rocm-core/src/diagnose.rs",
+        "crates/rocm-core/src/diagnose/report.rs",
         "rocm diagnose: out of scope for this platform.",
         "report heading",
     ),
     (
-        "crates/rocm-core/src/diagnose.rs",
+        "crates/rocm-core/src/diagnose/report.rs",
         "rocm diagnose: no known misconfiguration matched.",
         "report heading",
     ),
     (
-        "apps/rocm/src/main.rs",
+        "apps/rocm/src/config_cmd.rs",
         "rocm config",
         "heading of the `rocm config` report (`writeln!(output, \"rocm config\")`)",
     ),
@@ -1236,14 +1301,6 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "crates/rocm-dash-collectors/src/bench_load.rs",
         "rocm bench load (local smoke)",
         "`launcher` label recorded in a benchmark result, not advice",
-    ),
-    (
-        "apps/rocm/src/service_hints.rs",
-        "rocm services {action} {service_id} --yes",
-        "the verb is a format argument; every value it takes is checked against the \
-         real hint by `service_action_retry_advice_parses_for_generated_ids` (the \
-         `run_approved_service_action` verbs) and `every_service_action_hint_verb_parses` \
-         (each literal verb a caller passes)",
     ),
     (
         "apps/rocm/src/runtime_services.rs",
@@ -1258,13 +1315,18 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "error message naming the command, not advice",
     ),
     (
-        "crates/rocm-core/src/fix.rs",
+        "crates/rocm-core/src/fix/render.rs",
         "rocm fix can run it",
         "remediation-flag wording (`rocm fix can run it`), not a command",
     ),
     (
-        "crates/rocm-core/src/host_gpu.rs",
+        "crates/rocm-core/src/host_gpu/capture.rs",
         "rocm debug: command capture {stage} failed for {}: {detail}",
+        "debug log line",
+    ),
+    (
+        "crates/rocm-core/src/host_gpu/capture.rs",
+        "rocm debug: command capture output from {} may be incomplete: {note}",
         "debug log line",
     ),
     (
@@ -1277,6 +1339,30 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "docs/manual-testing.md",
         "rocm services prune --any-age --older-than-hours 0",
         "the doc's expected result is that the parser rejects this combination",
+    ),
+    (
+        "docs/manual-testing.md",
+        "rocm fix --no-such-option; echo $?",
+        "the doc's expected result is that the parser rejects the unknown option \
+         with exit 2, the code the catalog publishes for an unknown fix-id",
+    ),
+    // The `device:` row's value (ROCMAI-550). Every engine reports the backend
+    // it selected as `<backend> [gpu <n>] [(<name>)]` -- `vulkan (AMD Radeon
+    // Graphics)`, `rocm gpu 1 (AMD Instinct MI300X)` -- so the ROCm half of
+    // that value reads as a `rocm` invocation to this scan while naming no
+    // command at all. The engines no longer need an entry each: they build the
+    // string through `rocm_engine_protocol::format_reported_device` rather
+    // than holding a `"rocm gpu ..."` literal. These are the two docs that
+    // quote the format back.
+    (
+        "README.md",
+        "rocm gpu 0 (AMD Instinct MI300X)",
+        "an example `device:` value in the deployment-summary description, not a command",
+    ),
+    (
+        "docs/manual-testing.md",
+        "rocm gpu 0 (AMD Instinct MI300X)",
+        "the `device:` value the tester is told to expect, not a command to run",
     ),
 ];
 
@@ -1448,21 +1534,21 @@ fn every_source_is_scanned() {
     );
     assert!(
         has(
-            "apps/rocm/src/main.rs:",
-            "rocm services prune --dry-run",
+            "apps/rocm/src/config_cmd.rs:",
+            "rocm config set-provider-key",
             Surface::CommandLine
         ),
-        "labelled `Try: rocm services prune --dry-run` line not found: labelled-line \
+        "labelled `next step: rocm config set-provider-key` line not found: labelled-line \
          extraction is broken"
     );
     assert!(
         has(
-            "apps/rocm/src/main.rs:",
-            "rocm services prune --yes",
+            "engines/lemonade/src/backend_probe.rs:",
+            "rocm fix",
             Surface::CommandLine
         ),
-        "labelled `Then: rocm services prune --yes` line (after a `\\n` in the same \
-         literal) not found: per-line literal extraction is broken"
+        "labelled `apply with: rocm fix` line (after a `\\n` in the same literal) not \
+         found: per-line literal extraction is broken"
     );
     assert!(count(Origin::Rust, Surface::CommandLine) >= 90);
     assert!(count(Origin::Rust, Surface::InlineProse) >= 130);
@@ -1497,8 +1583,9 @@ fn every_advised_command_parses() {
     assert!(
         found.is_empty(),
         "{} advised `rocm`/`rocmd` invocation(s) do not parse with the real CLI. \
-         Fix the advice (or the CLI), or — only for text that is not advice to run \
-         anything — add it to NOT_INVOCATIONS with a reason:\n{}",
+         Fix the advice (or the CLI), or — only for text that cannot be checked as \
+         written, the kinds the module doc of advised_commands.rs lists — add it to \
+         NOT_INVOCATIONS with a reason:\n{}",
         found.len(),
         render_findings(&found)
     );
@@ -1515,6 +1602,101 @@ fn exclusions_still_match_something() {
             "NOT_INVOCATIONS entry ({file}, {raw:?}: {reason}) no longer matches any \
              extracted text; remove it"
         );
+    }
+}
+
+/// Where production source may spell a `rocm services` command itself rather
+/// than build it with `rocm_core::service_hints`: `(file, needle, reason)`. A
+/// line of the file that holds the needle is allowed; an empty needle allows
+/// the whole file.
+///
+/// A message that sends the user to a `rocm services` command calls a builder,
+/// so renaming the command group, or changing how a hint spells it, is an edit
+/// to the builders. What is listed here is text that is not such a hint.
+const SERVICES_COMMAND_HOLDERS: &[(&str, &str, &str)] = &[
+    (
+        "crates/rocm-core/src/service_hints.rs",
+        "",
+        "the hint builders",
+    ),
+    (
+        "crates/rocm-dash-tui/src/ui/service_hints.rs",
+        "",
+        "the dash-TUI's copy of the hint builders, which it may not take from `rocm-core`; \
+         `the_dash_tui_copy_prints_and_runs_the_command_the_builders_name` holds it to them",
+    ),
+    (
+        "apps/rocm/src/cli.rs",
+        "",
+        "the command tree's own help text, which moves with the command it describes",
+    ),
+    (
+        "apps/rocm/src/remote/mod.rs",
+        "services list --json",
+        "the command `rocm remote` runs on the remote machine to read its records back, \
+         which is run, not shown as a next step",
+    ),
+];
+
+/// Whether a line of production source types out a `rocm services` command: the
+/// local binary's name, or a `{…}` argument standing for a remote machine's.
+fn names_a_services_command(line: &str) -> bool {
+    line.contains("rocm services") || line.contains("} services ")
+}
+
+#[test]
+fn a_production_source_names_no_services_command_outside_the_hint_builders() {
+    let mut loose = Vec::new();
+    let mut matched = vec![false; SERVICES_COMMAND_HOLDERS.len()];
+    for path in production_rust_files() {
+        let file = repo_relative(&path);
+        let text = std::fs::read_to_string(&path).expect("read Rust source");
+        for (line_no, line) in rust_production_lines(&text) {
+            if !names_a_services_command(&line) {
+                continue;
+            }
+            let holder = SERVICES_COMMAND_HOLDERS
+                .iter()
+                .position(|(holder, needle, _)| *holder == file && line.contains(needle));
+            match holder {
+                Some(index) => matched[index] = true,
+                None => loose.push(format!("{file}:{line_no}: {}", line.trim())),
+            }
+        }
+    }
+    assert!(
+        loose.is_empty(),
+        "these lines type a `rocm services` command instead of calling a builder in \
+         `rocm_core::service_hints` (or, for the dash-TUI, `rocm_dash_tui::ui::service_hints`); \
+         call one, or add a builder for the hint. Add to SERVICES_COMMAND_HOLDERS only text \
+         that is not a next-step hint:\n{}",
+        loose.join("\n")
+    );
+    for ((file, needle, reason), matched) in SERVICES_COMMAND_HOLDERS.iter().zip(matched) {
+        assert!(
+            matched,
+            "SERVICES_COMMAND_HOLDERS entry ({file}, {needle:?}: {reason}) no longer matches \
+             any production line; remove it"
+        );
+    }
+}
+
+// Mutation: matching only the literal `rocm services` fails the remote line.
+#[test]
+fn a_hint_typed_out_is_seen_as_naming_a_services_command() {
+    for line in [
+        r#"println!("  list: rocm services");"#,
+        r#""Check with: ssh {} -- {remote_cli} services list","#,
+        r#""check `rocm services logs {id}` if it does not come up""#,
+    ] {
+        assert!(names_a_services_command(line), "{line}");
+    }
+    for line in [
+        r#"format!("rocm runtimes {command} --restart-services --yes")"#,
+        "let services = load_managed_services(paths)?;",
+        "let hint = service_hints::services_list_all_hint();",
+    ] {
+        assert!(!names_a_services_command(line), "{line}");
     }
 }
 
@@ -1694,7 +1876,7 @@ fn a_flag_that_requires_another_is_advised_only_with_it() {
 /// per-character map, so one representative per class covers it.
 #[test]
 fn service_action_retry_advice_parses_for_generated_ids() {
-    use super::{AppPaths, run_approved_service_action};
+    use super::{AppPaths, service_action_approved};
 
     // Never touched: the missing-`--yes` branch bails before any disk access.
     let unused = std::env::temp_dir().join("rocm-advised-commands-never-created");
@@ -1707,12 +1889,20 @@ fn service_action_retry_advice_parses_for_generated_ids() {
     let actions = [("stop_server", "stop"), ("restart_server", "restart")];
     for id in generated_service_ids() {
         for (tool, verb) in actions {
-            let error = run_approved_service_action(&paths, tool, &id, false)
-                .expect_err("an action without --yes is refused")
+            let refusal = |yes| {
+                service_action_approved(
+                    &paths,
+                    tool,
+                    &id,
+                    yes,
+                    || false,
+                    |_| panic!("no question without a terminal"),
+                )
+            };
+            let error = refusal(false)
+                .expect_err("an action without --yes outside a terminal is refused")
                 .to_string();
-            let advised = error
-                .lines()
-                .find_map(|line| line.strip_prefix("Try: "))
+            let advised = rocm_core::recovery_hint::try_command(&error)
                 .unwrap_or_else(|| panic!("no `Try:` advice in: {error}"));
             let argv = split_words(advised);
             assert_eq!(
@@ -1723,6 +1913,10 @@ fn service_action_retry_advice_parses_for_generated_ids() {
             // It names the same action on the same service and carries the
             // `--yes` the refusal asked for, so following it clears the gate.
             assert_eq!(argv, ["rocm", "services", verb, id.as_str(), "--yes"]);
+            assert!(
+                refusal(true).expect("the advised --yes clears the refusal"),
+                "following the advice for {id:?} must approve without asking"
+            );
         }
     }
 }
@@ -1756,7 +1950,7 @@ fn generated_service_ids() -> Vec<String> {
 
 /// `service_hints::service_action_hint(action, id)` is excluded from the scan
 /// because its verb is a format argument. The verbs come from its callers:
-/// `run_approved_service_action` (checked through the real message above) and
+/// `service_action_approved` (checked through the real message above) and
 /// string literals at the other call sites, which this test finds in the
 /// source and checks one by one. A call with any other kind of argument fails
 /// here, so a new caller cannot slip past both checks.
@@ -1890,9 +2084,7 @@ fn runtime_restart_retry_advice_parses_and_clears_the_refusal() {
             let error = ensure_runtime_service_restart_approved(&refused)
                 .expect_err("--restart-services without --yes is refused")
                 .to_string();
-            let advised = error
-                .lines()
-                .find_map(|line| line.strip_prefix("Try: "))
+            let advised = rocm_core::recovery_hint::try_command(&error)
                 .unwrap_or_else(|| panic!("no `Try:` advice in: {error}"));
             let retry = split_words(advised);
             assert_eq!(
@@ -1916,6 +2108,190 @@ fn runtime_restart_retry_advice_parses_and_clears_the_refusal() {
         ["activate", "rollback"],
         "the subcommands taking --restart-services changed; check the hint covers them"
     );
+}
+
+/// `argv` parsed as a `rocm uninstall` command line: the options the dispatch
+/// builds from it, and whether the hidden `--force` was given. Every field is
+/// named, so a new flag fails to compile here until it is mapped.
+fn uninstall_invocation(argv: &[String]) -> (crate::uninstall_plan::UninstallOptions, bool) {
+    use super::Command;
+    let matches = cli_command()
+        .try_get_matches_from(argv)
+        .unwrap_or_else(|error| panic!("{argv:?} does not parse: {error}"));
+    match Cli::from_arg_matches(&matches).map(|cli| cli.command) {
+        Ok(Some(Command::Uninstall {
+            yes,
+            dry_run,
+            keep_binaries,
+            keep_config,
+            keep_data,
+            keep_cache,
+            force_dev_binaries,
+            force,
+        })) => (
+            crate::uninstall_plan::UninstallOptions {
+                yes,
+                dry_run,
+                keep_binaries,
+                keep_config,
+                keep_data,
+                keep_cache,
+                force_dev_binaries,
+            },
+            force.is_some(),
+        ),
+        other => panic!("{argv:?} is not `rocm uninstall`: {other:?}"),
+    }
+}
+
+/// Every `rocm uninstall` command line built from its on/off flags other than
+/// `--yes`, each subset in declaration order. The flags are read from the clap
+/// tree and checked against the list the advice builder repeats, so a new flag
+/// fails here until `uninstall_command_line` repeats it too.
+fn uninstall_flag_subsets() -> Vec<Vec<String>> {
+    let root = cli_command();
+    let uninstall = root
+        .find_subcommand("uninstall")
+        .expect("`rocm uninstall` exists");
+    let flags: Vec<&str> = uninstall
+        .get_arguments()
+        .filter(|arg| matches!(arg.get_action(), clap::ArgAction::SetTrue))
+        .filter_map(clap::Arg::get_long)
+        .filter(|long| *long != "yes")
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            "dry-run",
+            "keep-binaries",
+            "keep-config",
+            "keep-data",
+            "keep-cache",
+            "force-dev-binaries"
+        ],
+        "`rocm uninstall`'s flags changed; make `uninstall_command_line` repeat the new one"
+    );
+    (0..1_u32 << flags.len())
+        .map(|mask| {
+            let mut argv = vec!["rocm".to_owned(), "uninstall".to_owned()];
+            for (bit, flag) in flags.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    argv.push(format!("--{flag}"));
+                }
+            }
+            argv
+        })
+        .collect()
+}
+
+/// The `Try:` line a `rocm uninstall` refused for want of `--yes` ends with,
+/// checked through the real refusal for every combination of its flags. It must
+/// parse, name the same uninstall with `--yes` added (so it removes what the
+/// refused run listed, and nothing it kept), and pass the gate that refused.
+#[test]
+fn uninstall_refusal_advice_parses_and_clears_the_refusal() {
+    use crate::uninstall::approval;
+
+    for argv in uninstall_flag_subsets() {
+        let (options, force) = uninstall_invocation(&argv);
+        assert!(!force);
+        assert_eq!(
+            approval(&options, || true).ok(),
+            Some(false),
+            "at a terminal {argv:?} still asks"
+        );
+        let refusal = format!(
+            "{:#}",
+            approval(&options, || false).expect_err("no --yes and no terminal is refused")
+        );
+        assert!(
+            refusal.starts_with("uninstall requires --yes outside an interactive terminal\n"),
+            "{refusal}"
+        );
+        let advised = rocm_core::recovery_hint::try_command(&refusal)
+            .unwrap_or_else(|| panic!("no `Try:` advice ends: {refusal}"));
+        let retry = split_words(advised);
+        assert_eq!(
+            verdict(&retry),
+            Verdict::Parses,
+            "advice {advised:?} after {argv:?} does not parse"
+        );
+        let mut expected = argv.clone();
+        expected.push("--yes".into());
+        assert_eq!(
+            retry, expected,
+            "the advice must repeat what the user ran, with the approval added"
+        );
+        let (retried, force) = uninstall_invocation(&retry);
+        assert!(!force);
+        assert_eq!(
+            retried,
+            crate::uninstall_plan::UninstallOptions {
+                yes: true,
+                ..options
+            }
+        );
+        assert_eq!(
+            approval(&retried, || false).ok(),
+            Some(true),
+            "following {advised:?} clears the refusal"
+        );
+    }
+}
+
+/// The `Try:` line `rocm uninstall --force` is refused with, for every
+/// combination of the real flags beside it: the same uninstall with `--yes` in
+/// place of `--force`, which parses, is not refused as `--force` was, and
+/// passes the `--yes` gate. It names `--force-dev-binaries` only when the user
+/// passed it.
+#[test]
+fn uninstall_force_advice_parses_and_clears_the_refusal() {
+    use crate::uninstall::{approval, reject_force};
+
+    for kept in uninstall_flag_subsets() {
+        let mut argv = kept.clone();
+        argv.push("--force".into());
+        let (options, force) = uninstall_invocation(&argv);
+        assert!(force);
+        let refusal = format!(
+            "{:#}",
+            reject_force(force, &options).expect_err("--force is refused")
+        );
+        assert!(
+            refusal.starts_with("`--force` is not an option of `rocm uninstall`; use `--yes`"),
+            "{refusal}"
+        );
+        let advised = rocm_core::recovery_hint::try_command(&refusal)
+            .unwrap_or_else(|| panic!("no `Try:` advice ends: {refusal}"));
+        let retry = split_words(advised);
+        assert_eq!(
+            verdict(&retry),
+            Verdict::Parses,
+            "advice {advised:?} after {argv:?} does not parse"
+        );
+        let mut expected = kept.clone();
+        expected.push("--yes".into());
+        assert_eq!(
+            retry, expected,
+            "the advice must be what the user ran, with --yes for --force"
+        );
+        assert_eq!(
+            advised.contains("--force-dev-binaries"),
+            kept.iter().any(|flag| flag == "--force-dev-binaries"),
+            "{advised}"
+        );
+        let (retried, force) = uninstall_invocation(&retry);
+        assert!(!force, "{advised:?} must not pass --force again");
+        assert_eq!(
+            retried,
+            crate::uninstall_plan::UninstallOptions {
+                yes: true,
+                ..options
+            }
+        );
+        reject_force(force, &retried).expect("the advice is not refused as --force was");
+        assert_eq!(approval(&retried, || false).ok(), Some(true));
+    }
 }
 
 #[test]
@@ -2094,6 +2470,50 @@ fn every_command_in_a_shell_list_is_checked() {
         command_parts("rocm serve <a | b> [--x | --y] && rocm examine"),
         vec!["rocm serve <a | b> [--x | --y]", "rocm examine"]
     );
+}
+
+/// A heredoc is a redirection like ` < file`: `rocm diagnose --symptom-file -
+/// <<'EOF'` hands the command a paste on standard input, so the `<<` and its
+/// delimiter are not arguments.
+#[test]
+fn a_heredoc_ends_the_command() {
+    for raw in [
+        "rocm diagnose --symptom-file - <<'EOF'",
+        "rocm diagnose --symptom-file - <<\"EOF\"",
+        "rocm diagnose --symptom-file - << EOF",
+        "rocm diagnose --symptom-file - <<EOF",
+        // A here-string (`<<<`) ends it the same way.
+        "rocm diagnose --symptom-file - <<< \"text\"",
+        "rocm diagnose --symptom-file - <<<text",
+    ] {
+        assert_eq!(
+            command_parts(raw),
+            vec!["rocm diagnose --symptom-file -"],
+            "{raw}"
+        );
+        assert!(
+            findings(&[fixture(raw, Surface::CommandLine)]).is_empty(),
+            "{raw}"
+        );
+    }
+    // A heredoc's `<<` is not a `<placeholder>`, so a command after it in the
+    // same list is still split off and checked.
+    for raw in [
+        "rocm diagnose --symptom-file - <<'EOF' && rocm frobnicate --x",
+        "rocm diagnose --symptom-file - <<EOF; rocm frobnicate --x",
+        "rocm diagnose --symptom-file - << EOF || rocm frobnicate --x",
+        // A here-string (`<<<`) is a redirection too.
+        "rocm diagnose --symptom-file - <<< \"text\" && rocm frobnicate --x",
+    ] {
+        assert_eq!(
+            command_parts(raw),
+            vec!["rocm diagnose --symptom-file -", "rocm frobnicate --x"],
+            "{raw}"
+        );
+        let found = findings(&[fixture(raw, Surface::CommandLine)]);
+        assert_eq!(found.len(), 1, "{raw}: {}", render_findings(&found));
+        assert_eq!(found[0].argv[1], "frobnicate", "{raw}");
+    }
 }
 
 /// Prose may follow a command after an em dash, an en dash or an arrow

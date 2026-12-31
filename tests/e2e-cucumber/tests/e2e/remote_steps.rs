@@ -2,15 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `rocm remote`.
+//! Steps for `remote.feature`.
 //!
-//! Every scenario here plants a stand-in `tailscale` on the CLI's `PATH` and
-//! points it at a status document the step wrote. Without that these would pass
-//! or fail depending on whether the machine running them happens to have
-//! Tailscale installed and peered — and "no targets" would look the same as
-//! "the feature is broken".
+//! A scenario that needs a tailnet plants a stand-in `tailscale` (the `fake-tailscale`
+//! fixture) on the CLI's `PATH` and points it at a status document the step wrote.
+//! Without that these would pass or fail depending on whether the machine running them
+//! happens to have Tailscale installed and peered — and "no targets" would look the
+//! same as "the feature is broken".
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
 use e2e_cucumber::fixture_binary::fixture_target_name;
@@ -152,6 +152,33 @@ async fn when_status(world: &mut E2eWorld) {
     run_remote(world, &["remote", "status"], &env);
 }
 
+#[when("the assistant asks to check the health of a remote machine")]
+async fn when_assistant_doctor(world: &mut E2eWorld) {
+    // Called without approval, as the assistant's `rocm_command` tool is until
+    // the user approves: the same entry point the chat and the dashboard use.
+    let env = world.remote_env.clone();
+    let borrowed = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect::<Vec<_>>();
+    let (printed, said_by_the_call, rc) =
+        crate::run_assistant_rocm_command(world, &["remote", "doctor", "gpu-box"], &borrowed);
+    world.cli_output = Some(printed);
+    world.cli_stderr = Some(said_by_the_call);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the call is refused as needing approval")]
+async fn then_assistant_doctor_needs_approval(world: &mut E2eWorld) {
+    let said = said(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the call went through without approval:\n{said}"
+    );
+    assert!(said.contains("explicit user approval"), "{said}");
+}
+
 #[when("the user asks to stop a remote session that does not exist")]
 async fn when_stop_unknown(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
@@ -172,6 +199,32 @@ async fn then_both_listed(world: &mut E2eWorld) {
     let said = said(world);
     assert!(said.contains("- gpu-box"), "{said}");
     assert!(said.contains("- phone"), "{said}");
+}
+
+/// The lines of one machine's entry in the targets listing: its `- <name>` line
+/// and the indented lines under it, up to the next entry. `online: yes` is printed
+/// for every online machine, so a check over the whole listing would be satisfied
+/// by the phone alone; this reads only the one entry.
+fn listing_entry(listing: &str, machine: &str) -> Vec<String> {
+    let header = format!("- {machine}");
+    listing
+        .lines()
+        .skip_while(|line| line.trim_end() != header)
+        .take_while(|line| line.trim_end() == header || line.starts_with(' '))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[then("the GPU machine is listed as online")]
+async fn then_online_listed(world: &mut E2eWorld) {
+    let said = said(world);
+    let entry = listing_entry(&said, "gpu-box");
+    assert!(!entry.is_empty(), "gpu-box has no entry in:\n{said}");
+    assert!(
+        entry.iter().any(|line| line.trim() == "online: yes"),
+        "gpu-box is not reported online in its own entry:\n{}",
+        entry.join("\n")
+    );
 }
 
 #[then("the listing says it is not a readiness check")]
@@ -347,27 +400,17 @@ fn docker(args: &[&str]) -> std::process::Output {
         .expect("docker")
 }
 
-/// A port that was free a moment ago.
-///
-/// Only a candidate: the listener is closed before the caller uses the port, so
-/// something else can take it in between. [`start_on_a_free_port`] is what makes
-/// that survivable.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-}
-
 /// Start the stand-in machine on a loopback port, retrying if the port was
 /// taken between picking it and publishing it.
 ///
-/// Returns the container name and the port it is reachable on.
+/// Returns the container name and the port it is reachable on. The same retry
+/// is `start_on_a_free_port` in `xtask/src/remote_ssh.rs`, a separate function
+/// because that one returns an error and a guard that removes the container,
+/// where this one names the container per port and panics.
 fn start_on_a_free_port(tag: &str) -> (String, u16) {
     let mut last_error = String::new();
     for _ in 0..10 {
-        let port = free_port();
+        let port = rocm_core::net::free_loopback_port().expect("a free loopback port");
         let container = format!("rocm-e2e-remote-{}-{port}", std::process::id());
         let run = docker(&[
             "run",
@@ -436,13 +479,13 @@ fn start_remote_machine_variant(world: &E2eWorld, include_rocm_cli: bool) -> Rem
         .expect("scenario root")
         .path()
         .to_path_buf();
-    // Retried rather than assumed: `free_port` closes its listener before
-    // docker binds, and this lane runs scenarios 64-way concurrent, so the
-    // port can be taken in between. Letting docker pick (`-p 127.0.0.1:0:22`)
-    // would close the gap outright, but `tests/remote-ssh/run.sh` documents
-    // that some Docker setups do not forward ephemeral publications to the
-    // host at all — so the explicit port stays and the race is handled by
-    // trying again with a different one.
+    // Retried rather than assumed: `free_loopback_port` closes its listener
+    // before docker binds, and this lane runs scenarios 64-way concurrent, so
+    // the port can be taken in between. Letting docker pick (`-p 127.0.0.1:0:22`)
+    // would close the gap outright, but `start_on_a_free_port` in
+    // `xtask/src/remote_ssh.rs` documents that some Docker setups do not forward
+    // ephemeral publications to the host at all — so the explicit port stays and
+    // the race is handled by trying again with a different one.
     let (container, port) = start_on_a_free_port(tag);
     let mut machine = RemoteMachine {
         container: container.clone(),
@@ -609,8 +652,44 @@ fn current_session(world: &mut E2eWorld) -> String {
 #[then("the user is given an endpoint and a credential")]
 async fn then_endpoint_and_credential(world: &mut E2eWorld) {
     let said = said(world);
-    assert!(said.contains("endpoint: http://gpu-box."), "{said}");
+    assert!(
+        said.contains("endpoint: http://gpu-box.example-tailnet.ts.net:8000/v1"),
+        "{said}"
+    );
     assert!(said.contains("api key:"), "{said}");
+}
+
+#[then("the user is told which machine is serving")]
+async fn then_told_which_machine_serves(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(said.contains("Model serving on gpu-box"), "{said}");
+}
+
+#[then("the credential reached the model without appearing in its arguments")]
+async fn then_credential_by_stdin(world: &mut E2eWorld) {
+    // The credential must have arrived by stdin, not on a command line either
+    // machine exposes in its process table. The stand-in `rocm` records the key it
+    // was handed in the environment and the arguments of its last `serve`: the
+    // last command of any kind would be a later `services list`, which says
+    // nothing about where the key went.
+    let recorded_argv = machine(world).exec(&["cat", "/var/lib/fake-rocm/last-serve-argv"]);
+    let recorded_key = machine(world).exec(&["cat", "/var/lib/fake-rocm/last-api-key"]);
+    assert!(
+        !recorded_key.is_empty(),
+        "no credential reached the model; argv was '{recorded_argv}'"
+    );
+    // An empty record trivially does not contain the key, so the absence check
+    // below would pass having inspected nothing. A recorder that wrote nothing
+    // must fail the step instead.
+    assert!(
+        !recorded_argv.trim().is_empty(),
+        "the stand-in recorded no arguments for its last `serve`, so whether the \
+         credential appears in them was not checked"
+    );
+    assert!(
+        !recorded_argv.contains(recorded_key.trim_end()),
+        "the credential '{recorded_key}' appears in the model's arguments: '{recorded_argv}'"
+    );
 }
 
 #[then("the user is told the endpoint is reachable by the whole network")]
@@ -632,6 +711,333 @@ async fn then_machine_publishing(world: &mut E2eWorld) {
     );
 }
 
+/// Where this scenario's CLI keeps its session records — the same data dir
+/// `isolate_env` hands every spawned `rocm`.
+pub(crate) fn sessions_dir(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("scenario root")
+        .path()
+        .join("data")
+        .join("remote-sessions")
+}
+
+/// The one record this scenario's `serve` wrote.
+fn only_session_record(world: &E2eWorld) -> PathBuf {
+    let records = std::fs::read_dir(sessions_dir(world))
+        .expect("read the sessions directory")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1, "expected one session record: {records:?}");
+    records.into_iter().next().expect("one record")
+}
+
+#[then("the session is recorded where only the user can reach it")]
+async fn then_sessions_private(world: &mut E2eWorld) {
+    // The record names commands run on the machine with the user's SSH
+    // identity, and its credential sits beside it, so the directory is
+    // owner-only. Unix permissions only: Windows keeps it in the per-user
+    // profile and the CLI does not set an ACL of its own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = sessions_dir(world);
+        let mode = std::fs::metadata(&directory)
+            .expect("the sessions directory exists after a serve")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode,
+            0o700,
+            "{} is {mode:o}; another account could add or replace a record in it",
+            directory.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = world;
+}
+
+/// The session id the planted records below describe. Shared with the
+/// uninstall steps, which plant the same record through the step here.
+pub(crate) const PLANTED_SESSION_ID: &str = "remote-gpu-box-11434";
+
+/// The id `serve` gives a session on the fake tailnet's GPU machine at the
+/// default port: the MagicDNS name with its dots turned to dashes.
+const GPU_BOX_SESSION_ID: &str = "remote-gpu-box-example-tailnet-ts-net-11434";
+
+/// Write a session record straight into this scenario's sessions directory, as
+/// an earlier `serve` would have — with the id, file name and `remote_cli`
+/// given.
+fn plant_session_record(
+    world: &E2eWorld,
+    session_id: &str,
+    file_stem: &str,
+    remote_cli: &str,
+) -> PathBuf {
+    plant_session_record_in(&sessions_dir(world), session_id, file_stem, remote_cli)
+}
+
+/// [`plant_session_record`] into `directory`, for a scenario whose data folder
+/// is not the harness's (the uninstall scenarios keep theirs in the scenario
+/// home).
+pub(crate) fn plant_session_record_in(
+    directory: &Path,
+    session_id: &str,
+    file_stem: &str,
+    remote_cli: &str,
+) -> PathBuf {
+    std::fs::create_dir_all(directory).expect("create the sessions directory");
+    let record = serde_json::json!({
+        "session_id": session_id,
+        "target": "gpu-box",
+        "peer_host": "gpu-box.example-tailnet.ts.net",
+        "ssh_port": null,
+        "model": "qwen",
+        "remote_service_id": "svc-1",
+        "remote_cli": remote_cli,
+        "remote_port": 11434,
+        "tailnet_port": 8000,
+        "base_url": "http://gpu-box.example-tailnet.ts.net:8000/v1",
+        "created_at_unix_ms": 1,
+    });
+    let path = directory.join(format!("{file_stem}.json"));
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&record).expect("serialize"),
+    )
+    .expect("write the session record");
+    path
+}
+
+#[given("a session record on this machine that names a remote command this tool never writes")]
+async fn given_refused_record(world: &mut E2eWorld) {
+    plant_session_record(
+        world,
+        PLANTED_SESSION_ID,
+        PLANTED_SESSION_ID,
+        "rocm; true #",
+    );
+}
+
+#[given("a session record for the GPU machine that names a remote command this tool never writes")]
+async fn given_refused_gpu_box_record(world: &mut E2eWorld) {
+    plant_session_record(
+        world,
+        GPU_BOX_SESSION_ID,
+        GPU_BOX_SESSION_ID,
+        "rocm; true #",
+    );
+}
+
+#[then("the user is told the session record cannot be used and `stop` cannot reach it")]
+async fn then_serve_names_refused(world: &mut E2eWorld) {
+    let said = said(world);
+    let record = sessions_dir(world).join(format!("{GPU_BOX_SESSION_ID}.json"));
+    assert_ne!(world.cli_rc, Some(0), "serve must refuse:\n{said}");
+    assert!(
+        said.contains("cannot be used")
+            && said.contains(&record.display().to_string())
+            && said.contains("`rocm remote stop` cannot reach a record it refuses"),
+        "the user must be told which record blocks the serve and why:\n{said}"
+    );
+    assert!(
+        !said.contains(&format!("rocm remote stop {GPU_BOX_SESSION_ID}")),
+        "`stop` cannot reach a refused record, so it must not be offered:\n{said}"
+    );
+}
+
+#[given("a session record on this machine filed under a name other than its own session")]
+async fn given_misnamed_record(world: &mut E2eWorld) {
+    plant_session_record(world, PLANTED_SESSION_ID, "remote-other-box-11434", "rocm");
+}
+
+#[when("the user asks to stop that session")]
+async fn when_stop_planted(world: &mut E2eWorld) {
+    let env = world.remote_env.clone();
+    run_remote(world, &["remote", "stop", PLANTED_SESSION_ID], &env);
+}
+
+#[then("the user is told the record was refused and how to clear it")]
+async fn then_stop_names_refused(world: &mut E2eWorld) {
+    let said = said(world);
+    let record = sessions_dir(world).join(format!("{PLANTED_SESSION_ID}.json"));
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "a refused record cannot be stopped:\n{said}"
+    );
+    assert!(
+        !said.contains("no remote sessions are recorded"),
+        "the record is there; it was refused:\n{said}"
+    );
+    // The summary sentence names the record; only `refused_summary` writes it,
+    // so the per-record warning printed beside it cannot satisfy this.
+    assert!(
+        said.contains(&format!(
+            "1 remote session record(s) were refused and are not listed (see the warnings \
+             above): {}.",
+            record.display()
+        )),
+        "the user must be told which record was refused:\n{said}"
+    );
+    // How to clear it is the record's own remedy, from its warning.
+    assert!(
+        said.contains("set \"remote_cli\" in the file back to \"rocm\""),
+        "the user must be told how to clear the refusal:\n{said}"
+    );
+}
+
+/// The id `serve` gives a session on the fake tailnet's GPU machine at port
+/// 8000, planted usable beside a refused record for the same machine at the
+/// default port ([`GPU_BOX_SESSION_ID`]). Both carry the ids `serve` writes, so
+/// their file names spell the peer name as a real record's does.
+const USABLE_SESSION_ID: &str = "remote-gpu-box-example-tailnet-ts-net-8000";
+
+#[given("a usable session record and a refused one for the same GPU machine")]
+async fn given_usable_and_refused_records(world: &mut E2eWorld) {
+    plant_session_record(world, USABLE_SESSION_ID, USABLE_SESSION_ID, "rocm");
+    plant_session_record(
+        world,
+        GPU_BOX_SESSION_ID,
+        GPU_BOX_SESSION_ID,
+        "rocm; true #",
+    );
+}
+
+#[when(expr = "the user asks to stop the session on that machine by the name {string}")]
+async fn when_stop_by_machine_name(world: &mut E2eWorld, name: String) {
+    let env = world.remote_env.clone();
+    run_remote(world, &["remote", "stop", &name], &env);
+}
+
+#[then(expr = "the user is told {string} also matches the refused record")]
+async fn then_fragment_names_refused(world: &mut E2eWorld, name: String) {
+    let said = said(world);
+    let refused = sessions_dir(world).join(format!("{GPU_BOX_SESSION_ID}.json"));
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "a name matching a refused record too must not be resolved:\n{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "`{name}` matches remote session {USABLE_SESSION_ID}, but that is not the only \
+             record it matches."
+        )) && said.contains(&format!(
+            "It also matches refused session record(s), which may be the session you meant \
+             (see the warnings above): {}",
+            refused.display()
+        )),
+        "the user must be told which records the name matches:\n{said}"
+    );
+}
+
+#[then("both session records are left in place")]
+async fn then_both_records_left(world: &mut E2eWorld) {
+    for id in [USABLE_SESSION_ID, GPU_BOX_SESSION_ID] {
+        let record = sessions_dir(world).join(format!("{id}.json"));
+        assert!(
+            record.exists(),
+            "an ambiguous stop must not forget either session: {} is gone",
+            record.display()
+        );
+    }
+}
+
+#[then("the session record is left in place")]
+async fn then_record_left(world: &mut E2eWorld) {
+    // The one planted record is still there: `only_session_record` asserts
+    // exactly one.
+    let record = only_session_record(world);
+    assert!(
+        record.exists(),
+        "a refused command must not forget the session: {} is gone",
+        record.display()
+    );
+}
+
+#[then("the user is told the session record is not named after its session")]
+async fn then_record_misnamed(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(
+        said.contains("is not named after it")
+            && said.contains(&format!("{PLANTED_SESSION_ID}.json"))
+            && said.contains("1 remote session record(s) were refused"),
+        "the user must be told the record is misnamed and what to rename it to:\n{said}"
+    );
+    assert!(
+        !said.contains("No remote sessions have been started"),
+        "{said}"
+    );
+}
+
+/// A file only the extra command creates, so its presence is the proof it ran.
+const EXTRA_COMMAND_MARKER: &str = "/tmp/rocm-e2e-extra-command-ran";
+
+#[when("the session record is altered to run an extra command on that machine")]
+async fn when_record_altered(world: &mut E2eWorld) {
+    let path = only_session_record(world);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read record")).expect("parse record");
+    let cli = record["remote_cli"]
+        .as_str()
+        .expect("the record names a remote CLI")
+        .to_owned();
+    // Keeps the real CLI first so the original command would still run, and
+    // comments out the rest of the line, which is what makes the extra command
+    // invisible in normal output.
+    record["remote_cli"] =
+        serde_json::Value::String(format!("{cli}; touch {EXTRA_COMMAND_MARKER} #"));
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&record).expect("serialize"),
+    )
+    .expect("write altered record");
+}
+
+#[then("the user is told the session record was refused")]
+async fn then_record_refused(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(
+        said.contains("refusing to act on") && said.contains("unexpected remote CLI"),
+        "the user must be told the record was refused and why:\n{said}"
+    );
+    // Not listed as a session, but not reported as "no sessions" either: the
+    // model the record describes is still running on the machine, which the
+    // next step proves untouched.
+    assert!(
+        !said.contains("No remote sessions have been started"),
+        "a refused record is not the absence of a session:\n{said}"
+    );
+    assert!(
+        said.contains("1 remote session record(s) were refused")
+            && said.contains("may still be serving"),
+        "the user must be told a session was refused and may still be serving:\n{said}"
+    );
+}
+
+#[then("the extra command never ran on the machine")]
+async fn then_extra_command_never_ran(world: &mut E2eWorld) {
+    // Prints one of two words rather than relying on an exit status, so a
+    // broken probe cannot read as "absent".
+    let seen = machine(world).exec(&[
+        "sh",
+        "-c",
+        &format!("if [ -e {EXTRA_COMMAND_MARKER} ]; then echo ran; else echo absent; fi"),
+    ]);
+    assert_eq!(
+        seen.trim(),
+        "absent",
+        "the altered record's extra command ran on the machine"
+    );
+}
+
 #[then("the model and the endpoint are both reported healthy")]
 async fn then_both_healthy(world: &mut E2eWorld) {
     let said = said(world);
@@ -644,6 +1050,29 @@ async fn then_model_healthy_endpoint_gone(world: &mut E2eWorld) {
     let said = said(world);
     assert!(said.contains("model server: healthy"), "{said}");
     assert!(said.contains("endpoint published: no"), "{said}");
+}
+
+#[then("re-publishing is the suggested fix")]
+async fn then_republish_suggested(world: &mut E2eWorld) {
+    const HINT: &str = "fix: rocm remote attach ";
+    let said = said(world);
+    let after = said
+        .split_once(HINT)
+        .unwrap_or_else(|| {
+            panic!(
+                "a withdrawn endpoint must be reported with the command that restores it:\n{said}"
+            )
+        })
+        .1;
+    let printed = after.split_whitespace().next().unwrap_or_default();
+    // The id the hint names has to be the session the CLI lists, or running the
+    // printed command would repair the wrong one. Read after the hint is parsed:
+    // `current_session` runs `rocm remote status` again and replaces the output.
+    let listed = current_session(world);
+    assert_eq!(
+        printed, listed,
+        "the printed fix must name the listed session:\n{said}"
+    );
 }
 
 #[then("the endpoint is restored without restarting the model")]
@@ -741,5 +1170,59 @@ async fn then_stop_hint_clears_the_service(world: &mut E2eWorld) {
     assert!(
         !listing.contains(service_id),
         "the service must be gone from the remote's own listing after running the hint:\n{listing}"
+    );
+}
+
+// ── The Funnel guard ───────────────────────────────────────────────
+
+#[given("Tailscale Funnel is allowed on port 443 of that machine")]
+async fn given_funnel_allowed(world: &mut E2eWorld) {
+    // Written by the machine's own Tailscale stand-in, which keys `AllowFunnel`
+    // the way the daemon does, so the CLI has to read the real shape.
+    machine(world).exec(&["tailscale", "funnel", "--tcp=443", "on"]);
+}
+
+#[when("the user serves a model on that machine over port 443")]
+async fn when_serve_over_funnel_port(world: &mut E2eWorld) {
+    let env = world.remote_env.clone();
+    run_remote(
+        world,
+        &[
+            "remote",
+            "serve",
+            "gpu-box",
+            "test-model",
+            "--tailnet-port",
+            "443",
+        ],
+        &env,
+    );
+}
+
+#[then("the user is told publishing is refused because Funnel is allowed on that port")]
+async fn then_refused_over_funnel(world: &mut E2eWorld) {
+    let said = said(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "publishing over a Funnel-exposed port went through:\n{said}"
+    );
+    assert!(said.contains("Tailscale Funnel allowed"), "{said}");
+}
+
+#[then("the way to turn Funnel off is named")]
+async fn then_funnel_way_out_named(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(said.contains("tailscale funnel --tcp=443 off"), "{said}");
+}
+
+#[then("nothing was published on the machine")]
+async fn then_nothing_published_on_machine(world: &mut E2eWorld) {
+    // `TCPForward` is what a forward looks like in the serve config, so its
+    // absence says nothing was published, whichever port it was meant for.
+    let config = machine(world).exec(&["tailscale", "serve", "status", "--json"]);
+    assert!(
+        !config.contains("\"TCPForward\""),
+        "an endpoint was published in spite of the refusal:\n{config}"
     );
 }

@@ -365,7 +365,7 @@ fn setup(harness: AgentHarness, version: &VersionInfo, args: &AgentsArgs) -> Res
         return Ok(false);
     }
 
-    let applied = config::apply(&plan)
+    let applied = config::apply_plan(&plan)
         .with_context(|| format!("failed to configure {}", harness.canonical_name()))?;
     if !args.no_check {
         if let Err(check_error) = target::check_target(harness, &target) {
@@ -415,7 +415,7 @@ fn configure_omp_default(
     let plan = config::plan_default(harness, version, target, state)
         .context("failed to plan omp default")?;
     render_plan(harness, version, target, &plan);
-    config::apply(&plan).context("failed to configure omp default")?;
+    config::apply_plan(&plan).context("failed to configure omp default")?;
     println!("default for new OMP sessions: {}", target.model);
     Ok(())
 }

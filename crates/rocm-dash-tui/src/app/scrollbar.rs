@@ -4,7 +4,6 @@
 
 //! Mouse/scroll hit-testing: resolving a raw `MouseEvent` against recorded
 //! scrollbar tracks, the tab bar, and footer-legend chips into a `KeyAction`.
-//! Split out of `app/mod.rs` to keep the core reducer focused.
 
 #[cfg(test)]
 use crossterm::event::KeyModifiers;
@@ -119,18 +118,20 @@ pub(crate) fn resolve_mouse(me: MouseEvent, state: &AppState) -> KeyAction {
         if let Some(a) = scrollbar_hit(state, me.column, me.row) {
             return a;
         }
-        if state.modal == Modal::None
-            && !state.has_open_overlay()
-            && state
-                .last_warning_badge_area
-                .is_some_and(|area| point_in(area, me.column, me.row))
-        {
-            return KeyAction::OpenWarnings;
-        }
         if let Some(area) = state.last_tab_bar_area
             && let Some(tab) = tab_bar_hit(area, me.column, me.row)
         {
             return KeyAction::SwitchTab(tab);
+        }
+        // Header warning badge: a click opens the warnings, as `!` does, and is
+        // gated on `global_hotkeys_reachable` like the key. A pending approval or
+        // quit prompt was already swallowed above; this gate is what keeps the
+        // click out of an open modal, a manager overlay and focused chat input.
+        if let Some(badge) = state.last_header_badge
+            && state.global_hotkeys_reachable()
+            && badge.contains((me.column, me.row).into())
+        {
+            return KeyAction::OpenWarnings;
         }
         // Footer legend: a click on a key chip acts exactly like the key press.
         if let Some(chip) = footer_chip_hit(&state.last_footer_chips, me.column, me.row) {
@@ -145,7 +146,7 @@ pub(crate) fn resolve_mouse(me: MouseEvent, state: &AppState) -> KeyAction {
         // the time this check runs it has reduced to `has_open_overlay()`;
         // written via `overlay_or_approval()` anyway so this can't silently
         // drift from the manager-overlay swallow it mirrors (see the
-        // analogous check in ui/mod.rs's footer-chip gating).
+        // analogous check in ui/footer.rs's footer-chip gating).
         if state.overlay_or_approval() {
             return KeyAction::Nothing;
         }
@@ -424,82 +425,6 @@ mod tests {
     use super::super::test_support::st;
 
     #[test]
-    fn warning_badge_click_opens_clicked_snapshot() {
-        use rocm_dash_core::metrics::Snapshot;
-
-        let mut s = st();
-        s.latest = Some(Snapshot {
-            warnings: vec!["first warning".into(), "second warning".into()],
-            ..Snapshot::default()
-        });
-        s.last_warning_badge_area = Some(Rect::new(20, 1, 5, 1));
-        let click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 22,
-            row: 1,
-            modifiers: KeyModifiers::NONE,
-        };
-
-        let action = resolve_mouse(click, &s);
-        apply_action(&mut s, action);
-        assert_eq!(
-            s.modal,
-            Modal::Warnings(vec!["first warning".into(), "second warning".into()])
-        );
-
-        s.latest.as_mut().unwrap().warnings = vec!["later warning".into()];
-        assert_eq!(
-            s.modal,
-            Modal::Warnings(vec!["first warning".into(), "second warning".into()])
-        );
-    }
-
-    #[test]
-    fn warning_badge_hit_area_excludes_adjacent_cells() {
-        let mut s = st();
-        s.last_warning_badge_area = Some(Rect::new(20, 1, 5, 1));
-
-        for (column, expected) in [
-            (19, KeyAction::Nothing),
-            (20, KeyAction::OpenWarnings),
-            (24, KeyAction::OpenWarnings),
-            (25, KeyAction::Nothing),
-        ] {
-            assert_eq!(
-                resolve_mouse(
-                    MouseEvent {
-                        kind: MouseEventKind::Down(MouseButton::Left),
-                        column,
-                        row: 1,
-                        modifiers: KeyModifiers::NONE,
-                    },
-                    &s,
-                ),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn warning_badge_click_is_swallowed_while_a_manager_is_open() {
-        let mut s = st();
-        s.last_warning_badge_area = Some(Rect::new(20, 1, 5, 1));
-        s.install_manager = Some(crate::ui::install_manager::InstallManagerState::default());
-
-        assert_eq!(
-            resolve_mouse(
-                MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: 22,
-                    row: 1,
-                    modifiers: KeyModifiers::NONE,
-                },
-                &s,
-            ),
-            KeyAction::Nothing
-        );
-    }
-    #[test]
     fn body_clicks_are_swallowed_while_a_manager_is_open() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let mut s = st();
@@ -516,6 +441,109 @@ mod tests {
         // Manager open → the body click is swallowed (no click-through).
         s.install_manager = Some(crate::ui::install_manager::InstallManagerState::default());
         assert_eq!(resolve_mouse(click, &s), KeyAction::Nothing);
+    }
+
+    fn click_at(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn clicking_the_header_badge_acts_like_the_bang_key() {
+        let mut s = st();
+        s.last_header_badge = Some(Rect::new(20, 1, 9, 1));
+        assert_eq!(resolve_mouse(click_at(20, 1), &s), KeyAction::OpenWarnings);
+        assert_eq!(resolve_mouse(click_at(28, 1), &s), KeyAction::OpenWarnings);
+        // Just outside the badge on either side, and on the row below it.
+        for (x, y) in [(19, 1), (29, 1), (22, 2)] {
+            assert_ne!(
+                resolve_mouse(click_at(x, y), &s),
+                KeyAction::OpenWarnings,
+                "({x}, {y})"
+            );
+        }
+        s.last_header_badge = None;
+        assert_ne!(
+            resolve_mouse(click_at(22, 1), &s),
+            KeyAction::OpenWarnings,
+            "no badge drawn, nothing to click"
+        );
+    }
+
+    #[test]
+    fn warning_badge_click_opens_clicked_snapshot() {
+        let mut s = st();
+        let clicked = vec!["first warning".to_string(), "second warning".to_string()];
+        s.latest = Some(rocm_dash_core::metrics::Snapshot {
+            warnings: clicked.clone(),
+            ..Default::default()
+        });
+        s.last_header_badge = Some(Rect::new(20, 1, 9, 1));
+
+        let action = resolve_mouse(click_at(22, 1), &s);
+        apply_action(&mut s, action);
+        assert_eq!(s.modal, Modal::Warnings(clicked.clone()));
+
+        s.latest.as_mut().unwrap().warnings = vec!["later warning".into()];
+        assert_eq!(s.modal, Modal::Warnings(clicked));
+    }
+
+    /// Own the screen with `own`, then click the header badge.
+    fn assert_badge_click_blocked_while(what: &str, own: impl FnOnce(&mut AppState)) {
+        let mut s = st();
+        s.last_header_badge = Some(Rect::new(20, 1, 9, 1));
+        own(&mut s);
+        assert_ne!(
+            resolve_mouse(click_at(22, 1), &s),
+            KeyAction::OpenWarnings,
+            "badge click must not fire while {what} owns the screen"
+        );
+    }
+
+    // The click must be refused wherever the `!` key itself would not fire, or
+    // the popup would open underneath whatever owns the screen. A pending
+    // approval and the quit prompt are already swallowed earlier in
+    // `resolve_mouse`, so those two tests do not exercise the badge gate; the
+    // plain-modal, manager-overlay and chat-input cases are what it exists for.
+    #[test]
+    fn the_header_badge_is_not_clickable_while_a_plain_modal_is_open() {
+        assert_badge_click_blocked_while("a plain modal", |s| s.modal = Modal::Help);
+    }
+
+    #[test]
+    fn the_header_badge_is_not_clickable_while_a_manager_overlay_is_open() {
+        assert_badge_click_blocked_while("a manager overlay", |s| {
+            s.services = Some(crate::ui::services_manager::ServicesManagerState::default());
+        });
+    }
+
+    #[test]
+    fn the_header_badge_is_not_clickable_while_an_approval_is_pending() {
+        assert_badge_click_blocked_while("a pending approval", |s| {
+            s.open_approval(crate::tool_exec::ApprovalIntent {
+                title: "run a command".into(),
+                body: vec!["echo hi".into()],
+                name: "shell".into(),
+                arguments: serde_json::Value::Null,
+            });
+        });
+    }
+
+    #[test]
+    fn the_header_badge_is_not_clickable_while_quit_is_being_confirmed() {
+        assert_badge_click_blocked_while("the quit-confirm prompt", AppState::open_quit_confirm);
+    }
+
+    #[test]
+    fn the_header_badge_is_not_clickable_while_typing_in_chat() {
+        assert_badge_click_blocked_while("focused chat text entry", |s| {
+            s.active_tab = ActiveTab::Chat;
+            s.chat_focused = true;
+        });
     }
 
     #[test]
@@ -600,6 +628,10 @@ mod tests {
             viewport_len: 10,
             target: ScrollTarget::Console,
         });
+        // The renderer writes the bar and the bound together, so a fixture that
+        // declares 100 lines over a 10-row viewport has to carry the bound they
+        // imply; without it the grab below clamps to a console that is 0 long.
+        s.console_max_scroll = 90;
         // Click near the bottom of the track → grab + jump near the end.
         let down = wheel(MouseEventKind::Down(MouseButton::Left), 60, 9);
         let a = resolve_mouse(down, &s);
@@ -736,6 +768,9 @@ mod tests {
             viewport_len: 10,
             target: ScrollTarget::Console,
         });
+        // Matches the bar the renderer would have drawn beside this bound; see
+        // `scrollbar_click_grabs_drag_scrolls_then_releases`.
+        s.console_max_scroll = 90;
         let down = wheel(MouseEventKind::Down(MouseButton::Left), 60, 9);
         let a = resolve_mouse(down, &s);
         apply_action(&mut s, a);
@@ -873,6 +908,10 @@ mod tests {
             let mut s = st();
             s.console_scroll = 5;
             s.dock_logs_scroll = 5;
+            // The console's offset is clamped to its measured bound, so
+            // without one the grab below collapses to 0 and this compares
+            // 0 == 0 — green with the drag logic deleted. Matches the handle.
+            s.console_max_scroll = 10;
             s.scrollbars.borrow_mut().push(ScrollbarHandle {
                 track: Rect::new(60, 0, 1, 10),
                 horizontal: false,
@@ -884,6 +923,11 @@ mod tests {
             let action = resolve_mouse(down, &s);
             apply_action(&mut s, action);
             let before = canonical_field(&s, target);
+            assert_ne!(
+                before, 0,
+                "{target:?} fixture collapsed to 0 — the comparison below \
+                 would hold however the drag behaved"
+            );
             let drag = wheel(MouseEventKind::Drag(MouseButton::Left), 60, 4);
             let action = resolve_mouse(drag, &s);
             apply_action(&mut s, action);
@@ -989,7 +1033,7 @@ mod tests {
     #[test]
     fn instance_detail_scrollbar_click_grabs_drag_scrolls_then_releases() {
         // Mirrors `scrollbar_click_grabs_drag_scrolls_then_releases` for the
-        // instance Detail modal's scrollbar (`instances.rs::render_body`
+        // instance Detail modal's scrollbar (`instance_detail.rs::render_body`
         // registers one for each of its two panes) — proves the
         // `ScrollTarget::InstanceDetail` wiring added for mouse-drag support
         // actually moves `instance_detail_scroll`, not just that the bar
@@ -1139,9 +1183,12 @@ mod tests {
 
         for target in ScrollTarget::ALL {
             let mut s = AppState::new("t".into(), "default-dark".into());
-            // Chat's write is clamped to `chat_max_scroll` (default 0); every
-            // other target's field is an unclamped raw offset.
+            // Chat's and the console's writes are clamped to the bound their
+            // renderer last measured (default 0), because both derive
+            // follow-the-tail from landing on it; every other target's field is
+            // an unclamped raw offset.
             s.chat_max_scroll = u16::try_from(POS).unwrap();
+            s.console_max_scroll = u16::try_from(POS).unwrap();
 
             // Write side: through the real dispatch path (`actions.rs`'s
             // `KeyAction::ScrollGrab` arm → `apply_scroll_grab`), not a

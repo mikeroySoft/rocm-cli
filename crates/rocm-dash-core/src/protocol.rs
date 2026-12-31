@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! NDJSON command/event protocol between rocmdashd and rocmdash.
-//! See `../wiki/comparisons/ctux-vs-rocm-dash.md` (resolved decisions).
+//! NDJSON command/event protocol between the dash daemon and a TUI client.
 
 use serde::{Deserialize, Serialize};
 

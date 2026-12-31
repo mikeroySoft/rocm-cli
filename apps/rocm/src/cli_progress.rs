@@ -7,9 +7,12 @@
 //! so piped/redirected output — and stdout, which callers may still be
 //! printing a final summary to — never sees control characters.
 //!
-//! This module is deliberately exempt from ROCMAI-543's "user-facing output
-//! must be ASCII" rule, and the exemption is structural rather than an
-//! oversight. The mojibake that ticket reports ("ΓÇö") is the UTF-8 bytes
+//! [`Spinner`] and [`AnimatedSpinner`] are not the dash-TUI's spinner, which is
+//! in `rocm-dash-tui`'s `ui/spinner.rs`; the two are not interchangeable.
+//!
+//! This module is deliberately exempt from the "user-facing output must be
+//! ASCII" rule, and the exemption is structural rather than an oversight. The
+//! mojibake that rule guards against ("ΓÇö") is the UTF-8 bytes
 //! `E2 80 94` decoded as code page 437 — a byte-level misdecode that can only
 //! happen once raw bytes leave the process, i.e. on a redirected stream. A
 //! write to a real Windows console never takes that path: the handle is a
@@ -27,13 +30,14 @@
 
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossterm::QueueableCommand;
 use crossterm::cursor::MoveToColumn;
 use crossterm::terminal::{Clear, ClearType};
+use rocm_core::step_progress::format_progress_suffix;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Braille spinner frames (matching the dashboard's visual language).
@@ -198,7 +202,7 @@ impl Spinner {
 /// CJK glyph occupies two terminal columns) to fit within `max_width`
 /// columns, appending an ellipsis when it doesn't already fit, so a repaint
 /// can never wrap to a second terminal row.
-fn truncate_to_width(line: &str, max_width: usize) -> String {
+pub(crate) fn truncate_to_width(line: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -321,12 +325,12 @@ impl AnimatedSpinner {
             spinner.enabled = enabled;
         }
         let inner = Arc::new(Mutex::new(spinner));
-        inner.lock().unwrap().tick();
+        lock_spinner(&inner).tick();
         let stop = Arc::new(AtomicBool::new(false));
         // A ticker thread only exists to keep repainting an already-visible
         // spinner; when stderr isn't a TTY every repaint it would trigger is
         // a no-op, so skip holding an OS thread open for the whole download.
-        let ticker = if inner.lock().unwrap().enabled {
+        let ticker = if lock_spinner(&inner).enabled {
             let inner = Arc::clone(&inner);
             let stop = Arc::clone(&stop);
             Some(thread::spawn(move || {
@@ -335,7 +339,7 @@ impl AnimatedSpinner {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    inner.lock().unwrap().tick();
+                    lock_spinner(&inner).tick();
                 }
             }))
         } else {
@@ -350,11 +354,15 @@ impl AnimatedSpinner {
 
     /// Repaint with a byte-progress label. See [`Spinner::set_progress`].
     pub(crate) fn set_progress(&self, prefix: &str, bytes: u64, total: Option<u64>) {
-        self.inner
-            .lock()
-            .unwrap()
-            .set_progress(prefix, bytes, total);
+        lock_spinner(&self.inner).set_progress(prefix, bytes, total);
     }
+}
+
+/// The shared spinner, recovered if a thread panicked while holding it: the
+/// spinner only paints progress, so a poisoned lock must not turn into a
+/// second panic in the download it is decorating, or in `Drop`.
+fn lock_spinner(inner: &Mutex<Spinner>) -> MutexGuard<'_, Spinner> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for AnimatedSpinner {
@@ -363,93 +371,13 @@ impl Drop for AnimatedSpinner {
         if let Some(ticker) = self.ticker.take() {
             let _ = ticker.join();
         }
-        self.inner.lock().unwrap().clear();
-    }
-}
-
-/// The trailing `" <bytes> / <total> (<pct>%)"` (or `" <bytes>"` when the
-/// total is unknown) portion of a progress label, kept separate from the
-/// operation prefix so [`assemble_status_line`] can always keep it
-/// visible — see its comment.
-fn format_progress_suffix(bytes: u64, total: Option<u64>) -> String {
-    match total {
-        Some(total) if total > 0 => {
-            // Floor rather than round: a multi-gigabyte transfer sitting at
-            // 99.5% must not be shown as "complete" while bytes are still
-            // outstanding. 100% is reserved for `bytes >= total`. Integer
-            // arithmetic in u128 (rather than an f64 ratio) avoids adjacent
-            // huge u64 values collapsing to the same float and reporting
-            // 100% early.
-            let pct = if bytes >= total {
-                100
-            } else {
-                ((u128::from(bytes) * 100) / u128::from(total)) as u64
-            };
-            format!(
-                " {} / {} ({pct}%)",
-                rocm_core::format_bytes(bytes),
-                rocm_core::format_bytes(total)
-            )
-        }
-        _ => format!(" {}", rocm_core::format_bytes(bytes)),
+        lock_spinner(&self.inner).clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn format_progress_suffix_shows_bytes_and_percent_when_total_is_known() {
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(
-            format_progress_suffix(gib, Some(4 * gib)),
-            " 1.0 GiB / 4.0 GiB (25%)"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_omits_total_when_unknown() {
-        let rendered = format_progress_suffix(883_147_264, None);
-        assert!(
-            !rendered.contains('/') && !rendered.contains('%'),
-            "no total means no fraction or percentage: {rendered}"
-        );
-        assert!(
-            rendered.starts_with(' '),
-            "format_progress_suffix's None-total branch must keep its own leading space: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_clamps_percent_at_100_when_bytes_exceeds_total() {
-        let rendered = format_progress_suffix(105, Some(100));
-        assert!(
-            rendered.contains("(100%)"),
-            "a server sending a few bytes past its declared length must not report over 100%: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_does_not_round_up_to_100_before_completion() {
-        let rendered = format_progress_suffix(995, Some(1000));
-        assert!(
-            rendered.contains("(99%)"),
-            "99.5% must floor to 99%, not round up to a premature 100%: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_does_not_round_up_to_100_for_huge_totals() {
-        // An f64 ratio can't distinguish adjacent values this close to
-        // u64::MAX — it collapses to 1.0 and would misreport 100% while a
-        // byte is still outstanding. Integer arithmetic must not.
-        let rendered = format_progress_suffix(u64::MAX - 1, Some(u64::MAX));
-        assert!(
-            !rendered.contains("(100%)"),
-            "a single outstanding byte out of u64::MAX must not show as complete: {rendered}"
-        );
-    }
 
     #[test]
     fn set_progress_never_displays_fewer_bytes_than_already_shown() {
@@ -618,12 +546,24 @@ mod tests {
             Duration::from_millis(5),
             true,
         );
-        thread::sleep(Duration::from_millis(60));
-        let idx = spinner.inner.lock().unwrap().idx;
-        assert!(
-            idx >= 3,
-            "the background ticker must keep advancing frames on its own: idx={idx}"
-        );
+        // Poll for 3 ticks instead of asserting a fixed sleep produced them:
+        // the ticker is a real OS thread repainting real stderr on a 5ms
+        // interval, and a single fixed sleep races scheduler/IO jitter under
+        // `cargo test --workspace`'s parallel execution (see #763). A long,
+        // bounded poll tolerates any amount of delay while still failing
+        // promptly if the ticker genuinely stalls.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let idx = spinner.inner.lock().unwrap().idx;
+            if idx >= 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the background ticker must keep advancing frames on its own: idx={idx}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -640,5 +580,26 @@ mod tests {
             spinner.ticker.is_none(),
             "no ticker thread should be spawned when stderr isn't a TTY"
         );
+    }
+
+    #[test]
+    fn animated_spinner_keeps_working_after_its_lock_is_poisoned() {
+        let spinner = AnimatedSpinner::start_with_interval_enabled(
+            "Downloading…",
+            Duration::from_millis(5),
+            false,
+        );
+        let inner = Arc::clone(&spinner.inner);
+        let poisoner = thread::spawn(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("poison the spinner lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(spinner.inner.is_poisoned());
+
+        spinner.set_progress("Downloading", 7, Some(7));
+        assert_eq!(lock_spinner(&spinner.inner).max_progress_bytes, 7);
+        // Drop clears the line through the same lock; it must not panic.
+        drop(spinner);
     }
 }

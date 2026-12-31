@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine registry seam — one place that maps a discovered serving engine to its per-engine sample parser.
-//!
-//! The daemon can pick a backend per service instead
-//! of hard-coding vLLM. The existing vLLM Prometheus parser
-//! (`vllm_prom::parse`) is reachable through this seam **unchanged**; Lemonade
-//! adds a second parser. This is a focused seam, not a rewrite.
+//! Engine registry seam: maps a discovered serving engine to its per-engine sample parser.
 
 use rocm_dash_core::traits::InstanceSample;
 
@@ -30,10 +25,9 @@ impl EngineKind {
         }
     }
 
-    /// The engine's conventional local port. **Fallback only** — for managed
-    /// services the bound port comes from the registry
-    /// (`ManagedServiceRecord.port`); this default is used only for
-    /// unmanaged/external discovery where no registry record exists.
+    /// The engine's conventional local port. A default for the engine kind: it is
+    /// not the port a managed service is bound to, which its
+    /// `ManagedServiceRecord.port` records.
     pub const fn default_port(self) -> u16 {
         match self {
             Self::Vllm => 8000,
@@ -79,7 +73,7 @@ mod tests {
     #[test]
     fn parse_sample_dispatches_to_the_engine_parser() {
         // vLLM Prometheus text → the unchanged vLLM parser (kv-cache 0..1 → 0..100).
-        let vllm_body = "vllm:gpu_cache_usage_perc 0.5\nvllm:num_requests_running 3\n";
+        let vllm_body = "vllm:kv_cache_usage_perc 0.5\nvllm:num_requests_running 3\n";
         let vllm_sample = EngineKind::Vllm.parse_sample(vllm_body);
         assert_eq!(vllm_sample.kv_cache_usage_pct, Some(50.0));
         assert_eq!(vllm_sample.running_reqs, Some(3));

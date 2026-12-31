@@ -22,12 +22,8 @@ use crate::ui::gradient::GradientGauge;
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::sparkline::BrailleSparkline;
 use crate::ui::theme::Theme;
-use crate::ui::widgets::{
-    gpu_stats_line, instances_on_gpu, node_efficiency, power_style, temperature_style, trunc,
-};
+use crate::ui::widgets::{gpu_stats_line, instances_on_gpu, power_style, temperature_style, trunc};
 
-/// Rows outside the GPU column in [`draw`] (the shared host footer).
-const ROWS_ABOVE_GPUS: u16 = 3;
 /// Height of the GPU-section summary header (partition + efficiency).
 const GPU_HEADER_H: u16 = 1;
 /// Minimum slot height that still leaves one visible row in each paired instrument.
@@ -353,6 +349,24 @@ fn gpu_section_header(snap: &Snapshot, theme: &Theme) -> Line<'static> {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )];
+    let eff = rocm_dash_core::efficiency::node_efficiency(snap);
+    // Spelled out rather than the `*` the tabs with a footer use: this header
+    // has no room for the legend, and a marker with nothing to define it is
+    // worse than none. It sits right after the GPU count, ahead of the
+    // partition and VRAM text, so a narrow terminal clips those and never the
+    // marker that says the figure is not live.
+    let held = if eff.is_some_and(|n| n.held()) {
+        " (held)"
+    } else {
+        ""
+    };
+    spans.push(Span::styled(
+        format!(
+            " · eff {}{held}",
+            format::tokens_per_watt(eff.map(|n| n.tokens_per_watt))
+        ),
+        Style::default().fg(if eff.is_some() { theme.ok } else { theme.muted }),
+    ));
     if let Some(si) = snap.gpu_system_info.as_ref() {
         let model = si.gpu_model.trim();
         if !model.is_empty() {
@@ -374,15 +388,10 @@ fn gpu_section_header(snap: &Snapshot, theme: &Theme) -> Line<'static> {
             ));
         }
     }
-    let total_power: f64 = snap.gpus.iter().map(|g| f64::from(g.power_w)).sum();
+    let total_power = rocm_dash_core::efficiency::node_power_w(&snap.gpus);
     spans.push(Span::styled(
-        format!(" · {:.1}kW", total_power / 1000.0),
+        format!(" · {:.1} kW", total_power / 1000.0),
         Style::default().fg(theme.fg),
-    ));
-    let eff = node_efficiency(snap);
-    spans.push(Span::styled(
-        format!(" · eff {}", format::tokens_per_watt(eff)),
-        Style::default().fg(if eff.is_some() { theme.ok } else { theme.muted }),
     ));
     Line::from(spans)
 }
@@ -406,20 +415,6 @@ fn plan_gpu_rows(section_h: u16, n: usize) -> (bool, usize) {
     } else {
         (false, cap.saturating_sub(1).max(1)) // reserve one row for the indicator
     }
-}
-
-/// Visible compact-row count for the Hardware Observe sub-panel given the full body height.
-///
-/// Used by `AppState` to keep `gpu_scroll` in sync on navigation. Accounts for
-/// both the rows above the GPU section and the section's own header row.
-pub fn gpu_visible_count(body_h: u16, n: usize) -> usize {
-    let section = body_h.saturating_sub(ROWS_ABOVE_GPUS);
-    let panels = if section >= 2 {
-        section - GPU_HEADER_H
-    } else {
-        section
-    };
-    plan_gpu_rows(panels, n).1
 }
 
 /// Advance/clamp a scroll offset so index `sel` lies within
@@ -485,7 +480,7 @@ pub fn gpu_compact_line(
         ),
         Span::styled(
             format!("{:>4.0} W", g.power_w),
-            power_style(g.power_w, theme),
+            power_style(g.power_w, g.power_limit_w, theme),
         ),
     ];
     let base_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -567,8 +562,8 @@ fn draw_gpus_full(
             .split(inner);
         f.render_widget(Paragraph::new(stats_line), rows[0]);
         f.render_widget(Paragraph::new(info_line), rows[1]);
-        let graphs = if want_serving {
-            f.render_widget(Paragraph::new(serving.unwrap()), rows[2]);
+        let graphs = if let Some(serving) = serving.filter(|_| want_serving) {
+            f.render_widget(Paragraph::new(serving), rows[2]);
             rows[3]
         } else {
             rows[2]
@@ -737,7 +732,9 @@ mod tests {
     use crate::app::{ActiveTab, AppState};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use rocm_dash_core::metrics::{GpuSystemInfo, SystemMetrics};
+    use rocm_dash_core::metrics::{
+        GpuSystemInfo, ObservationFreshness, ObservationMetadata, SystemMetrics,
+    };
     use rocm_dash_core::partition::{ComputePartitionMode, MemoryPartitionMode};
     use std::collections::VecDeque;
 
@@ -754,12 +751,21 @@ mod tests {
             .collect()
     }
 
+    /// One frame of the per-core grid. The history repeats `cores`, so every graph
+    /// has as many samples as it can show.
     fn render_cpu_cores_to_lines(cores: &[f32], cols: u16, rows: u16) -> Vec<String> {
         let backend_cols = cols.max(1);
         let backend = TestBackend::new(backend_cols, rows.max(1));
         let mut term = Terminal::new(backend).unwrap();
         let theme = Theme::default_dark();
-        let history = VecDeque::default();
+        let sample = Snapshot {
+            host: SystemMetrics {
+                cpu_per_core_pct: cores.to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let history = VecDeque::from(vec![sample; 2 * usize::from(cols)]);
         term.draw(|f| {
             draw_cpu_cores(f, Rect::new(0, 0, cols, rows), cores, &history, &theme);
         })
@@ -831,6 +837,14 @@ mod tests {
         assert_eq!(lines[2].trim_end(), "+3 cores");
     }
 
+    /// An idle core is a baseline, not a gap: at 2% the graph must still run
+    /// unbroken from the label to the percentage.
+    #[test]
+    fn an_idle_core_draws_a_continuous_baseline() {
+        let lines = render_cpu_cores_to_lines(&[2.0], 20, 1);
+        assert_eq!(lines[0], format!("C0 {}  2%", "\u{28c0}".repeat(13)));
+    }
+
     #[test]
     fn cpu_core_overflow_handles_narrow_and_zero_sized_areas() {
         let lines = render_cpu_cores_to_lines(&[1.0; 3], 9, 2);
@@ -841,6 +855,25 @@ mod tests {
         let _ = render_cpu_cores_to_lines(&[1.0], 1, 0);
     }
 
+    #[test]
+    fn an_idle_gpu_draws_a_baseline_too_not_an_empty_panel() {
+        // The widget change reaches every sparkline, not just the CPU panel.
+        // A GPU sitting at 2% must show a continuous trace in its own panel
+        // for the same reason the CPU graph does.
+        let mut s = state_with_snapshot(snap_with_gpus(1));
+        for _ in 0..40 {
+            let mut snap = snap_with_gpus(1);
+            snap.gpus[0].gpu_utilization_pct = 2.0;
+            s.history.push_back(snap);
+        }
+        s.latest.as_mut().unwrap().gpus[0].gpu_utilization_pct = 2.0;
+        let out = render_to_string(&s, 120, 30);
+        assert!(
+            out.contains('\u{28c0}') || out.contains('\u{2840}'),
+            "no baseline braille anywhere in the GPU section"
+        );
+    }
+
     fn mk_gpu(id: &str, util: f32, temp: f32, power: f32) -> GpuMetrics {
         GpuMetrics {
             device_id: id.into(),
@@ -849,6 +882,7 @@ mod tests {
             gpu_utilization_pct: util,
             temperature_c: temp,
             power_w: power,
+            power_limit_w: None,
             clock_mhz: Some(1850.0),
         }
     }
@@ -888,17 +922,12 @@ mod tests {
         assert_eq!(scroll_to_show(9, 4, 0), 0);
     }
 
-    // ponytail: P3 folds Hardware into Observe; the main selection model now
-    // drives the instances list rather than per-GPU scroll, so the former
-    // `appstate_navigation_advances_gpu_scroll` test is removed.
-    // `scroll_to_show` / `gpu_visible_count` stay unit-tested above and are
-    // reused by Observe's GPU panel.
-
     #[test]
     fn gpu_compact_line_colors_and_truncates() {
         let theme = Theme::default_dark();
         // hot + high power → err color on both temp and power spans
-        let hot = mk_gpu("gpu-2", 95.0, 88.0, 740.0);
+        let mut hot = mk_gpu("gpu-2", 95.0, 88.0, 740.0);
+        hot.power_limit_w = Some(750.0);
         let line = gpu_compact_line(&hot, &theme, 120, true);
         let temp_span = line
             .spans
@@ -908,6 +937,15 @@ mod tests {
         let pow_span = line.spans.iter().find(|s| s.content.contains('W')).unwrap();
         assert_eq!(temp_span.style.fg, Some(theme.err));
         assert_eq!(pow_span.style.fg, Some(theme.err));
+        // same draw but no known power limit → power is not judged (plain fg)
+        hot.power_limit_w = None;
+        let unjudged = gpu_compact_line(&hot, &theme, 120, true);
+        let pow = unjudged
+            .spans
+            .iter()
+            .find(|s| s.content.contains('W'))
+            .unwrap();
+        assert_eq!(pow.style.fg, Some(theme.fg));
         // wide → vram segment included
         assert!(line.spans.iter().any(|s| s.content.contains("GiB")));
         // narrow → vram segment dropped (truncation by omission)
@@ -1021,6 +1059,95 @@ mod tests {
         assert!(text.contains("kW"), "missing total power");
         // 250 tok / 500 W = 0.50 tok/W
         assert!(text.contains("0.50 tok/W"), "missing efficiency: {text}");
+    }
+
+    fn header_text_with_freshness(freshness: Option<ObservationFreshness>) -> String {
+        let theme = Theme::default_dark();
+        let mut inst = mk_instance("a", &["0"], Some(250.0));
+        inst.gen_tps_observation = freshness.map(|freshness| ObservationMetadata {
+            observed_at: chrono::Utc::now(),
+            freshness,
+        });
+        let snap = Snapshot {
+            gpus: vec![mk_gpu("gpu-0", 50.0, 65.0, 500.0)],
+            instances: vec![inst],
+            ..Default::default()
+        };
+        gpu_section_header(&snap, &theme)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn gpu_section_header_marks_a_held_efficiency_and_only_then() {
+        // 250 tok/s over 500 W = 0.50 tok/W in every case.
+        let held = header_text_with_freshness(Some(ObservationFreshness::Held));
+        assert!(
+            held.contains("0.50 tok/W (held)"),
+            "held must be marked: {held}"
+        );
+        let fresh = header_text_with_freshness(Some(ObservationFreshness::Fresh));
+        assert!(fresh.contains("0.50 tok/W"), "missing efficiency: {fresh}");
+        assert!(!fresh.contains("held"), "fresh must not be marked: {fresh}");
+        // Unknown freshness (a legacy snapshot) is never presented as held.
+        let legacy = header_text_with_freshness(None);
+        assert!(
+            legacy.contains("0.50 tok/W") && !legacy.contains("held"),
+            "{legacy}"
+        );
+    }
+
+    #[test]
+    fn a_held_efficiency_survives_an_80_column_terminal() {
+        // The full header with a partitioned system is wider than 80 columns, and
+        // a `Paragraph` clips its line at the right edge. The marker must not be
+        // the part that goes, or a held figure reads as live.
+        let theme = Theme::default_dark();
+        let mut inst = mk_instance("a", &["0"], Some(250.0));
+        inst.gen_tps_observation = Some(ObservationMetadata {
+            observed_at: chrono::Utc::now(),
+            freshness: ObservationFreshness::Held,
+        });
+        let snap = Snapshot {
+            gpus: vec![mk_gpu("gpu-0", 50.0, 65.0, 500.0)],
+            gpu_system_info: Some(sysinfo_partitioned()),
+            instances: vec![inst],
+            ..Default::default()
+        };
+        let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        term.draw(|f| f.render_widget(Paragraph::new(gpu_section_header(&snap, &theme)), f.area()))
+            .unwrap();
+        let row: String = (0..80)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(
+            row.contains("0.50 tok/W (held)"),
+            "marker clipped at 80 columns: {row:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_section_header_kw_skips_a_faulty_power_sensor() {
+        // 500 W next to an infinite and a negative reading: the header must say
+        // 0.5 kW, not `inf kW` or a total deflated by the negative one.
+        let theme = Theme::default_dark();
+        let snap = Snapshot {
+            gpus: vec![
+                mk_gpu("gpu-0", 50.0, 65.0, 500.0),
+                mk_gpu("gpu-1", 50.0, 65.0, f32::INFINITY),
+                mk_gpu("gpu-2", 50.0, 65.0, -300.0),
+            ],
+            ..Default::default()
+        };
+        let text: String = gpu_section_header(&snap, &theme)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("0.5 kW"), "usable total missing: {text}");
+        assert!(!text.contains("inf") && !text.contains("NaN"), "{text}");
     }
 
     #[test]
